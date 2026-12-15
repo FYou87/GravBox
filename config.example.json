@@ -1,9 +1,14 @@
 {
   "app_id": "cli_xxxxxxxxxxxxxxxx",
   "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "backend": "agy",
   "owner_open_ids": [],
   "sandbox_inaccessible_paths": [],
   "owner_image_roots": [],
   "owner_file_roots": [],
-  "status_services": []
+  "status_services": [],
+  "plugins": {
+    "disabled": [],
+    "config": {}
+  }
 }

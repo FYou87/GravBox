@@ -8,6 +8,10 @@ custom_commands.py
 GEMINI.md
 MEMORY.md
 
+# User drop-in plugins (keep *.example.py tracked)
+plugins/*.py
+!plugins/*.example.py
+
 # Runtime media, backups & logs
 media/
 backups/

@@ -1,0 +1,193 @@
+"""Abstract base class for pluggable CLI agent backends."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import os
+from pathlib import Path
+import subprocess
+import uuid
+
+from .. import sandbox, state
+
+INVALID_CONV_PHRASES = (
+    "conversation not found",
+    "invalid conversation",
+    "no such conversation",
+    "conversation does not exist",
+    "unknown conversation",
+)
+
+
+class AgentBackend(ABC):
+    """
+    Base interface for any headless CLI agent backend (e.g. Antigravity `agy`,
+    Codex CLI, DeepSeek `dsh`, Claude Code).
+
+    Subclasses only need to define command construction, output parsing, and
+    optional model/auth discovery — fail-closed Linux systemd-run sandboxing,
+    concurrency semaphores, and orphan cleanup are inherited automatically.
+    """
+
+    name: str = "base"
+    display_name: str = "Base Agent"
+
+    @abstractmethod
+    def build_owner_cmd(
+        self,
+        prompt: str,
+        conv_id: str | None,
+        model: str | None,
+        timeout_secs: int,
+    ) -> list[str]:
+        """Build CLI argv for trusted Owner p2p execution."""
+
+    @abstractmethod
+    def build_guest_inner_cmd(
+        self,
+        prompt: str,
+        conv_id: str | None,
+        model: str | None,
+        timeout_secs: int,
+    ) -> list[str]:
+        """Build the inner CLI argv executed inside the systemd-run guest sandbox."""
+
+    @abstractmethod
+    def parse_output(
+        self,
+        returncode: int,
+        stdout: str,
+        stderr: str,
+        conv_id: str | None,
+        is_owner_p2p: bool,
+    ) -> tuple[bool, str, str | None]:
+        """Parse CLI stdout/stderr into `(ok, reply_text, new_conversation_id)`."""
+
+    def build_owner_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        owner_home = str(Path.home())
+        env.setdefault("HOME", owner_home)
+        env["PATH"] = f"{owner_home}/.local/bin:{env.get('PATH', '')}"
+        env["NO_PROXY"] = "*"
+        return env
+
+    def build_guest_cmd(
+        self,
+        prompt: str,
+        conv_id: str | None,
+        workspace_dir: Path,
+        unit_name: str = "",
+        model_override: str | None = None,
+        timeout_secs: int | None = None,
+    ) -> list[str]:
+        """Wrap `build_guest_inner_cmd` in the fail-closed systemd-run sandbox."""
+        eff_timeout = timeout_secs or state.AGY_TIMEOUT_SECS
+        model = (
+            model_override
+            if model_override is not None
+            else (state.cfg.get("guest_model") or state.cfg.get("model"))
+        )
+        inner_cmd = self.build_guest_inner_cmd(
+            prompt=prompt,
+            conv_id=conv_id,
+            model=str(model) if model else None,
+            timeout_secs=eff_timeout,
+        )
+        return sandbox.build_systemd_sandbox_cmd(
+            inner_cmd=inner_cmd,
+            workspace_dir=workspace_dir,
+            unit_name=unit_name,
+            timeout_secs=eff_timeout,
+        )
+
+    def check_sandbox_ready(self) -> tuple[bool, str]:
+        if not os.path.isfile(state.SYSTEMD_RUN_BIN):
+            return False, f"missing systemd-run binary: {state.SYSTEMD_RUN_BIN}"
+        return True, ""
+
+    def list_models(self) -> list[tuple[str, str]]:
+        """Optional live model catalog discovery. Empty list falls back to DEFAULT_MODEL_CATALOG."""
+        return []
+
+    def check_guest_auth(self) -> str:
+        """Optional sandbox account authentication status string shown in `/status`."""
+        return "未知"
+
+    def is_invalid_conversation_error(self, reply: str) -> bool:
+        low = (reply or "").lower()
+        return any(k in low for k in INVALID_CONV_PHRASES)
+
+    def run_interactive(
+        self,
+        prompt: str,
+        conv_id: str | None,
+        ctx: state.RequestContext,
+        model: str | None = None,
+        timeout_secs: int | None = None,
+    ) -> tuple[bool, str, str | None]:
+        """Run one synchronous conversational turn for Owner or sandboxed Guest/Group."""
+        eff_timeout = timeout_secs or state.AGY_TIMEOUT_SECS
+        if ctx.is_owner_p2p:
+            cmd = self.build_owner_cmd(prompt, conv_id, model, eff_timeout)
+            env = self.build_owner_env()
+            try:
+                p = subprocess.run(
+                    cmd,
+                    cwd=str(state.BASE_DIR),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=eff_timeout + 15,
+                )
+            except subprocess.TimeoutExpired:
+                return (
+                    False,
+                    f"⏱️ 本轮执行超过 {eff_timeout} 秒暂未收尾（已保留当前会话上下文，不会重置）。你可以直接回复「继续」接着跑，或发 `/new` 开新对话。",
+                    conv_id,
+                )
+            except Exception as exc:
+                return False, f"调用 {self.name} 失败：{exc}", conv_id
+            return self.parse_output(p.returncode, p.stdout, p.stderr, conv_id, is_owner_p2p=True)
+
+        ready, reason = self.check_sandbox_ready()
+        if not ready:
+            state.log.error("Sandbox not ready (%s): %s", self.name, reason)
+            return False, "⚠️ 沙箱运行环境未就绪，请联系管理员检查。", conv_id
+
+        unit_name = f"feishu-agy-g-{uuid.uuid4().hex[:12]}"
+        cmd = self.build_guest_cmd(
+            prompt=prompt,
+            conv_id=conv_id,
+            workspace_dir=ctx.workspace_dir,
+            unit_name=unit_name,
+            model_override=model or "",
+            timeout_secs=eff_timeout,
+        )
+        with state.guest_semaphore:
+            with state.guest_units_lock:
+                state.active_guest_units.add(unit_name)
+            try:
+                p = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=eff_timeout + 20,
+                )
+            except subprocess.TimeoutExpired:
+                sandbox.stop_guest_unit(unit_name)
+                return (
+                    False,
+                    f"⏱️ 本轮处理超过 {eff_timeout} 秒暂未完成（已保留当前会话上下文）。你可以直接回复「继续」，或发 `/new` 开新对话。",
+                    conv_id,
+                )
+            except Exception as exc:
+                sandbox.stop_guest_unit(unit_name)
+                state.log.error("guest systemd-run failed (%s): %s", self.name, exc)
+                return False, "⚠️ AI 助手服务调用失败，请稍后重试。", conv_id
+            finally:
+                with state.guest_units_lock:
+                    state.active_guest_units.discard(unit_name)
+
+        return self.parse_output(p.returncode, p.stdout, p.stderr, conv_id, is_owner_p2p=False)

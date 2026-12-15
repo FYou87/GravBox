@@ -1,0 +1,456 @@
+"""Built-in universal commands, Owner admin commands, and RBAC-enforced plugin command routing."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import time
+from typing import Any
+
+from . import backends, feishu_io, models, state, subagents
+from .plugins import PluginAPI, plugin_manager
+
+
+def _get_plugin_config(plugin_name: str) -> dict[str, Any]:
+    with state.cfg_lock:
+        p_cfg = state.cfg.get("plugins") or {}
+        if not isinstance(p_cfg, dict):
+            return {}
+        cfg_map = p_cfg.get("config") or {}
+        if not isinstance(cfg_map, dict):
+            return {}
+        val = cfg_map.get(plugin_name) or cfg_map.get(plugin_name.lower()) or {}
+        return dict(val) if isinstance(val, dict) else {}
+
+
+def build_plugin_api() -> PluginAPI:
+    return PluginAPI(
+        base_dir=state.BASE_DIR,
+        logger=state.log,
+        run_tool_script=state.run_tool_script,
+        get_session_model=models.get_session_model,
+        send_reply=feishu_io.send_reply,
+        spawn_subagent=subagents.spawn_background_subagent,
+        get_plugin_config=_get_plugin_config,
+    )
+
+
+def _match_id_key(mapping: dict, query: str) -> tuple[str | None, str]:
+    q = (query or "").strip()
+    if not q:
+        return None, "缺少 ID 参数。"
+    if q in mapping:
+        return q, ""
+    matches = [k for k in mapping if k.endswith(q) or k.startswith(q)]
+    if len(matches) == 1:
+        return matches[0], ""
+    if len(matches) > 1:
+        sample = ", ".join(f"`{m}`" for m in matches[:5])
+        return None, f"匹配到多个 ID，请输入更完整的前/后缀：{sample}"
+    return None, f"未找到匹配的 ID：`{q}`（可先发 `/users` 查看列表）。"
+
+
+def handle_admin_command(
+    ctx: state.RequestContext,
+    cmd: str,
+    parts: list[str],
+    raw_text: str,
+) -> tuple[bool, str, str | None]:
+    """Owner-only user/group/plugin management commands (only reachable when ctx.is_owner_p2p is True)."""
+    if cmd == "/plugins":
+        loaded = plugin_manager.list_plugins()
+        errors = plugin_manager.get_load_errors()
+        lines = [f"**已加载插件（{len(loaded)} 个）**"]
+        if not loaded:
+            lines.append("- （暂无已加载插件；将 `*.py` 放入 `plugins/` 目录即可自动加载，参考 `plugins/sysinfo.example.py`）")
+        else:
+            for item in loaded:
+                cmds_txt = ", ".join(f"`{c}`" for c in item["commands"]) or "（仅 Hook）"
+                scope_badge = "🔒Owner" if item["scope"] == "owner" else "🌐All"
+                desc = f" — {item['description']}" if item["description"] else ""
+                lines.append(
+                    f"- **{item['name']}** `v{item['version']}` | {scope_badge} | 指令：{cmds_txt}{desc} (`{item['source']}`)"
+                )
+        if errors:
+            lines.append("\n**加载失败**")
+            for name, err in errors.items():
+                lines.append(f"- `{name}`：{err}")
+        lines.append("\n配置提示：在 `config.json` 中设置 `plugins.disabled` 可按名称禁用指定插件。")
+        return True, "\n".join(lines), "插件列表"
+
+    if cmd == "/users":
+        with state.acl_lock:
+            acl = state.load_acl()
+        users = acl.get("users") or {}
+        groups = acl.get("groups") or {}
+        models_map = acl.get("models") or {}
+        owners = state.get_owner_open_ids()
+
+        lines = ["**已登记用户（私聊自动隔离目录）**"]
+        if not users:
+            lines.append("- （暂无记录）")
+        else:
+            sorted_u = sorted(users.items(), key=lambda kv: str(kv[1].get("last_seen", "")), reverse=True)
+            for oid, info in sorted_u[:40]:
+                role = "Owner" if oid in owners else "Guest"
+                name = info.get("alias") or info.get("feishu_name") or f"用户_{state.short_id(oid)}"
+                st_txt = "🚫已封禁" if info.get("blocked") else "✅正常"
+                cnt = info.get("msg_count", 0)
+                last_t = info.get("last_seen", "-")
+                u_model = next((m for sk, m in models_map.items() if sk.startswith(f"p2p:{oid}:") and m), "")
+                m_tag = f" | 模型 `{u_model}`" if u_model else ""
+                lines.append(
+                    f"- **{name}** (`...{state.short_id(oid)}`) | {role} | {st_txt} | 消息 {cnt}{m_tag} | 最近 {last_t}"
+                )
+
+        lines.append("\n**已登记群聊（每群独立目录，强制低权限沙箱）**")
+        if not groups:
+            lines.append("- （暂无群聊记录）")
+        else:
+            sorted_g = sorted(groups.items(), key=lambda kv: str(kv[1].get("last_seen", "")), reverse=True)
+            for cid, info in sorted_g[:30]:
+                st_txt = "🚫已封禁" if info.get("blocked") else "✅正常"
+                cnt = info.get("msg_count", 0)
+                last_t = info.get("last_seen", "-")
+                g_model = models_map.get(f"group:{cid}", "")
+                m_tag = f" | 模型 `{g_model}`" if g_model else ""
+                lines.append(
+                    f"- 群 `...{state.short_id(cid)}` (`{cid}`) | {st_txt} | 消息 {cnt}{m_tag} | 最近 {last_t}"
+                )
+
+        lines.append(
+            "\n管理指令：`/alias <后6位> <昵称>` · `/setmodel <后6位> <编号|模型|default>` · `/block <后6位>` · `/unblock <后6位>` · `/blockgroup <后6位>` · `/resetuser <后6位>`"
+        )
+        return True, "\n".join(lines), "用户与群聊列表"
+
+    if cmd == "/setmodel":
+        split3 = raw_text.split(None, 2)
+        if len(split3) < 3:
+            return True, "用法：`/setmodel <open_id或chat_id或后6位> <编号|模型ID|default>`。", "参数提示"
+        target_q = split3[1].strip()
+        model_q = split3[2].strip()
+        catalog = models.get_available_models()
+        mid, mlabel, merr = models.resolve_model_choice(model_q, catalog)
+        if merr or mid is None:
+            return True, merr or "无效模型。", "参数提示"
+        with state.acl_lock:
+            acl = state.load_acl()
+            matched_u, _ = _match_id_key(acl.get("users") or {}, target_q)
+            matched_g, _ = _match_id_key(acl.get("groups") or {}, target_q)
+        target_keys: list[str] = []
+        if matched_g:
+            target_keys.append(f"group:{matched_g}")
+        if matched_u:
+            with state.sessions_lock:
+                sess = state.load_sessions()
+            for sk in sess:
+                if sk.startswith(f"p2p:{matched_u}:"):
+                    target_keys.append(sk)
+        if not target_keys:
+            return True, f"未找到 `{target_q}` 对应的活跃会话 Key（需对方先发过至少一条消息）。", "未找到会话"
+        for sk in target_keys:
+            models.set_session_model(sk, mid)
+        shown = f"`{mid}`（{mlabel}）" if mid else "**系统默认**"
+        return True, f"已为 `{target_keys[0]}` 设置模型：{shown}。", "模型已设置"
+
+    if cmd == "/alias":
+        split3 = raw_text.split(None, 2)
+        if len(split3) < 3:
+            return True, "用法：`/alias <open_id或后6位> <昵称>`（如 `/alias a3f9c2 张三`）。", "参数提示"
+        target_q = split3[1].strip()
+        nickname = split3[2].strip()
+        if not nickname or len(nickname) > 32:
+            return True, "昵称长度需在 1~32 字符之间。", "参数提示"
+        with state.acl_lock:
+            acl = state.load_acl()
+            matched, err = _match_id_key(acl["users"], target_q)
+            if not matched:
+                return True, err, "未找到用户"
+            acl["users"][matched]["alias"] = nickname
+            state.save_acl(acl)
+        return True, f"已将用户 `...{state.short_id(matched)}` 的昵称设为 **{nickname}**（群聊发言标识立即生效）。", "昵称已更新"
+
+    if cmd in ("/block", "/unblock"):
+        if len(parts) < 2:
+            return True, f"用法：`{cmd} <open_id或后6位>`。", "参数提示"
+        do_block = cmd == "/block"
+        owners = state.get_owner_open_ids()
+        with state.acl_lock:
+            acl = state.load_acl()
+            matched, err = _match_id_key(acl["users"], parts[1])
+            if not matched:
+                return True, err, "未找到用户"
+            if do_block and matched in owners:
+                return True, "无法封禁管理员（Owner）账号。", "操作拒绝"
+            acl["users"][matched]["blocked"] = do_block
+            state.save_acl(acl)
+        verb = "已封禁" if do_block else "已解封"
+        return True, f"{verb}用户 `...{state.short_id(matched)}`。", f"用户{verb}"
+
+    if cmd in ("/blockgroup", "/unblockgroup"):
+        if len(parts) < 2:
+            return True, f"用法：`{cmd} <chat_id或后6位>`。", "参数提示"
+        do_block = cmd == "/blockgroup"
+        with state.acl_lock:
+            acl = state.load_acl()
+            matched, err = _match_id_key(acl["groups"], parts[1])
+            if not matched:
+                return True, err, "未找到群聊"
+            acl["groups"][matched]["blocked"] = do_block
+            state.save_acl(acl)
+        verb = "已封禁" if do_block else "已解封"
+        return True, f"{verb}群聊 `...{state.short_id(matched)}`。", f"群聊{verb}"
+
+    if cmd == "/resetuser":
+        if len(parts) < 2:
+            return True, "用法：`/resetuser <open_id或chat_id或后6位>`。", "参数提示"
+        q = parts[1].strip()
+        if len(q) < 4:
+            return True, "为防误清会话，请输入至少 4 位 ID 前/后缀（如后 6 位）。", "参数提示"
+
+        def _session_key_matches(sk: str, query: str) -> bool:
+            if sk == query:
+                return True
+            segs = sk.split(":")
+            id_segs = segs[1:] if segs and segs[0] in ("p2p", "group") else segs
+            return any(seg == query or seg.endswith(query) or seg.startswith(query) for seg in id_segs)
+
+        with state.sessions_lock:
+            s = state.load_sessions()
+            to_del = [k for k in s if _session_key_matches(k, q)]
+            if len(to_del) > 1 and q not in s:
+                sample = ", ".join(f"`{k}`" for k in to_del[:5])
+                return True, f"匹配到多个会话，请输入更完整的 ID：{sample}", "匹配不唯一"
+            for k in to_del:
+                s.pop(k, None)
+            if to_del:
+                state.save_sessions(s)
+        if not to_del:
+            return True, f"未在活跃会话中找到匹配 `{q}` 的记录。", "会话重置"
+        return True, f"已清空会话 `{to_del[0]}` 的上下文。", "会话已重置"
+
+    return False, "", None
+
+
+def handle_builtin_command(
+    ctx: state.RequestContext,
+    text: str,
+    reply_to_msg_id: str = "",
+    api: PluginAPI | None = None,
+) -> tuple[bool, str, str | None]:
+    low = text.strip()
+    parts = low.split()
+    cmd = parts[0].lower() if parts else ""
+    eff_api = api or build_plugin_api()
+    plugin_manager.ensure_loaded(api=eff_api)
+
+    # 1. Universal core commands available to everyone (Owner, Guest p2p, Group)
+    if cmd in ("/new", "/reset", "新对话", "重置对话"):
+        with state.sessions_lock:
+            s = state.load_sessions()
+            s.pop(ctx.session_key, None)
+            if ctx.legacy_session_key:
+                s.pop(ctx.legacy_session_key, None)
+            state.save_sessions(s)
+        if ctx.chat_type == "group":
+            return True, "已清空本群当前对话上下文，下一条 `@机器人` 消息将开启全新对话（本群 `MEMORY.md` 长期记忆不受影响）。", "群会话已重置"
+        return True, "已开启全新对话，之前上下文已清空。直接发消息即可开始。", "会话已重置"
+
+    if cmd in ("/model", "/models"):
+        catalog = models.get_available_models()
+        if len(parts) < 2:
+            cur = models.get_session_model(ctx)
+            cur_txt = f"`{cur}`" if cur else "**系统默认**"
+            lines = [f"当前会话模型：{cur_txt}", ""]
+            for idx, (mid, label) in enumerate(catalog, 1):
+                mark = " ✅" if cur and mid == cur else ""
+                lines.append(f"{idx}. `{mid}` — {label}{mark}")
+            lines.append("\n切换方式：`/model <编号|模型ID|关键词>`（如 `/model 2`、`/model opus-high`、`/model default` 恢复默认）。")
+            return True, "\n".join(lines), "模型切换"
+        model_q = low.split(None, 1)[1].strip()
+        mid, mlabel, merr = models.resolve_model_choice(model_q, catalog)
+        if merr or mid is None:
+            return True, merr or "无效模型。", "模型切换"
+        models.set_session_model(ctx.session_key, mid)
+        if mid:
+            return True, f"已切换当前会话模型为 **`{mid}`**（{mlabel}），下一条消息及后台子 Agent 立即生效（不影响其他用户）。", "模型已切换"
+        return True, "已恢复当前会话为 **系统默认模型**，下一条消息立即生效。", "模型已重置"
+
+    if cmd in ("/task", "/bg"):
+        split2 = low.split(None, 1)
+        if len(split2) < 2 or not split2[1].strip():
+            return True, "用法：`/task <长任务描述>`（示例：`/task 写一个带导出功能的网页并打包发我`）。派发后不卡当前聊天，后台子 Agent 跑完自动推送结果。", "后台子 Agent"
+        task_prompt = split2[1].strip()
+        ok_sp, tid, err_sp = subagents.spawn_background_subagent(ctx, reply_to_msg_id, task_prompt)
+        if not ok_sp:
+            return True, err_sp, "任务未启动"
+        cur_m = models.get_session_model(ctx) or "默认"
+        task_preview = re.sub(r"\s+", " ", task_prompt)[:120]
+        return (
+            True,
+            f"🚀 已派发后台子 Agent 执行长任务：**`#{tid}`**\n"
+            f"- 模型：`{cur_m}`\n"
+            f"- 任务：{task_preview}\n"
+            f"- 期间你可以继续正常聊天（不阻塞），完成后自动推送结果与附件。\n"
+            f"- 随时发 `/tasks` 查进度，发 `/cancel {tid}` 中止。",
+            f"后台子 Agent 已启动 #{tid}",
+        )
+
+    if cmd == "/tasks":
+        show_all = ctx.is_owner_p2p and len(parts) > 1 and parts[1].lower() == "all"
+        with state.bg_tasks_lock:
+            items = [
+                t
+                for t in state.bg_tasks.values()
+                if show_all or t.session_key == ctx.session_key
+            ]
+        items.sort(key=lambda t: t.created_at, reverse=True)
+        if not items:
+            return True, "当前没有后台子 Agent 任务记录。发送 `/task <任务内容>` 可派发后台长任务。", "后台任务列表"
+        icon_map = {
+            "queued": "⏳排队中",
+            "running": "🔄执行中",
+            "done": "✅已完成",
+            "failed": "❌失败",
+            "timeout": "⏱️超时",
+            "cancelled": "🛑已中止",
+        }
+        now = time.time()
+        lines = ["**后台子 Agent 任务列表**"]
+        for t in items[:15]:
+            elapsed = (t.finished_at or now) - (t.started_at or t.created_at)
+            who = f" | {t.sender_label}" if (show_all or ctx.chat_type == "group") else ""
+            lines.append(
+                f"- `#{t.task_id}` {icon_map.get(t.status, t.status)} | {state.format_duration(elapsed)} | `{t.model or '默认'}`{who} — {t.summary}"
+            )
+        lines.append("\n中止运行中任务：`/cancel <任务ID>`")
+        return True, "\n".join(lines), "后台任务列表"
+
+    if cmd == "/cancel":
+        if len(parts) < 2:
+            return True, "用法：`/cancel <任务ID>`（先发 `/tasks` 查看 ID）。", "参数提示"
+        ok_c, msg_c = subagents.cancel_background_subagent(ctx, parts[1])
+        return True, msg_c, "任务已中止" if ok_c else "中止失败"
+
+    if cmd in ("/help", "帮助"):
+        plugin_help_lines = plugin_manager.get_help_lines(ctx)
+        plugin_help = ("\n".join(plugin_help_lines) + "\n") if plugin_help_lines else ""
+
+        if not ctx.is_owner_p2p:
+            if ctx.chat_type == "group":
+                msg = (
+                    "**Antigravity 飞书群聊助手 · 使用说明**\n"
+                    "- **群内对话**：`@机器人` 后直接发文字、图片、图文或文件即可对话\n"
+                    "- **群共享记忆**：本群共用上下文并自动识别发言人，可让我记住群内约定或背景\n"
+                    "- **`/model [编号|模型|default]`**：查看或自由切换本群模型（独立生效，不影响私聊）\n"
+                    "- **`/task <长任务>`**（别名 `/bg`）：派发后台异步子 Agent 执行耗时任务，不卡群聊\n"
+                    "- **`/tasks` · `/cancel <ID>`**：查看本群后台任务进度或中止任务\n"
+                    f"{plugin_help}"
+                    "- **`/new`**：清空本群当前对话上下文，开启全新对话\n"
+                    "- **`/help`**：查看本使用说明"
+                )
+            else:
+                msg = (
+                    "**Antigravity 飞书 AI 助手 · 使用说明**\n"
+                    "- **直接发消息**：支持自然语言问答、图片、图文混排与文件分析\n"
+                    "- **专属独立记忆**：你的对话记录、长期记忆与附件与其他用户完全物理隔离\n"
+                    "- **`/model [编号|模型|default]`**：查看或自由切换你的个人模型（不影响其他用户）\n"
+                    "- **`/task <长任务>`**（别名 `/bg`）：派发后台异步子 Agent 跑长任务（如写项目/建模/深度调研），期间可继续聊天，完成后自动推送\n"
+                    "- **`/tasks` · `/cancel <ID>`**：查看后台任务进度或中止任务\n"
+                    f"{plugin_help}"
+                    "- **`/new`**：清空当前对话上下文，开启全新对话\n"
+                    "- **`/help`**：查看本使用说明"
+                )
+            return True, msg, "使用说明"
+
+        msg = (
+            "**Antigravity 飞书助手（管理员模式）· 可用方式**\n"
+            "- **直接发自然语言 / 图片 / 图文 / 文件**：支持连续上下文、图片识别、附件分析与回传\n"
+            "- **`/model [编号|模型|default]`**：查看或自由切换当前模型（`/setmodel` 可给他人设置）\n"
+            "- **`/task <长任务>`**（`/bg`）· **`/tasks [all]`** · **`/cancel <ID>`**：派发/管理后台异步子 Agent\n"
+            f"{plugin_help}"
+            "- **`/plugins`**：查看已加载插件及作用域\n"
+            "- **`/users` · `/alias` · `/block` · `/unblock` · `/blockgroup` · `/resetuser`**：多用户与群聊管理\n"
+            "- **`/new`**：清空当前上下文，开启全新对话\n"
+            "- **`/status`**：查看机器人、后端引擎、多用户隔离与宿主机运行状态"
+        )
+        return True, msg, "使用说明"
+
+    # 2. Public (`scope="all"`) plugin commands available to Owner, Guest p2p, and Group
+    handled_pub, pub_reply, pub_title = plugin_manager.dispatch_command(
+        ctx, cmd, parts, low, eff_api, scope_filter="all"
+    )
+    if handled_pub:
+        return True, pub_reply, pub_title
+
+    # 3. Non-owner or group chat: strictly block all owner/custom slash commands without leaking existence
+    if not ctx.is_owner_p2p:
+        owner_plugin_cmds = plugin_manager.get_owner_commands()
+        if cmd in state.OWNER_ONLY_CMDS or cmd in owner_plugin_cmds or (cmd.startswith("/") and len(cmd) > 1):
+            return True, "未知指令，发送 `/help` 查看可用命令，或直接发消息与我对话。", "指令提示"
+        return False, "", None
+
+    # 4. Owner p2p only below this line
+    handled_admin, admin_reply, admin_title = handle_admin_command(ctx, cmd, parts, low)
+    if handled_admin:
+        return True, admin_reply, admin_title
+
+    if cmd == "/status":
+        up_min = int((time.time() - state.started_at) / 60)
+        with state.sessions_lock:
+            s = state.load_sessions()
+            cid = (
+                s.get(ctx.session_key)
+                or (s.get(ctx.legacy_session_key) if ctx.legacy_session_key else None)
+                or "无（下条消息自动新建）"
+            )
+            total_sessions = len(s)
+        with state.acl_lock:
+            acl = state.load_acl()
+            u_cnt = len(acl.get("users") or {})
+            g_cnt = len(acl.get("groups") or {})
+        backend = backends.get_backend()
+        guest_auth = backend.check_guest_auth()
+        with state.cfg_lock:
+            monitored_svcs = [str(x).strip() for x in (state.cfg.get("status_services") or []) if str(x).strip()]
+        svc_line = ""
+        if monitored_svcs:
+            try:
+                svc = (
+                    subprocess.run(
+                        ["systemctl", "is-active", *monitored_svcs],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    .stdout.strip()
+                    .splitlines()
+                )
+                svc_txt = " / ".join(
+                    f"{name}={svc[idx] if idx < len(svc) else '?'}"
+                    for idx, name in enumerate(monitored_svcs)
+                )
+            except Exception:
+                svc_txt = "未知"
+            svc_line = f"\n- 关联服务状态：`{svc_txt}`"
+        with state.bg_tasks_lock:
+            active_bg = sum(1 for t in state.bg_tasks.values() if t.status in ("queued", "running"))
+        cur_m = models.get_session_model(ctx) or "默认"
+        plugin_cnt = len(plugin_manager.list_plugins())
+        msg = (
+            f"- 机器人在线时长：**{up_min} 分钟** | 后端：`{backend.display_name}` | 插件：**{plugin_cnt}** 个\n"
+            f"- 当前会话 ID：`{cid}`（全站活跃会话数：{total_sessions}）\n"
+            f"- 当前模型：`{cur_m}` | 运行中后台子 Agent：**{active_bg}** 个\n"
+            f"- 多用户隔离：已登记 **{u_cnt}** 用户 / **{g_cnt}** 群聊 | 沙箱账号 `{state.GUEST_USER}`：`{guest_auth}`"
+            f"{svc_line}"
+        )
+        return True, msg, "运行状态"
+
+    # 5. Owner-only (`scope="owner"`) plugin commands & legacy custom_commands.py
+    handled_own, own_reply, own_title = plugin_manager.dispatch_command(
+        ctx, cmd, parts, low, eff_api, scope_filter="owner"
+    )
+    if handled_own:
+        return True, own_reply, own_title
+
+    return False, "", None

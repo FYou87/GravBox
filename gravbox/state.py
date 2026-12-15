@@ -1,0 +1,361 @@
+"""Shared runtime configuration, paths, dataclasses, locks, and atomic JSON stores."""
+
+from __future__ import annotations
+
+import collections
+from dataclasses import dataclass
+import datetime
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+try:
+    import pwd
+except ImportError:  # pragma: no cover (non-Unix dev hosts)
+    pwd = None  # type: ignore[assignment]
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+REPO_DIR = PACKAGE_DIR.parent
+
+BASE_DIR = Path(os.environ.get("FEISHU_AGY_BASE_DIR", str(REPO_DIR)))
+SPACES_DIR = Path(os.environ.get("FEISHU_AGY_SPACES_DIR", "/opt/feishu-agy-spaces"))
+USERS_SPACES_DIR = SPACES_DIR / "users"
+GROUPS_SPACES_DIR = SPACES_DIR / "groups"
+
+
+def _resolve_default_config_path() -> Path:
+    env_cfg = os.environ.get("FEISHU_AGY_CONFIG", "").strip()
+    if env_cfg:
+        return Path(env_cfg)
+    primary = BASE_DIR / "config.json"
+    legacy = BASE_DIR / "feishu_bot.json"
+    if not primary.is_file() and legacy.is_file():
+        return legacy
+    return primary
+
+
+CONFIG_PATH = _resolve_default_config_path()
+SESSIONS_PATH = BASE_DIR / "sessions.json"
+ACL_PATH = BASE_DIR / "users_acl.json"
+
+OWNER_AGY_BIN = os.environ.get("AGY_BIN", str(Path.home() / ".local" / "bin" / "agy"))
+GUEST_AGY_BIN = os.environ.get("GUEST_AGY_BIN", "/usr/local/bin/agy")
+SYSTEMD_RUN_BIN = os.environ.get("SYSTEMD_RUN_BIN", "/usr/bin/systemd-run")
+
+GUEST_USER = os.environ.get("GUEST_USER", "agy-guest")
+GUEST_GROUP = os.environ.get("GUEST_GROUP", "agy-guest")
+GUEST_HOME = os.environ.get("GUEST_HOME", "/home/agy-guest")
+GUEST_MEMORY_MAX = os.environ.get("GUEST_MEMORY_MAX", "2048M")
+GUEST_CPU_QUOTA = os.environ.get("GUEST_CPU_QUOTA", "150%")
+GUEST_TASKS_MAX = os.environ.get("GUEST_TASKS_MAX", "256")
+GUEST_MAX_CONCURRENT = int(os.environ.get("GUEST_MAX_CONCURRENT", "4"))
+GUEST_BG_MAX_CONCURRENT = int(os.environ.get("GUEST_BG_MAX_CONCURRENT", "3"))
+
+AGY_TIMEOUT_SECS = int(os.environ.get("AGY_TIMEOUT_SECS", "600"))
+BG_TASK_TIMEOUT_SECS = int(os.environ.get("BG_TASK_TIMEOUT_SECS", "900"))
+BG_MAX_PER_SESSION = int(os.environ.get("BG_MAX_PER_SESSION", "2"))
+PROGRESS_HINT_SECS = int(os.environ.get("PROGRESS_HINT_SECS", "90"))
+MAX_CARD_CHARS = 3600
+CONTACT_CACHE_TTL_SECS = 24 * 3600
+MODEL_CATALOG_TTL_SECS = 3600
+
+# Minimal fallback if the active backend cannot query live models at startup.
+DEFAULT_MODEL_CATALOG: tuple[tuple[str, str], ...] = (
+    ("gemini-2.5-pro", "Gemini 2.5 Pro"),
+    ("gemini-2.5-flash", "Gemini 2.5 Flash"),
+    ("claude-sonnet-4-5", "Claude Sonnet 4.5"),
+    ("claude-opus-4-5", "Claude Opus 4.5"),
+)
+
+# Static base paths always hidden from guest/group mount namespaces.
+# Add extra host-specific roots via `sandbox_inaccessible_paths` in config.json
+# or env `FEISHU_SANDBOX_INACCESSIBLE_PATHS` (colon-separated).
+STATIC_INACCESSIBLE_PATHS = (
+    "/root",
+    str(BASE_DIR),
+    "/etc/systemd/system",
+)
+
+OWNER_IMAGE_ALLOWED_ROOTS = (f"{BASE_DIR}/", f"{Path.home()}/.gemini/", "/tmp/")
+OWNER_FILE_ALLOWED_ROOTS = (f"{BASE_DIR}/media/", "/tmp/")
+
+OWNER_ONLY_CMDS: set[str] = {
+    "/status",
+    "/users",
+    "/alias",
+    "/block",
+    "/unblock",
+    "/blockgroup",
+    "/unblockgroup",
+    "/resetuser",
+    "/setmodel",
+    "/plugins",
+}
+
+READ_REACTION_CANDIDATES = ("Typing", "OnIt", "Get", "OK", "THUMBSUP")
+DONE_REACTION_CANDIDATES = ("DONE", "OK", "THUMBSUP")
+LOCK_FREE_CMDS = {"/model", "/models", "/task", "/bg", "/tasks", "/cancel", "/help", "帮助", "/status", "/users", "/plugins"}
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    stream=sys.stdout,
+)
+log = logging.getLogger("gravbox")
+
+# Shared locks & process-wide mutable runtime state
+cfg_lock = threading.Lock()
+sessions_lock = threading.Lock()
+acl_lock = threading.Lock()
+seen_lock = threading.Lock()
+chat_locks_guard = threading.Lock()
+workspace_lock = threading.Lock()
+guest_units_lock = threading.Lock()
+models_lock = threading.Lock()
+bg_tasks_lock = threading.Lock()
+guest_semaphore = threading.Semaphore(GUEST_MAX_CONCURRENT)
+guest_bg_semaphore = threading.Semaphore(GUEST_BG_MAX_CONCURRENT)
+
+_seen_msg_ids: collections.deque[str] = collections.deque(maxlen=600)
+_seen_msg_set: set[str] = set()
+_chat_locks: dict[str, threading.Lock] = {}
+active_guest_units: set[str] = set()
+models_cache: tuple[float, list[tuple[str, str]]] = (0.0, [])
+bg_tasks: dict[str, "BackgroundTask"] = {}
+api_client: Any = None
+cfg: dict[str, Any] = {}
+started_at: float = time.time()
+bot_open_id: str = ""
+bot_name: str = ""
+contact_api_disabled: bool = False
+guest_uid_gid: tuple[int, int] | None = None
+resolved_reactions: dict[str, str] = {}
+
+
+@dataclass(frozen=True)
+class RequestContext:
+    chat_id: str
+    chat_type: str  # "p2p" or "group"
+    sender_open_id: str
+    sender_label: str
+    is_owner_p2p: bool
+    session_key: str
+    legacy_session_key: str | None
+    workspace_dir: Path
+    inbox_dir: Path
+    out_dir: Path
+    image_allowed_roots: tuple[str, ...]
+    file_allowed_roots: tuple[str, ...]
+
+
+@dataclass
+class BackgroundTask:
+    task_id: str
+    session_key: str
+    chat_id: str
+    chat_type: str
+    sender_open_id: str
+    sender_label: str
+    reply_to_msg_id: str
+    is_owner_p2p: bool
+    prompt: str
+    summary: str
+    model: str
+    status: str = "queued"
+    created_at: float = 0.0
+    started_at: float = 0.0
+    finished_at: float = 0.0
+    unit_name: str = ""
+    proc: subprocess.Popen | None = None
+    cancelled: bool = False
+
+
+def now_str() -> str:
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def format_duration(secs: float) -> str:
+    s = max(0, int(secs))
+    if s < 60:
+        return f"{s}s"
+    return f"{s // 60}m{s % 60:02d}s"
+
+
+def safe_space_id(raw_id: str, prefix: str) -> str:
+    """Strictly sanitize an open_id or chat_id for use as a single directory name."""
+    s = (raw_id or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{4,80}", s):
+        return s
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", s)[:40] or prefix
+    digest = hashlib.sha256(s.encode("utf-8")).hexdigest()[:12]
+    return f"{cleaned}_{digest}"
+
+
+def short_id(raw_id: str) -> str:
+    s = (raw_id or "").strip()
+    return s[-6:] if len(s) >= 6 else (s or "unknown")
+
+
+def get_guest_uid_gid() -> tuple[int, int]:
+    global guest_uid_gid
+    if guest_uid_gid is not None:
+        return guest_uid_gid
+    if pwd is None:
+        raise RuntimeError("pwd module unavailable on this OS")
+    pw = pwd.getpwnam(GUEST_USER)
+    guest_uid_gid = (pw.pw_uid, pw.pw_gid)
+    return guest_uid_gid
+
+
+def load_config() -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    if CONFIG_PATH.is_file():
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            raw = json.load(f)
+            if isinstance(raw, dict):
+                data.update(raw)
+    elif not (os.environ.get("FEISHU_APP_ID") and os.environ.get("FEISHU_APP_SECRET")):
+        raise FileNotFoundError(
+            f"Missing {CONFIG_PATH} (copy config.example.json -> config.json or set FEISHU_APP_ID / FEISHU_APP_SECRET)"
+        )
+
+    if os.environ.get("FEISHU_APP_ID"):
+        data["app_id"] = os.environ["FEISHU_APP_ID"].strip()
+    if os.environ.get("FEISHU_APP_SECRET"):
+        data["app_secret"] = os.environ["FEISHU_APP_SECRET"].strip()
+    if os.environ.get("FEISHU_OWNER_OPEN_IDS"):
+        ids = [x.strip() for x in os.environ["FEISHU_OWNER_OPEN_IDS"].split(",") if x.strip()]
+        if ids:
+            data["owner_open_ids"] = ids
+    if os.environ.get("GRAVBOX_BACKEND"):
+        data["backend"] = os.environ["GRAVBOX_BACKEND"].strip().lower()
+
+    if not data.get("app_id") or not data.get("app_secret"):
+        raise ValueError("Config must contain non-empty app_id and app_secret")
+    return data
+
+
+def save_config(data: dict[str, Any]) -> None:
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONFIG_PATH)
+    os.chmod(CONFIG_PATH, 0o600)
+
+
+def load_sessions() -> dict[str, str]:
+    if not SESSIONS_PATH.is_file():
+        return {}
+    try:
+        with open(SESSIONS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_sessions(sessions: dict[str, str]) -> None:
+    tmp = SESSIONS_PATH.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sessions, f, ensure_ascii=False, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SESSIONS_PATH)
+    os.chmod(SESSIONS_PATH, 0o600)
+
+
+def load_acl() -> dict[str, Any]:
+    if not ACL_PATH.is_file():
+        return {"users": {}, "groups": {}, "models": {}}
+    try:
+        with open(ACL_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {"users": {}, "groups": {}, "models": {}}
+        data.setdefault("users", {})
+        data.setdefault("groups", {})
+        data.setdefault("models", {})
+        return data
+    except Exception:
+        return {"users": {}, "groups": {}, "models": {}}
+
+
+def save_acl(acl: dict[str, Any]) -> None:
+    tmp = ACL_PATH.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(acl, f, ensure_ascii=False, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, ACL_PATH)
+    os.chmod(ACL_PATH, 0o600)
+
+
+def get_session_lock(session_key: str) -> threading.Lock:
+    with chat_locks_guard:
+        if session_key not in _chat_locks:
+            _chat_locks[session_key] = threading.Lock()
+        return _chat_locks[session_key]
+
+
+def mark_seen(msg_id: str) -> bool:
+    """Return True if msg_id is new; False if duplicate."""
+    with seen_lock:
+        if msg_id in _seen_msg_set:
+            return False
+        if len(_seen_msg_ids) == _seen_msg_ids.maxlen:
+            old = _seen_msg_ids.popleft()
+            _seen_msg_set.discard(old)
+        _seen_msg_ids.append(msg_id)
+        _seen_msg_set.add(msg_id)
+        return True
+
+
+def get_owner_open_ids() -> set[str]:
+    with cfg_lock:
+        owners = cfg.get("owner_open_ids") or cfg.get("allowed_open_ids") or []
+        return {str(x).strip() for x in owners if str(x).strip()}
+
+
+def is_owner_user(open_id: str, chat_type: str = "p2p") -> bool:
+    """Check if open_id is an Owner. Auto-binds ONLY if no owner exists yet on a p2p message."""
+    if not open_id:
+        return False
+    with cfg_lock:
+        owners = cfg.get("owner_open_ids") or cfg.get("allowed_open_ids") or []
+        if not owners and chat_type == "p2p":
+            cfg["owner_open_ids"] = [open_id]
+            if CONFIG_PATH.is_file():
+                try:
+                    save_config(cfg)
+                    log.info("Auto-bound sole owner open_id=%s...", open_id[:10])
+                except Exception as exc:
+                    log.warning("Failed to persist owner open_id: %s", exc)
+            else:
+                log.info("Auto-bound in-memory sole owner open_id=%s... (set FEISHU_OWNER_OPEN_IDS to persist)", open_id[:10])
+            return True
+        return open_id in owners
+
+
+def run_tool_script(script_name: str, args: list[str] | None = None, timeout: int = 45) -> str:
+    """Execute a helper Python script inside `<BASE_DIR>/tools/` using the active interpreter."""
+    cmd = [sys.executable, str(BASE_DIR / "tools" / script_name)] + (args or [])
+    try:
+        p = subprocess.run(cmd, cwd=str(BASE_DIR), capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log.warning("tool script timeout: %s (>%ds)", script_name, timeout)
+        return f"⏱️ 脚本 `{script_name}` 执行超时（>{timeout}s），请稍后重试。"
+    except Exception as exc:
+        log.warning("tool script error (%s): %s", script_name, exc)
+        return f"脚本 `{script_name}` 执行异常：{exc}"
+    out = (p.stdout or "").strip()
+    err = (p.stderr or "").strip()
+    if p.returncode != 0:
+        return f"脚本执行失败 (rc={p.returncode}):\n{err or out}"
+    return out or "（无输出）"

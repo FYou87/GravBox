@@ -1,0 +1,81 @@
+# GravBox Drop-In Plugins
+
+Place custom Python plugins inside this directory (`plugins/<your_plugin>.py`).
+GravBox automatically discovers and loads every `*.py` file here at startup (skipping `_*.py` and `*.example.py`).
+
+> All user plugins (`plugins/*.py` except `*.example.py`) are listed in `.gitignore`, so private/business plugins will never be committed accidentally.
+
+## Quick Start
+
+```bash
+cp plugins/sysinfo.example.py plugins/sysinfo.py
+sudo systemctl restart gravbox
+```
+
+Then send `/plugins` in your Owner private chat to verify it loaded, and try `/ping` or `/sysinfo`.
+
+## Writing a Plugin
+
+Subclass `GravBoxPlugin` and export either `PLUGIN = MyPlugin()` (or `PLUGINS = [...]`):
+
+```python
+from gravbox.plugins import GravBoxPlugin, PluginAPI
+from gravbox.state import RequestContext
+
+
+class GreeterPlugin(GravBoxPlugin):
+    name = "greeter"
+    version = "0.1.0"
+    description = "Simple slash command and reply hook example"
+    scope = "all"  # "owner" (default, fail-closed) or "all" (guests & groups allowed)
+    commands = {"/hello"}
+    lock_free_commands = {"/hello"}
+    help_lines = ["- **`/hello [name]`**：打个招呼"]
+
+    def handle_command(
+        self,
+        ctx: RequestContext,
+        cmd: str,
+        parts: list[str],
+        raw_text: str,
+        api: PluginAPI,
+    ) -> tuple[bool, str, str | None]:
+        who = parts[1] if len(parts) > 1 else ctx.sender_label
+        return True, f"你好，{who}！", "问候"
+
+    def on_before_prompt(self, ctx: RequestContext, prompt: str, api: PluginAPI) -> str:
+        return prompt
+
+    def on_after_reply(self, ctx: RequestContext, reply: str, api: PluginAPI) -> str:
+        return reply
+
+
+PLUGIN = GreeterPlugin()
+```
+
+## Security & Scope Rules
+
+| `scope` | Owner p2p | Guest p2p | Group chat | Shown in Guest/Group `/help`? |
+| :--- | :---: | :---: | :---: | :---: |
+| `"owner"` *(default)* | Allowed | Blocked (`未知指令`) | Blocked (`未知指令`) | No |
+| `"all"` | Allowed | Allowed | Allowed (even without `@mention`) | Yes |
+
+- Core built-in commands (`/new`, `/model`, `/task`, `/status`, `/users`, `/plugins`, etc.) are reserved and cannot be overridden by plugins.
+- Middleware hooks (`on_before_prompt`, `on_after_reply`) follow the same `scope` boundary: an `"owner"` plugin's hooks never execute on Guest or Group messages.
+
+## Disabling / Configuring Plugins in `config.json`
+
+```json
+{
+  "plugins": {
+    "disabled": ["sysinfo"],
+    "config": {
+      "greeter": {
+        "greeting_prefix": "Hi"
+      }
+    }
+  }
+}
+```
+
+Plugins read their own section via `api.get_plugin_config("greeter")`.

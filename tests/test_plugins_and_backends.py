@@ -1,0 +1,319 @@
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+try:
+    import pwd
+except ImportError:
+    pwd = None  # type: ignore[assignment]
+
+IS_POSIX = os.name == "posix" and pwd is not None
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from gravbox import app, backends, commands, feishu_io, state, workspace  # noqa: E402
+from gravbox.backends import AgentBackend  # noqa: E402
+from gravbox.plugins import GravBoxPlugin, plugin_manager  # noqa: E402
+
+
+class DummyCodexBackend(AgentBackend):
+    name = "codex-test"
+    display_name = "Codex Test"
+
+    def build_owner_cmd(self, prompt, conv_id, model, timeout_secs):
+        cmd = ["/usr/local/bin/codex", "exec", prompt]
+        if model:
+            cmd += ["--model", model]
+        return cmd
+
+    def build_guest_inner_cmd(self, prompt, conv_id, model, timeout_secs):
+        cmd = ["/usr/local/bin/codex", "exec", "--sandbox", prompt]
+        if model:
+            cmd += ["--model", model]
+        return cmd
+
+    def parse_output(self, returncode, stdout, stderr, conv_id, is_owner_p2p):
+        return (returncode == 0), (stdout or "").strip(), conv_id or "codex_conv_1"
+
+    def list_models(self):
+        return [("gpt-5-codex", "GPT-5 Codex")]
+
+
+class PluginsAndBackendsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="gravbox_pb_ut_")
+        root = Path(self.tmp.name)
+        self.base_dir = root / "base"
+        self.spaces_dir = root / "spaces"
+        self.plugins_dir = self.base_dir / "plugins"
+        self.plugins_dir.mkdir(parents=True)
+        (self.base_dir / "media" / "inbox").mkdir(parents=True)
+        (self.base_dir / "config.json").write_text(
+            json.dumps({
+                "app_id": "cli_test",
+                "app_secret": "sec_test",
+                "backend": "agy",
+                "owner_open_ids": ["ou_owner_111111"],
+                "plugins": {
+                    "disabled": ["disabled_demo"],
+                    "config": {
+                        "public_greet": {"prefix": "Hola"},
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        self.orig_attrs = {
+            "BASE_DIR": state.BASE_DIR,
+            "SPACES_DIR": state.SPACES_DIR,
+            "USERS_SPACES_DIR": state.USERS_SPACES_DIR,
+            "GROUPS_SPACES_DIR": state.GROUPS_SPACES_DIR,
+            "CONFIG_PATH": state.CONFIG_PATH,
+            "SESSIONS_PATH": state.SESSIONS_PATH,
+            "ACL_PATH": state.ACL_PATH,
+            "STATIC_INACCESSIBLE_PATHS": state.STATIC_INACCESSIBLE_PATHS,
+            "cfg": state.cfg,
+            "bot_open_id": state.bot_open_id,
+            "bot_name": state.bot_name,
+            "contact_api_disabled": state.contact_api_disabled,
+            "api_client": state.api_client,
+            "guest_uid_gid": state.guest_uid_gid,
+        }
+
+        state.BASE_DIR = self.base_dir
+        state.SPACES_DIR = self.spaces_dir
+        state.USERS_SPACES_DIR = self.spaces_dir / "users"
+        state.GROUPS_SPACES_DIR = self.spaces_dir / "groups"
+        state.CONFIG_PATH = self.base_dir / "config.json"
+        state.SESSIONS_PATH = self.base_dir / "sessions.json"
+        state.ACL_PATH = self.base_dir / "users_acl.json"
+        state.STATIC_INACCESSIBLE_PATHS = ("/root", str(self.base_dir), "/etc/systemd/system")
+        state.cfg = state.load_config()
+        state.bot_open_id = "ou_bot_000000"
+        state.bot_name = "GravBoxBot"
+        state.contact_api_disabled = True
+        state.api_client = None
+        plugin_manager.reset()
+
+        self._posix_patches: list = []
+        if not IS_POSIX:
+            state.guest_uid_gid = (988, 988)
+            p_chown = mock.patch.object(os, "chown", create=True)
+            p_chown.start()
+            self._posix_patches.append(p_chown)
+
+    def tearDown(self) -> None:
+        plugin_manager.reset()
+        backends.unregister_backend("codex-test")
+        for p in self._posix_patches:
+            p.stop()
+        for k, v in self.orig_attrs.items():
+            setattr(state, k, v)
+        self.tmp.cleanup()
+
+    def test_dropin_plugin_autodiscovery_skip_rules_and_disabled_list(self) -> None:
+        # Should be skipped: *.example.py and _*.py
+        (self.plugins_dir / "ignored.example.py").write_text(
+            "raise RuntimeError('example file MUST NOT be imported')\n",
+            encoding="utf-8",
+        )
+        (self.plugins_dir / "_helper.py").write_text(
+            "raise RuntimeError('underscore file MUST NOT be imported')\n",
+            encoding="utf-8",
+        )
+        # Should be skipped by config.json plugins.disabled
+        (self.plugins_dir / "disabled_demo.py").write_text(
+            "from gravbox.plugins import GravBoxPlugin\n"
+            "class DisabledPlugin(GravBoxPlugin):\n"
+            "    name = 'disabled_demo'\n"
+            "    commands = {'/nope'}\n"
+            "PLUGIN = DisabledPlugin()\n",
+            encoding="utf-8",
+        )
+        # Owner-only plugin attempting to override core /help (must ignore /help, keep /ops)
+        (self.plugins_dir / "ops.py").write_text(
+            "from gravbox.plugins import GravBoxPlugin\n"
+            "class OpsPlugin(GravBoxPlugin):\n"
+            "    name = 'ops'\n"
+            "    version = '1.2.0'\n"
+            "    description = 'Owner ops tools'\n"
+            "    scope = 'owner'\n"
+            "    commands = {'/ops', '/help'}\n"
+            "    help_lines = ['- **`/ops`**：管理员运维检查']\n"
+            "    def handle_command(self, ctx, cmd, parts, raw_text, api):\n"
+            "        if cmd == '/ops':\n"
+            "            return True, f'OPS_OK:{ctx.sender_open_id}', 'Ops'\n"
+            "        return False, '', None\n"
+            "PLUGIN = OpsPlugin()\n",
+            encoding="utf-8",
+        )
+        # Public scope='all' plugin reading plugins.config
+        (self.plugins_dir / "public_greet.py").write_text(
+            "from gravbox.plugins import GravBoxPlugin\n"
+            "class PublicGreet(GravBoxPlugin):\n"
+            "    name = 'public_greet'\n"
+            "    version = '0.9.0'\n"
+            "    description = 'Public greeter'\n"
+            "    scope = 'all'\n"
+            "    commands = {'/hello'}\n"
+            "    lock_free_commands = {'/hello'}\n"
+            "    help_lines = ['- **`/hello`**：全员打招呼']\n"
+            "    def handle_command(self, ctx, cmd, parts, raw_text, api):\n"
+            "        if cmd == '/hello':\n"
+            "            prefix = api.get_plugin_config(self.name).get('prefix', 'Hi')\n"
+            "            return True, f'{prefix} {ctx.sender_label}', 'Greet'\n"
+            "        return False, '', None\n"
+            "PLUGIN = PublicGreet()\n",
+            encoding="utf-8",
+        )
+
+        _, ctx_owner = workspace.build_request_context("oc_owner_p2p", "p2p", "ou_owner_111111")
+        _, ctx_guest = workspace.build_request_context("oc_p2p_a", "p2p", "ou_alice_aaaaaa")
+        _, ctx_group = workspace.build_request_context("oc_group_111111", "group", "ou_owner_111111")
+        assert ctx_owner and ctx_guest and ctx_group
+
+        # Owner sees both plugins in /plugins and disabled_demo is excluded
+        h_pl, r_pl, _ = commands.handle_builtin_command(ctx_owner, "/plugins")
+        self.assertTrue(h_pl)
+        self.assertIn("ops", r_pl)
+        self.assertIn("public_greet", r_pl)
+        self.assertNotIn("disabled_demo", r_pl)
+
+        # Core /help is NOT hijacked
+        _, owner_help, _ = commands.handle_builtin_command(ctx_owner, "/help")
+        self.assertIn("/ops", owner_help)
+        self.assertIn("/hello", owner_help)
+
+        # Owner can call /ops; guest & owner-in-group are blocked and don't see /ops in /help
+        h_ops, r_ops, _ = commands.handle_builtin_command(ctx_owner, "/ops")
+        self.assertTrue(h_ops)
+        self.assertEqual(r_ops, "OPS_OK:ou_owner_111111")
+
+        for ctx in (ctx_guest, ctx_group):
+            h_bad, r_bad, _ = commands.handle_builtin_command(ctx, "/ops")
+            self.assertTrue(h_bad)
+            self.assertIn("未知指令", r_bad)
+            _, h_txt, _ = commands.handle_builtin_command(ctx, "/help")
+            self.assertNotIn("/ops", h_txt)
+            self.assertIn("/hello", h_txt)
+
+            # Public scope='all' plugin works for guests & groups and reads plugins.config
+            h_pub, r_pub, _ = commands.handle_builtin_command(ctx, "/hello")
+            self.assertTrue(h_pub)
+            self.assertTrue(r_pub.startswith("Hola "))
+
+        # Group direct command discovery includes scope='all' /hello but NOT scope='owner' /ops
+        empty_msg = types.SimpleNamespace(mentions=[])
+        direct = plugin_manager.get_group_direct_commands()
+        self.assertTrue(feishu_io.is_group_message_for_bot(empty_msg, "/hello", [], extra_group_cmds=direct))
+        self.assertFalse(feishu_io.is_group_message_for_bot(empty_msg, "/ops", [], extra_group_cmds=direct))
+
+        # Lock-free plugin command runs even while session lock is held
+        lock = state.get_session_lock(ctx_guest.session_key)
+        replies: list[str] = []
+        with lock, mock.patch.object(feishu_io, "send_reply", side_effect=lambda *a, **kw: replies.append(a[2])):
+            app.process_message(ctx_guest, "om_lf_plugin", "/hello")
+        self.assertEqual(len(replies), 1)
+        self.assertTrue(replies[0].startswith("Hola "))
+
+    def test_plugin_middleware_hooks_scope_isolation_and_error_resilience(self) -> None:
+        class OwnerHookPlugin(GravBoxPlugin):
+            name = "owner_hook"
+            scope = "owner"
+
+            def on_before_prompt(self, ctx, prompt, api):
+                return f"[OWNER_TAG] {prompt}"
+
+            def on_after_reply(self, ctx, reply, api):
+                return f"{reply} [OWNER_FOOTER]"
+
+        class PublicHookPlugin(GravBoxPlugin):
+            name = "public_hook"
+            scope = "all"
+
+            def on_before_prompt(self, ctx, prompt, api):
+                return f"[PUB] {prompt}"
+
+            def on_after_reply(self, ctx, reply, api):
+                return f"{reply} [PUB_END]"
+
+        class BrokenHookPlugin(GravBoxPlugin):
+            name = "broken_hook"
+            scope = "all"
+
+            def on_before_prompt(self, ctx, prompt, api):
+                raise RuntimeError("boom before")
+
+            def on_after_reply(self, ctx, reply, api):
+                raise RuntimeError("boom after")
+
+        api = commands.build_plugin_api()
+        plugin_manager.load_all(api=api, force=True)
+        plugin_manager.register_plugin(OwnerHookPlugin(), api=api)
+        plugin_manager.register_plugin(PublicHookPlugin(), api=api)
+        plugin_manager.register_plugin(BrokenHookPlugin(), api=api)
+
+        _, ctx_owner = workspace.build_request_context("oc_owner_p2p", "p2p", "ou_owner_111111")
+        _, ctx_guest = workspace.build_request_context("oc_p2p_a", "p2p", "ou_alice_aaaaaa")
+        assert ctx_owner and ctx_guest
+
+        seen_prompts: list[str] = []
+        sent_replies: list[str] = []
+
+        def fake_run_agent(prompt, conv_id, req_ctx):
+            seen_prompts.append(prompt)
+            return True, "RAW_REPLY", "conv_1"
+
+        with mock.patch.object(app, "run_agent", side_effect=fake_run_agent), mock.patch.object(
+            feishu_io, "send_reply", side_effect=lambda *a, **kw: sent_replies.append(a[2])
+        ):
+            app._process_message_locked(ctx_owner, "om_o", "hello")
+            app._process_message_locked(ctx_guest, "om_g", "hello")
+
+        # Owner gets both owner_hook and public_hook; broken_hook fails safely
+        self.assertEqual(seen_prompts[0], "[PUB] [OWNER_TAG] hello")
+        self.assertEqual(sent_replies[0], "RAW_REPLY [OWNER_FOOTER] [PUB_END]")
+
+        # Guest MUST NOT run owner_hook, only public_hook
+        self.assertEqual(seen_prompts[1], "[PUB] hello")
+        self.assertNotIn("OWNER_TAG", seen_prompts[1])
+        self.assertEqual(sent_replies[1], "RAW_REPLY [PUB_END]")
+        self.assertNotIn("OWNER_FOOTER", sent_replies[1])
+
+    def test_backend_registry_registration_switching_and_sandbox_wrapping(self) -> None:
+        self.assertIn("agy", backends.list_backends())
+        self.assertEqual(backends.get_backend().name, "agy")
+
+        dummy = DummyCodexBackend()
+        backends.register_backend(dummy)
+        self.assertIn("codex-test", backends.list_backends())
+
+        state.cfg["backend"] = "codex-test"
+        active = backends.get_backend()
+        self.assertIs(active, dummy)
+        self.assertEqual(active.list_models(), [("gpt-5-codex", "GPT-5 Codex")])
+
+        # Guest command inherits the exact same fail-closed systemd-run sandbox automatically!
+        _, ctx_a = workspace.build_request_context("oc_p2p_a", "p2p", "ou_alice_aaaaaa")
+        assert ctx_a is not None
+        cmd = active.build_guest_cmd("write tests", None, ctx_a.workspace_dir, unit_name="feishu-codex-test")
+        self.assertIn("--unit=feishu-codex-test", cmd)
+        self.assertIn("ProtectSystem=strict", " ".join(cmd))
+        self.assertIn(f"BindPaths={ctx_a.workspace_dir.resolve()}", cmd)
+        self.assertIn("/usr/local/bin/codex", cmd)
+
+        # Unknown backend raises clear KeyError
+        state.cfg["backend"] = "nonexistent-cli"
+        with self.assertRaises(KeyError):
+            backends.get_backend()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
