@@ -1,0 +1,9 @@
+{
+  "app_id": "cli_xxxxxxxxxxxxxxxx",
+  "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "owner_open_ids": [],
+  "sandbox_inaccessible_paths": [],
+  "owner_image_roots": [],
+  "owner_file_roots": [],
+  "status_services": []
+}

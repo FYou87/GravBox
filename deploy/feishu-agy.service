@@ -1,0 +1,30 @@
+[Unit]
+Description=GravBox - Feishu Multi-User Sandboxed Antigravity Bot Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/feishu-agy
+Environment=FEISHU_AGY_BASE_DIR=/opt/feishu-agy
+Environment=FEISHU_AGY_SPACES_DIR=/opt/feishu-agy-spaces
+Environment=AGY_BIN=/root/.local/bin/agy
+Environment=GUEST_AGY_BIN=/usr/local/bin/agy
+Environment=GUEST_USER=agy-guest
+Environment=GUEST_GROUP=agy-guest
+Environment=GUEST_HOME=/home/agy-guest
+Environment=GUEST_MEMORY_MAX=2048M
+Environment=GUEST_CPU_QUOTA=150%
+Environment=GUEST_TASKS_MAX=256
+# Optional: load extra overrides from /opt/feishu-agy/.env if present
+EnvironmentFile=-/opt/feishu-agy/.env
+ExecStart=/opt/feishu-agy/venv/bin/python /opt/feishu-agy/bot.py
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

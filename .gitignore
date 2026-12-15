@@ -1,0 +1,24 @@
+# Secrets & local runtime state (NEVER commit!)
+config.json
+feishu_bot.json
+.env
+sessions.json
+users_acl.json
+custom_commands.py
+GEMINI.md
+MEMORY.md
+
+# Runtime media, backups & logs
+media/
+backups/
+*.log
+*.tmp
+
+# Python artifacts
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db
