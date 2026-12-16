@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import types
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -310,6 +311,89 @@ class GroupChatAndBusTests(unittest.TestCase):
         assert h2 is not None
         self.assertEqual(h2["to_bot"], "opencode")
         self.assertEqual(h2["prompt"], "打个招呼")
+
+    def test_group_reply_modes_free_smart_and_anti_collision(self):
+        state.cfg["group_bus"]["bot_handle"] = "agy"
+        state.bot_open_id = "ou_bot_agy"
+        state.bot_name = "BotA"
+        _, ctx_g = workspace.build_request_context("oc_group_mode", "group", "ou_user1")
+        assert ctx_g is not None
+
+        # 1. Default mode is 'at' (non-@ messages do not trigger)
+        self.assertEqual(state.get_group_reply_mode("oc_group_mode"), "at")
+        self.assertEqual(app._resolve_non_mention_group_mode("oc_group_mode"), "")
+
+        # 2. Switch to 'free' mode via /groupmode free
+        h_free, r_free, _ = commands.handle_builtin_command(ctx_g, "/groupmode free")
+        self.assertTrue(h_free)
+        self.assertIn("免 `@` 直接聊", r_free)
+        self.assertIn("@agy", r_free)
+        self.assertEqual(app._resolve_non_mention_group_mode("oc_group_mode"), "free")
+
+        # Explicit @other_bot MUST NOT be hijacked even in free mode!
+        other_mention = SimpleNamespace(
+            key="@_user_1",
+            name="BotB",
+            id=SimpleNamespace(open_id="ou_bot_opencode"),
+        )
+        fake_msg_other = SimpleNamespace(mentions=[other_mention])
+        self.assertFalse(feishu_io.is_group_message_for_bot(fake_msg_other, "@_user_1 /groupinfo", []))
+        self.assertTrue(feishu_io.has_any_mention(fake_msg_other, []))
+
+        # 3. Handover free-mode ownership to Bot B (@opencode) -> Bot A automatically yields!
+        state.cfg["group_bus"]["bot_handle"] = "opencode"
+        h_takeover, r_to, _ = commands.handle_builtin_command(ctx_g, "/groupmode free")
+        self.assertTrue(h_takeover)
+        self.assertIn("@opencode", r_to)
+        self.assertEqual(app._resolve_non_mention_group_mode("oc_group_mode"), "free")
+        state.cfg["group_bus"]["bot_handle"] = "agy"
+        self.assertEqual(app._resolve_non_mention_group_mode("oc_group_mode"), "")
+
+        # 4. Atomic claim_group_message guarantees at most 1 winner per msg_id
+        self.assertTrue(group_bus.claim_group_message("oc_group_mode", "om_race_1", bot_handle="agy"))
+        self.assertFalse(group_bus.claim_group_message("oc_group_mode", "om_race_1", bot_handle="opencode"))
+
+        # 5. Smart mode: [[NO_REPLY]] suppresses Feishu reply, real answer sends normally
+        h_smart, r_smart, _ = commands.handle_builtin_command(ctx_g, "/groupmode smart")
+        self.assertTrue(h_smart)
+        self.assertIn("智能插话", r_smart)
+        self.assertEqual(app._resolve_non_mention_group_mode("oc_group_mode"), "smart")
+
+        sent_smart: list[str] = []
+        seen_prompts: list[str] = []
+
+        def fake_smart_quiet(prompt, conv_id, req_ctx):
+            seen_prompts.append(prompt)
+            return True, "[[NO_REPLY]]", "cid_smart"
+
+        with mock.patch.object(app, "run_agent", side_effect=fake_smart_quiet), mock.patch.object(
+            feishu_io, "send_reply", side_effect=lambda cid, mid, txt, **kw: sent_smart.append(txt)
+        ):
+            ok_q = app.process_message(ctx_g, "om_chatter_1", "哈哈好的", smart_passive=True)
+        self.assertFalse(ok_q)
+        self.assertEqual(sent_smart, [])
+        self.assertIn("免 @ 智能插话模式", seen_prompts[0])
+
+        def fake_smart_answer(prompt, conv_id, req_ctx):
+            return True, "可以，帮你查一下。", "cid_smart"
+
+        with mock.patch.object(app, "run_agent", side_effect=fake_smart_answer), mock.patch.object(
+            feishu_io, "send_reply", side_effect=lambda cid, mid, txt, **kw: sent_smart.append(txt)
+        ):
+            ok_a = app.process_message(ctx_g, "om_ask_1", "谁知道 Python 3.12 怎么装？", smart_passive=True)
+        self.assertTrue(ok_a)
+        self.assertEqual(sent_smart, ["可以，帮你查一下。"])
+
+        # 6. /stop pauses non-@ auto-replies until /resume, and /groupmode at restores @-only
+        commands.handle_builtin_command(ctx_g, "/stop")
+        self.assertEqual(app._resolve_non_mention_group_mode("oc_group_mode"), "")
+        commands.handle_builtin_command(ctx_g, "/resume")
+        self.assertEqual(app._resolve_non_mention_group_mode("oc_group_mode"), "smart")
+
+        h_at, r_at, _ = commands.handle_builtin_command(ctx_g, "/groupmode at")
+        self.assertTrue(h_at)
+        self.assertIn("仅 `@` 触发", r_at)
+        self.assertEqual(app._resolve_non_mention_group_mode("oc_group_mode"), "")
 
 
 if __name__ == "__main__":

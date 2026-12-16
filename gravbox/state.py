@@ -136,7 +136,10 @@ LOCK_FREE_CMDS = {
     "/resume",
     "/groupinfo",
     "/groupname",
+    "/groupmode",
 }
+
+VALID_GROUP_REPLY_MODES = ("at", "free", "smart")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -334,6 +337,37 @@ def save_acl(acl: dict[str, Any]) -> None:
     os.chmod(tmp, 0o600)
     os.replace(tmp, ACL_PATH)
     os.chmod(ACL_PATH, 0o600)
+
+
+def get_group_reply_mode(chat_id: str) -> str:
+    """Return per-group reply mode for this bot instance: 'at' (default), 'free', or 'smart'."""
+    with cfg_lock:
+        default_mode = str(cfg.get("default_group_reply_mode") or "at").strip().lower()
+    if default_mode not in VALID_GROUP_REPLY_MODES:
+        default_mode = "at"
+    if not chat_id:
+        return default_mode
+    with acl_lock:
+        acl = load_acl()
+        g = (acl.get("groups") or {}).get(chat_id)
+        if isinstance(g, dict):
+            mode = str(g.get("reply_mode") or "").strip().lower()
+            if mode in VALID_GROUP_REPLY_MODES:
+                return mode
+    return default_mode
+
+
+def set_group_reply_mode(chat_id: str, mode: str) -> str:
+    """Persist per-group reply mode ('at' | 'free' | 'smart') in users_acl.json."""
+    clean = (mode or "at").strip().lower()
+    if clean not in VALID_GROUP_REPLY_MODES:
+        clean = "at"
+    with acl_lock:
+        acl = load_acl()
+        g = acl.setdefault("groups", {}).setdefault(chat_id, {})
+        g["reply_mode"] = clean
+        save_acl(acl)
+    return clean
 
 
 def get_session_lock(session_key: str) -> threading.Lock:

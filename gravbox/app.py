@@ -55,6 +55,38 @@ def _resolve_quoted_block(ctx: state.RequestContext, parent_id: str) -> str:
     return f"[引用回复 | 原消息发送者: {sender_lbl or '群成员'}]\n{snippet[:600]}\n[/引用回复]"
 
 
+_NO_REPLY_TOKENS = {"[[NO_REPLY]]", "[NO_REPLY]", "NO_REPLY"}
+
+
+def _is_no_reply(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return False
+    up = s.upper()
+    return up in _NO_REPLY_TOKENS or up.startswith("[[NO_REPLY]]")
+
+
+def _resolve_non_mention_group_mode(chat_id: str) -> str:
+    """
+    Return 'free' or 'smart' if THIS bot instance should respond to an unmentioned group
+    message in `chat_id`, otherwise '' (stay passive).
+    Respects `/stop` pause and shared-bus single-owner designation to prevent multi-bot spam.
+    """
+    if not chat_id:
+        return ""
+    if group_bus.is_enabled():
+        paused, _ = group_bus.is_group_paused(chat_id)
+        if paused:
+            return ""
+        bus_owner, bus_mode = group_bus.get_group_free_owner(chat_id)
+        if bus_owner:
+            if bus_owner == group_bus.get_bot_handle() and bus_mode in ("free", "smart"):
+                return bus_mode
+            return ""
+    local_mode = state.get_group_reply_mode(chat_id)
+    return local_mode if local_mode in ("free", "smart") else ""
+
+
 def process_message(
     ctx: state.RequestContext,
     msg_id: str,
@@ -64,6 +96,7 @@ def process_message(
     read_reaction_id: str | None = None,
     parent_id: str = "",
     handoff_meta: dict[str, Any] | None = None,
+    smart_passive: bool = False,
 ) -> bool:
     api = commands.build_plugin_api()
     plugin_manager.ensure_loaded(api=api)
@@ -121,6 +154,7 @@ def process_message(
                 api=api,
                 parent_id=parent_id,
                 handoff_meta=handoff_meta,
+                smart_passive=smart_passive,
             )
     except Exception as exc:
         state.log.exception(
@@ -150,6 +184,7 @@ def _process_message_locked(
     api=None,
     parent_id: str = "",
     handoff_meta: dict[str, Any] | None = None,
+    smart_passive: bool = False,
 ) -> bool:
     eff_api = api or commands.build_plugin_api()
     plugin_manager.ensure_loaded(api=eff_api)
@@ -267,6 +302,11 @@ def _process_message_locked(
             core_prompt = f"{handoff_hdr}\n{body_with_quote}"
         else:
             core_prompt = memory_bridge.build_group_prompt_with_speaker_memory(ctx, body_with_quote)
+            if smart_passive:
+                core_prompt = (
+                    "[免 @ 智能插话模式：本条群消息未直接 @ 你。如果只是群友间简短寒暄、附和或无需 AI 介入，请仅输出 [[NO_REPLY]] 保持静默不刷屏；若包含提问、讨论或需要协助，请正常简洁回复。]\n"
+                    + core_prompt
+                )
         prefix_parts = [p for p in (roster_block, timeline_block) if p]
         agent_prompt = ("\n\n".join(prefix_parts) + "\n\n" + core_prompt) if prefix_parts else core_prompt
     else:
@@ -342,6 +382,10 @@ def _process_message_locked(
             sessions = state.load_sessions()
             sessions[ctx.session_key] = new_cid
             state.save_sessions(sessions)
+
+    if ok and smart_passive and _is_no_reply(reply):
+        state.log.info("smart group passive skipped reply chat=%s msg=%s", ctx.chat_id[:10], msg_id[:12])
+        return False
 
     handoff_footer = ""
     if ok:
@@ -535,6 +579,7 @@ def _dispatch_worker(
     file_items: list[tuple[str, str]],
     unsupported_mtype: str = "",
     parent_id: str = "",
+    smart_passive: bool = False,
 ) -> None:
     try:
         allowed, ctx = workspace.build_request_context(chat_id, chat_type, sender_open_id)
@@ -556,7 +601,11 @@ def _dispatch_worker(
                     template="orange",
                 )
             return
-        read_reaction_id = feishu_io.add_reaction(msg_id, "Typing", fallbacks=state.READ_REACTION_CANDIDATES[1:])
+        read_reaction_id = (
+            None
+            if smart_passive
+            else feishu_io.add_reaction(msg_id, "Typing", fallbacks=state.READ_REACTION_CANDIDATES[1:])
+        )
         process_message(
             ctx,
             msg_id,
@@ -565,6 +614,7 @@ def _dispatch_worker(
             file_items,
             read_reaction_id=read_reaction_id,
             parent_id=parent_id,
+            smart_passive=smart_passive,
         )
     except Exception:
         state.log.exception("dispatch_worker error chat=%s msg=%s", chat_id[:10], msg_id[:12])
@@ -634,23 +684,43 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
             return
 
         plugin_manager.ensure_loaded(api=commands.build_plugin_api())
-        if chat_type == "group" and not feishu_io.is_group_message_for_bot(
-            msg,
-            text,
-            post_at_ids,
-            extra_group_cmds=plugin_manager.get_group_direct_commands(),
-        ):
-            # Passively record human discussion into local Group Bus timeline for future @mentions
-            passive_txt = feishu_io.strip_bot_mentions(text, msg.mentions) if (text and msg.mentions) else text
-            if passive_txt:
-                t_rec = threading.Thread(
-                    target=_record_passive_group_msg,
-                    args=(chat_id, sender_open_id, msg_id, passive_txt, parent_id),
-                    daemon=True,
+        smart_passive = False
+        if chat_type == "group":
+            explicitly_for_bot = feishu_io.is_group_message_for_bot(
+                msg,
+                text,
+                post_at_ids,
+                extra_group_cmds=plugin_manager.get_group_direct_commands(),
+            )
+            has_mentions = feishu_io.has_any_mention(msg, post_at_ids)
+            if explicitly_for_bot and not has_mentions:
+                # Bare slash command in a multi-bot group: deduplicate /groupmode so bots don't double-reply
+                toks = (text or "").strip().split()
+                if toks and toks[0].lower() == "/groupmode":
+                    if len(toks) >= 2 and toks[1].strip().lower() in ("at", "mention", "off", "close", "关"):
+                        state.set_group_reply_mode(chat_id, "at")
+                    if not group_bus.claim_group_message(chat_id, f"cmd_gm_{msg_id}"):
+                        return
+            elif not explicitly_for_bot:
+                free_mode = (
+                    _resolve_non_mention_group_mode(chat_id)
+                    if (not has_mentions and (text or image_keys or file_items))
+                    else ""
                 )
-                t_rec.start()
-            state.log.debug("Recorded passive group msg chat=%s msg=%s", chat_id[:10], msg_id[:12])
-            return
+                if free_mode in ("free", "smart") and group_bus.claim_group_message(chat_id, msg_id):
+                    smart_passive = free_mode == "smart"
+                else:
+                    # Passively record human discussion into local Group Bus timeline for future @mentions
+                    passive_txt = feishu_io.strip_bot_mentions(text, msg.mentions) if (text and msg.mentions) else text
+                    if passive_txt:
+                        t_rec = threading.Thread(
+                            target=_record_passive_group_msg,
+                            args=(chat_id, sender_open_id, msg_id, passive_txt, parent_id),
+                            daemon=True,
+                        )
+                        t_rec.start()
+                    state.log.debug("Recorded passive group msg chat=%s msg=%s", chat_id[:10], msg_id[:12])
+                    return
 
         if text and msg.mentions:
             text = feishu_io.strip_bot_mentions(text, msg.mentions)
@@ -659,7 +729,7 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
 
         t = threading.Thread(
             target=_dispatch_worker,
-            args=(chat_id, chat_type, sender_open_id, msg_id, text, image_keys, file_items, "", parent_id),
+            args=(chat_id, chat_type, sender_open_id, msg_id, text, image_keys, file_items, "", parent_id, smart_passive),
             daemon=True,
         )
         t.start()

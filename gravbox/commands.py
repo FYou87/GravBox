@@ -478,13 +478,19 @@ def handle_builtin_command(
         bot_names = ", ".join(f"`@{b['bot_handle']}`" for b in bots) or f"`@{group_bus.get_bot_handle()}`"
         share_me = "✅开启" if memory_bridge.get_user_share_memory_flag(ctx.sender_open_id) else "🔒关闭"
         pause_txt = f"⏸️ 已暂停（剩 {int(rem)}s）" if paused else "✅ 正常"
+        bus_owner, bus_mode = group_bus.get_group_free_owner(ctx.chat_id)
+        local_mode = state.get_group_reply_mode(ctx.chat_id)
+        eff_mode = bus_mode if (bus_owner == group_bus.get_bot_handle()) else ("at" if bus_owner else local_mode)
+        mode_labels = {"at": "仅 `@` 触发 (`at`)", "free": "免 `@` 直接聊 (`free`)", "smart": "免 `@` 智能插话 (`smart`)"}
+        owner_note = f" · 本群免 `@` 响应：`@{bus_owner}`" if bus_owner else ""
         msg = (
             f"**群聊档案：{title}** (`...{state.short_id(ctx.chat_id)}`)\n"
             f"- 当前后端：`{active_b.display_name}` | 群模型：`{cur_m}`\n"
+            f"- 群触发模式：{mode_labels.get(eff_mode, eff_mode)}{owner_note}\n"
             f"- 已互动成员：**{len(members)}** 人 | 群近期上下文记录：**{tl_cnt}** 条\n"
             f"- 你的个人记忆进群状态：{share_me}（`/sharememory on|off`）\n"
             f"- 群协作总线：{pause_txt} | 在线机器人：{bot_names}\n"
-            f"- 常用群指令：`/groupname <新群名>` · `/bots` · `/relay <bot> <任务>` · `/stop` · `/resume`"
+            f"- 常用群指令：`/groupmode [at|free|smart]` · `/groupname <新群名>` · `/bots` · `/relay <bot> <任务>` · `/stop` · `/resume`"
         )
         return True, msg, "群聊信息"
 
@@ -518,6 +524,81 @@ def handle_builtin_command(
             return True, f"已将群 `...{state.short_id(matched)}` 名称设为 **{split3[2].strip()[:40]}**。", "群名已更新"
         return True, "请在群内发送 `/groupname <名称>` 设置群显示名。", "参数提示"
 
+    if cmd == "/groupmode":
+        mode_desc = {
+            "at": "仅 `@` 触发（`at`）：必须 `@机器人` 才回复，其他消息静默记入上下文",
+            "free": "免 `@` 直接聊（`free`）：群里直接发消息就会回复；显式 `@` 其他人或其他机器人时绝不抢答",
+            "smart": "免 `@` 智能插话（`smart`）：直接发消息由模型判断是否需介入，纯群友闲聊自动静默不刷屏",
+        }
+        self_h = group_bus.get_bot_handle()
+        if ctx.chat_type == "group":
+            if len(parts) < 2:
+                bus_owner, bus_mode = group_bus.get_group_free_owner(ctx.chat_id)
+                local_mode = state.get_group_reply_mode(ctx.chat_id)
+                eff_mode = bus_mode if (bus_owner == self_h) else ("at" if bus_owner else local_mode)
+                owner_txt = f"`@{bus_owner}`（`{bus_mode}`）" if bus_owner else "无（全部仅 `@` 触发）"
+                return (
+                    True,
+                    f"**当前群触发模式**（本机器人 `@{self_h}`）：**`{eff_mode}`**\n"
+                    f"- 本群免 `@` 主响应机器人：{owner_txt}\n\n"
+                    f"可选模式：\n"
+                    f"- `/groupmode at` — {mode_desc['at']}\n"
+                    f"- `/groupmode free` — {mode_desc['free']}\n"
+                    f"- `/groupmode smart` — {mode_desc['smart']}\n"
+                    f"\n提示：多机器人同群时，对谁发 `@某机器人 /groupmode free` 即由谁接管免 `@` 响应（防抢答）；免 `@` 需飞书开放平台开启 `im:message.group_msg` 权限。",
+                    "群触发模式",
+                )
+            raw_m = parts[1].strip().lower()
+            alias_map = {
+                "at": "at",
+                "mention": "at",
+                "off": "at",
+                "close": "at",
+                "关": "at",
+                "free": "free",
+                "all": "free",
+                "on": "free",
+                "open": "free",
+                "开": "free",
+                "smart": "smart",
+                "auto": "smart",
+                "智能": "smart",
+            }
+            new_m = alias_map.get(raw_m)
+            if not new_m:
+                return True, "用法：`/groupmode [at|free|smart]`（`at`=仅 `@` 回复，`free`=免 `@` 直接聊，`smart`=免 `@` 智能插话）。", "参数提示"
+            state.set_group_reply_mode(ctx.chat_id, new_m)
+            if new_m in ("free", "smart"):
+                group_bus.set_group_free_owner(ctx.chat_id, self_h, new_m)
+                return (
+                    True,
+                    f"✅ 已将本群切换为 **{mode_desc[new_m]}**\n"
+                    f"- 本群免 `@` 主响应已绑定为 **`@{self_h}`**（同群其他机器人自动退让，不会同时抢答；显式 `@` 其他机器人仍会精准路由给对方）。\n"
+                    f"- 随时可发 `/groupmode at` 恢复仅 `@` 回复，或 `@其他机器人 /groupmode {new_m}` 切换主响应。",
+                    "群触发模式已更新",
+                )
+            group_bus.set_group_free_owner(ctx.chat_id, "", "at")
+            return True, f"🔒 已恢复本群为 **{mode_desc['at']}**。", "群触发模式已更新"
+
+        if ctx.is_owner_p2p:
+            if len(parts) < 3:
+                return True, "用法：`/groupmode <群chat_id或后6位> <at|free|smart>`。", "参数提示"
+            raw_m = parts[2].strip().lower()
+            if raw_m not in state.VALID_GROUP_REPLY_MODES:
+                return True, "模式仅支持：`at`、`free`、`smart`。", "参数提示"
+            with state.acl_lock:
+                acl = state.load_acl()
+                matched, err = _match_id_key(acl.get("groups") or {}, parts[1].strip())
+            if not matched:
+                return True, err, "未找到群聊"
+            state.set_group_reply_mode(matched, raw_m)
+            if raw_m in ("free", "smart"):
+                group_bus.set_group_free_owner(matched, self_h, raw_m)
+            else:
+                group_bus.set_group_free_owner(matched, "", "at")
+            return True, f"已将群 `...{state.short_id(matched)}` 的触发模式设为 **`{raw_m}`**（本机 `@{self_h}`）。", "群触发模式已更新"
+        return True, "请在群内发送 `/groupmode [at|free|smart]` 切换群触发模式。", "参数提示"
+
     if cmd in ("/help", "帮助"):
         active_backend = backends.get_backend_for_context(ctx)
         plugin_help_lines = plugin_manager.get_help_lines(ctx)
@@ -529,7 +610,7 @@ def handle_builtin_command(
                     f"**GravBox（{active_backend.display_name}）飞书群聊助手 · 使用说明**\n"
                     "- **群内对话**：`@机器人` 后直接发文字、图片、图文或文件即可对话\n"
                     "- **跨群认识与公共记忆**：群内共享公共记忆并自动识别发言人（可只读衔接你的个人背景；自动保留近期群上下文与引用回复；回私聊也能同步查阅本群公共记忆）\n"
-                    "- **`/groupinfo` · `/groupname <名>`**：查看本群状态或设置友好群名称\n"
+                    "- **`/groupinfo` · `/groupname <名>` · `/groupmode [at|free|smart]`**：查看群状态、命名群聊或切换免 `@` 触发模式\n"
                     "- **`/bots` · `/relay <bot> <任务>` · `/stop` · `/resume`**：多机器人同群协作、手动接棒与急停熔断\n"
                     "- **`/sharememory [on|off]`**：控制你在群里发言时是否只读带入你的私聊记忆（私聊间始终严格隔离）\n"
                     "- **`/model [编号|模型|default]`**：查看或自由切换本群模型（独立生效，不影响私聊）\n"

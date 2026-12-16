@@ -764,8 +764,14 @@ def parse_post_content(raw_content: dict, mentions=None) -> tuple[str, list[str]
     return "\n".join(lines).strip(), img_keys, at_user_ids
 
 
+def has_any_mention(msg, post_at_ids: list[str] | None = None) -> bool:
+    """Return True if a Feishu group message explicitly @mentions anyone (human or bot)."""
+    mentions = getattr(msg, "mentions", None) or []
+    return bool(mentions or post_at_ids)
+
+
 def is_group_message_for_bot(msg, text: str, post_at_ids: list[str], extra_group_cmds: set[str] | None = None) -> bool:
-    """Decide whether a group message is directed at this bot."""
+    """Decide whether a group message is explicitly directed at this bot."""
     mentions = getattr(msg, "mentions", None) or []
     if state.bot_open_id:
         for m in mentions:
@@ -774,6 +780,9 @@ def is_group_message_for_bot(msg, text: str, post_at_ids: list[str], extra_group
                 return True
         if state.bot_open_id in post_at_ids:
             return True
+        # Explicitly mentions someone else (another bot or human) — never hijack it
+        if mentions or post_at_ids:
+            return False
     else:
         if mentions or post_at_ids:
             return True
@@ -798,6 +807,7 @@ def is_group_message_for_bot(msg, text: str, post_at_ids: list[str], extra_group
         "/resume",
         "/groupinfo",
         "/groupname",
+        "/groupmode",
     }
     if extra_group_cmds:
         direct_cmds |= extra_group_cmds

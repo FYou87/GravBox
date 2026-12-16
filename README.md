@@ -122,7 +122,7 @@ GravBox/
 | `/model [编号\|模型ID\|关键词\|default]`（别名 `/models`） | 查看当前后端模型列表或为本会话独立切换模型 |
 | `/sharememory [on\|off]` | 控制群里发言时是否只读带入个人记忆（访客默认开启，管理员仅带入 `PROFILE.md`） |
 | `/profile [内容\|clear]` | 在私聊中查看、设置或清空你的跨群公开画像（`PROFILE.md`） |
-| `/groupinfo` · `/groupname <名>` | 查看当前群聊状态、在线成员/机器人，或设置友好群名称 |
+| `/groupinfo` · `/groupname <名>` · `/groupmode [at\|free\|smart]` | 查看当前群聊状态、命名群聊，或按群切换触发模式（`at` 仅 `@` / `free` 免 `@` 直接聊 / `smart` 免 `@` 智能插话，同群多机自动防抢答） |
 | `/bots` · `/relay <bot> <任务>` | 查看同群在线协作机器人，或手动将任务接棒转交给指定机器人 |
 | `/stop` · `/resume` | 群聊急停熔断（立即中止待处理接棒与本会话后台任务并暂停 5 分钟）与恢复 |
 | `/task <任务内容>`（别名 `/bg`） | 派发后台异步子 Agent 执行长任务，不阻塞主聊天 |

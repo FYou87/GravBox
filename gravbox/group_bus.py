@@ -168,6 +168,21 @@ class GroupBus:
                 finished_at REAL NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_bh_poll ON bus_handoffs(to_bot, status, created_at ASC);
+
+            CREATE TABLE IF NOT EXISTS bus_group_free_mode (
+                chat_id TEXT PRIMARY KEY,
+                bot_handle TEXT NOT NULL DEFAULT '',
+                mode TEXT NOT NULL DEFAULT 'at',
+                updated_at REAL NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS bus_msg_claims (
+                msg_id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                bot_handle TEXT NOT NULL,
+                claimed_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_bmc_ts ON bus_msg_claims(claimed_at);
             """
         )
 
@@ -637,6 +652,101 @@ class GroupBus:
                     conn.close()
             except Exception:
                 pass
+
+    def get_group_free_owner(self, chat_id: str) -> tuple[str, str]:
+        """Return `(bot_handle, mode)` for the group's designated non-@ responder, or `('', 'at')`."""
+        if not self.is_enabled() or not chat_id:
+            return "", "at"
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    row = conn.execute(
+                        "SELECT bot_handle, mode FROM bus_group_free_mode WHERE chat_id = ?",
+                        (chat_id,),
+                    ).fetchone()
+                    if not row:
+                        return "", "at"
+                    h = str(row["bot_handle"] or "").strip().lower()
+                    m = str(row["mode"] or "at").strip().lower()
+                    if m not in ("free", "smart") or not h:
+                        return "", "at"
+                    return h, m
+                finally:
+                    conn.close()
+            except Exception:
+                return "", "at"
+
+    def set_group_free_owner(self, chat_id: str, bot_handle: str, mode: str) -> None:
+        """
+        Designate or clear the single non-@ free/smart responder for `chat_id` on the shared bus.
+        Prevents multiple bots in the same group from double-replying to unmentioned messages.
+        """
+        if not self.is_enabled() or not chat_id:
+            return
+        m = (mode or "at").strip().lower()
+        h = (bot_handle or "").strip().lower()
+        now = time.time()
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    if m in ("free", "smart") and h:
+                        conn.execute(
+                            """
+                            INSERT INTO bus_group_free_mode(chat_id, bot_handle, mode, updated_at)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(chat_id) DO UPDATE SET
+                                bot_handle=excluded.bot_handle,
+                                mode=excluded.mode,
+                                updated_at=excluded.updated_at
+                            """,
+                            (chat_id, h, m, now),
+                        )
+                    else:
+                        if h:
+                            conn.execute(
+                                "DELETE FROM bus_group_free_mode WHERE chat_id = ? AND bot_handle = ?",
+                                (chat_id, h),
+                            )
+                        else:
+                            conn.execute(
+                                "DELETE FROM bus_group_free_mode WHERE chat_id = ?",
+                                (chat_id,),
+                            )
+                finally:
+                    conn.close()
+            except Exception as exc:
+                state.log.debug("group_bus set_group_free_owner ignored: %s", exc)
+
+    def claim_group_message(self, chat_id: str, msg_id: str, bot_handle: str | None = None) -> bool:
+        """
+        Atomically claim a group `msg_id` across all bots sharing this SQLite bus.
+        Returns True ONLY to the first winning bot (guarantees zero multi-bot double replies).
+        """
+        if not msg_id:
+            return False
+        if not self.is_enabled():
+            return True
+        h = (bot_handle or self.get_bot_handle()).strip().lower()
+        now = time.time()
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO bus_msg_claims(msg_id, chat_id, bot_handle, claimed_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (msg_id, chat_id or "", h, now),
+                    )
+                    won = (cur.rowcount or 0) == 1
+                    # Bound table size by pruning claims older than 24h
+                    conn.execute("DELETE FROM bus_msg_claims WHERE claimed_at < ?", (now - 86400,))
+                    return won
+                finally:
+                    conn.close()
+            except Exception:
+                return True
 
 
 group_bus = GroupBus()
