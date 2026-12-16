@@ -14,7 +14,7 @@
 
 - **零域名 / 零公网 Webhook**：基于飞书官方 `lark-oapi` WebSocket 长连接，内网或无备案服务器均可 24/7 稳定运行。
 - **模块化包架构（`gravbox/`）**：清晰拆分状态、飞书 I/O、媒体校验、工作区路由、Linux 沙箱、后端抽象层、插件管理器、模型管理、子 Agent 与指令路由，告别单文件维护负担。
-- **可插拔 CLI Agent 后端层（`gravbox/backends/`）**：默认内置 Google Antigravity (`agy`)，通过 `AgentBackend` 基类统一复用同一套 `systemd-run` 内核沙箱、并发限流、孤儿回收与后台子 Agent 机制，后续扩展 `codex` / `dsh` / `claude` 仅需实现单文件适配器。
+- **可插拔 CLI Agent 后端层（`gravbox/backends/`）**：内置 Google Antigravity (`agy`) 与 **OpenCode (`opencode`)** 两大后端，通过 `AgentBackend` 基类统一复用同一套 `systemd-run` 内核沙箱、并发限流、孤儿回收与后台子 Agent 机制，在 `config.json` 中切 `"backend": "agy" | "opencode"` 即可无缝切换；后续扩展 `codex` / `dsh` / `claude` 仅需实现单文件适配器。
 - **即插即用插件系统（`plugins/`）**：将自定义 `*.py` 放入 `plugins/` 即可自动发现加载，支持斜杠指令、`on_before_prompt` / `on_after_reply` 中间件 Hook、`scope="owner"`（默认强 RBAC 隔离）与 `scope="all"`（全员/群聊可用）作用域，以及 `/plugins` 实时状态查询与 `config.json` 按名开关。
 - **三路路由 + 自动纳管**：
   - **管理员私聊（Owner `p2p`）**：运行在 `BASE_DIR`，享有个人记忆、管理员指令与 Owner 级插件。
@@ -52,6 +52,7 @@ GravBox/
 │   ├── backends/                 # 可插拔 CLI Agent 引擎层
 │   │   ├── base.py               # AgentBackend 抽象基类（复用沙箱与限流）
 │   │   ├── agy.py                # Google Antigravity CLI (agy) 实现
+│   │   ├── opencode.py           # OpenCode CLI (opencode) 实现
 │   │   └── registry.py           # 后端注册表（按 config.json "backend" 切换）
 │   ├── plugins/                  # 即插即用插件框架
 │   │   ├── base.py               # GravBoxPlugin 基类与 PluginAPI

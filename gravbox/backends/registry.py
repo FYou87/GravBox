@@ -5,9 +5,11 @@ from __future__ import annotations
 from .. import state
 from .agy import AgyBackend
 from .base import AgentBackend
+from .opencode import OpenCodeBackend
 
 _BACKENDS: dict[str, AgentBackend] = {
     "agy": AgyBackend(),
+    "opencode": OpenCodeBackend(),
 }
 
 

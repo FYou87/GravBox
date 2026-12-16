@@ -175,14 +175,13 @@ def ensure_isolated_workspace(workspace_dir: Path, is_group: bool) -> None:
             os.chown(d, uid, gid)
             os.chmod(d, 0o700)
 
-        gemini_md = workspace_dir / "GEMINI.md"
-        if not gemini_md.exists():
-            gemini_md.write_text(
-                GROUP_GEMINI_TEMPLATE if is_group else GUEST_P2P_GEMINI_TEMPLATE,
-                encoding="utf-8",
-            )
-            os.chown(gemini_md, uid, gid)
-            os.chmod(gemini_md, 0o600)
+        instructions = GROUP_GEMINI_TEMPLATE if is_group else GUEST_P2P_GEMINI_TEMPLATE
+        for instr_name in ("GEMINI.md", "AGENTS.md"):
+            instr_md = workspace_dir / instr_name
+            if not instr_md.exists():
+                instr_md.write_text(instructions, encoding="utf-8")
+                os.chown(instr_md, uid, gid)
+                os.chmod(instr_md, 0o600)
 
         memory_md = workspace_dir / "MEMORY.md"
         if not memory_md.exists():

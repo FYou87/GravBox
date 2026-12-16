@@ -48,6 +48,8 @@ ACL_PATH = BASE_DIR / "users_acl.json"
 
 OWNER_AGY_BIN = os.environ.get("AGY_BIN", str(Path.home() / ".local" / "bin" / "agy"))
 GUEST_AGY_BIN = os.environ.get("GUEST_AGY_BIN", "/usr/local/bin/agy")
+OWNER_OPENCODE_BIN = os.environ.get("OPENCODE_BIN", "/usr/local/bin/opencode")
+GUEST_OPENCODE_BIN = os.environ.get("GUEST_OPENCODE_BIN", "/usr/local/bin/opencode")
 SYSTEMD_RUN_BIN = os.environ.get("SYSTEMD_RUN_BIN", "/usr/bin/systemd-run")
 
 GUEST_USER = os.environ.get("GUEST_USER", "agy-guest")

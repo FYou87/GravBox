@@ -475,6 +475,76 @@ class PluginsAndBackendsTests(unittest.TestCase):
         self.assertIn("#abc123", sent_bg[0][0])
         self.assertIn("hello from agy", sent_bg[0][1])
 
+    def test_opencode_backend_cmd_jsonl_parsing_errors_models_and_agents_md(self) -> None:
+        self.assertIn("opencode", backends.list_backends())
+        oc = backends.get_backend("opencode")
+        self.assertEqual(oc.name, "opencode")
+
+        _, ctx_a = workspace.build_request_context("oc_p2p_a", "p2p", "ou_alice_aaaaaa")
+        assert ctx_a is not None
+        # Both GEMINI.md and AGENTS.md should be seeded for guest/group workspaces
+        self.assertTrue((ctx_a.workspace_dir / "GEMINI.md").is_file())
+        self.assertTrue((ctx_a.workspace_dir / "AGENTS.md").is_file())
+
+        owner_cmd = oc.build_owner_cmd("--not-a-flag", "ses_123", "opencode/deepseek-v4.1-flash-free", 600)
+        self.assertIn("--standalone", owner_cmd)
+        self.assertIn("run", owner_cmd)
+        self.assertIn("--format", owner_cmd)
+        self.assertIn("json", owner_cmd)
+        self.assertIn("--auto", owner_cmd)
+        self.assertIn("--session", owner_cmd)
+        self.assertIn("ses_123", owner_cmd)
+        self.assertEqual(owner_cmd[-2:], ["--", "--not-a-flag"])
+
+        guest_cmd = oc.build_guest_cmd("hi", None, ctx_a.workspace_dir, unit_name="feishu-oc-test", model_override="opencode/big-pickle")
+        self.assertIn("--unit=feishu-oc-test", guest_cmd)
+        self.assertIn("ProtectSystem=strict", " ".join(guest_cmd))
+        self.assertIn("--standalone", guest_cmd)
+        self.assertIn("opencode/big-pickle", guest_cmd)
+
+        # Multi-step JSONL parsing with incremental part ID update
+        jsonl_ok = "\n".join([
+            json.dumps({"type": "step_start", "sessionID": "ses_abc", "part": {"type": "step-start"}}),
+            json.dumps({"type": "text", "sessionID": "ses_abc", "part": {"id": "p1", "type": "text", "text": "Part 1"}}),
+            json.dumps({"type": "text", "sessionID": "ses_abc", "part": {"id": "p1", "type": "text", "text": "Part 1 final"}}),
+            json.dumps({"type": "text", "sessionID": "ses_abc", "part": {"id": "p2", "type": "text", "text": "Part 2"}}),
+            json.dumps({"type": "step_finish", "sessionID": "ses_abc", "part": {"type": "step-finish", "reason": "stop"}}),
+        ])
+        ok, reply, cid = oc.parse_output(0, jsonl_ok, "", None, is_owner_p2p=False)
+        self.assertTrue(ok)
+        self.assertEqual(cid, "ses_abc")
+        self.assertEqual(reply, "Part 1 final\n\nPart 2")
+
+        # Free-limit error handling (guest sanitized vs owner detailed)
+        jsonl_limit = json.dumps({
+            "type": "error",
+            "sessionID": "ses_abc",
+            "error": {"type": "provider.free-limit", "message": "Free usage limit reached."},
+        })
+        ok_g, reply_g, _ = oc.parse_output(1, jsonl_limit, "", None, is_owner_p2p=False)
+        self.assertFalse(ok_g)
+        self.assertIn("限流", reply_g)
+        self.assertNotIn("opencode auth login", reply_g)
+
+        ok_o, reply_o, _ = oc.parse_output(1, jsonl_limit, "", None, is_owner_p2p=True)
+        self.assertFalse(ok_o)
+        self.assertIn("opencode auth login", reply_o)
+
+        # Models list parsing
+        fake_models_out = "opencode/big-pickle\nopencode/deepseek-v4.1-flash-free\n"
+        with mock.patch("os.path.isfile", return_value=True), mock.patch(
+            "subprocess.run",
+            return_value=types.SimpleNamespace(returncode=0, stdout=fake_models_out, stderr=""),
+        ):
+            m_list = oc.list_models()
+            self.assertEqual(
+                m_list,
+                [
+                    ("opencode/big-pickle", "big-pickle"),
+                    ("opencode/deepseek-v4.1-flash-free", "deepseek-v4.1-flash-free"),
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

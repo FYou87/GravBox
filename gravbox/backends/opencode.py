@@ -1,0 +1,263 @@
+"""OpenCode CLI (`opencode`) backend implementation."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+
+from .. import state
+from .base import AgentBackend
+
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._\-]+/[A-Za-z0-9._\-:#@]{1,100}$")
+
+
+class OpenCodeBackend(AgentBackend):
+    """GravBox backend powered by the OpenCode CLI (`opencode` v2+)."""
+
+    name = "opencode"
+    display_name = "OpenCode (opencode)"
+
+    def _build_run_cmd(
+        self,
+        bin_path: str,
+        prompt: str,
+        conv_id: str | None,
+        model: str | None,
+    ) -> list[str]:
+        cmd = [
+            bin_path,
+            "--standalone",
+            "run",
+            "--format",
+            "json",
+            "--auto",
+        ]
+        if model:
+            cmd += ["--model", str(model)]
+        if conv_id:
+            cmd += ["--session", conv_id]
+        with state.cfg_lock:
+            agent_name = str(state.cfg.get("opencode_agent") or "").strip()
+        if agent_name:
+            cmd += ["--agent", agent_name]
+        # Terminate option parsing so prompts starting with '-' are never misread as flags
+        cmd += ["--", prompt]
+        return cmd
+
+    def build_owner_cmd(
+        self,
+        prompt: str,
+        conv_id: str | None,
+        model: str | None,
+        timeout_secs: int,
+    ) -> list[str]:
+        return self._build_run_cmd(state.OWNER_OPENCODE_BIN, prompt, conv_id, model)
+
+    def build_guest_inner_cmd(
+        self,
+        prompt: str,
+        conv_id: str | None,
+        model: str | None,
+        timeout_secs: int,
+    ) -> list[str]:
+        return self._build_run_cmd(state.GUEST_OPENCODE_BIN, prompt, conv_id, model)
+
+    def check_sandbox_ready(self) -> tuple[bool, str]:
+        if not os.path.isfile(state.SYSTEMD_RUN_BIN) or not os.path.isfile(state.GUEST_OPENCODE_BIN):
+            return (
+                False,
+                f"systemd-run={state.SYSTEMD_RUN_BIN} guest_opencode={state.GUEST_OPENCODE_BIN}",
+            )
+        return True, ""
+
+    def parse_output(
+        self,
+        returncode: int,
+        stdout: str,
+        stderr: str,
+        conv_id: str | None,
+        is_owner_p2p: bool,
+    ) -> tuple[bool, str, str | None]:
+        raw_out = (stdout or "").strip()
+        raw_err = (stderr or "").strip()
+
+        new_cid = conv_id
+        parts_by_id: dict[str, str] = {}
+        anon_idx = 0
+        error_type = ""
+        error_msg = ""
+        saw_json = False
+
+        for line in raw_out.splitlines():
+            line = line.strip()
+            if not (line.startswith("{") and line.endswith("}")):
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            saw_json = True
+
+            part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+            sid = ev.get("sessionID") or part.get("sessionID")
+            if isinstance(sid, str) and sid.strip():
+                new_cid = sid.strip()
+
+            ev_type = str(ev.get("type") or "").lower()
+            part_type = str(part.get("type") or "").lower()
+
+            if ev_type == "text" or part_type == "text":
+                txt = part.get("text")
+                if not isinstance(txt, str):
+                    txt = ev.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    pid = str(part.get("id") or f"anon_{anon_idx}")
+                    if not part.get("id"):
+                        anon_idx += 1
+                    parts_by_id[pid] = txt.strip()
+            elif ev_type == "error":
+                err_obj = ev.get("error")
+                if isinstance(err_obj, dict):
+                    error_type = str(err_obj.get("type") or "")
+                    error_msg = str(err_obj.get("message") or json.dumps(err_obj, ensure_ascii=False))
+                elif err_obj:
+                    error_msg = str(err_obj)
+
+        reply_text = "\n\n".join(v for v in parts_by_id.values() if v).strip()
+
+        if reply_text and not error_msg and returncode == 0:
+            return True, reply_text, new_cid
+
+        if reply_text and (error_msg or returncode != 0):
+            shown_err = (error_msg or raw_err or f"rc={returncode}") if is_owner_p2p else "执行中断"
+            return (
+                False,
+                f"{reply_text}\n\n---\n⚠️ 本轮未完全收尾（{shown_err}），**当前会话上下文已保留**，直接回复「继续」即可接着执行。",
+                new_cid,
+            )
+
+        if error_msg:
+            low_e = f"{error_type} {error_msg}".lower()
+            if any(k in low_e for k in ("free-limit", "freeusagelimit", "rate limit", "429", "quota")):
+                state.log.warning("opencode quota/rate limit: %s", error_msg[:300])
+                if not is_owner_p2p:
+                    return (
+                        False,
+                        "⚠️ 当前模型触发限流或免费额度上限，请发送 `/model` 切换其他模型，或联系管理员配置模型服务商。",
+                        new_cid,
+                    )
+                return (
+                    False,
+                    f"⚠️ OpenCode 限流/免费额度已用完：{error_msg}\n（可用 `/model` 换模型，或在宿主机执行 `opencode auth login` 绑定自己的服务商）",
+                    new_cid,
+                )
+            if any(k in low_e for k in ("unauthenticated", "unauthorized", "api key", "login", "credential", "auth")):
+                state.log.error("opencode auth error: %s", error_msg[:300])
+                if not is_owner_p2p:
+                    return False, "⚠️ AI 助手服务尚未完成模型服务商授权，请联系管理员处理。", new_cid
+                return False, f"OpenCode 授权异常：{error_msg}", new_cid
+            if not is_owner_p2p:
+                if self.is_invalid_conversation_error(error_msg):
+                    return False, f"OpenCode 返回异常：{error_msg}", new_cid
+                state.log.error("guest opencode error: %s", error_msg[:300])
+                return False, "⚠️ 本轮处理遇到异常，请稍后重试或发送 `/new` 开启新对话。", new_cid
+            return False, f"OpenCode 返回异常：{error_msg}", new_cid
+
+        if returncode == 0 and raw_out and not saw_json:
+            return True, raw_out, new_cid
+
+        combined = (raw_err or raw_out or f"rc={returncode}")[:600]
+        state.log.error(
+            "opencode failed owner=%s rc=%s stderr=%s stdout=%s",
+            is_owner_p2p,
+            returncode,
+            raw_err[:300],
+            raw_out[:300],
+        )
+        if not is_owner_p2p:
+            return False, "⚠️ AI 助手调用失败，请稍后重试。", new_cid
+        return False, f"OpenCode 调用失败：{combined}", new_cid
+
+    def list_models(self) -> list[tuple[str, str]]:
+        parsed: list[tuple[str, str]] = []
+        bin_path = (
+            state.OWNER_OPENCODE_BIN
+            if os.path.isfile(state.OWNER_OPENCODE_BIN)
+            else state.GUEST_OPENCODE_BIN
+        )
+        if not os.path.isfile(bin_path):
+            return parsed
+        try:
+            env = os.environ.copy()
+            env.setdefault("HOME", str(Path.home()))
+            env["NO_PROXY"] = "*"
+            p = subprocess.run(
+                [bin_path, "--standalone", "models"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if p.returncode == 0 and p.stdout:
+                for line in p.stdout.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if "\t" in line:
+                        mid, label = line.split("\t", 1)
+                        mid, label = mid.strip(), label.strip()
+                    else:
+                        mid = line.split()[0].strip()
+                        label = mid.split("/", 1)[-1]
+                    if _MODEL_ID_RE.fullmatch(mid):
+                        parsed.append((mid, label or mid))
+        except Exception as exc:
+            state.log.debug("OpenCodeBackend.list_models fallback: %s", exc)
+        return parsed
+
+    def check_guest_auth(self) -> str:
+        try:
+            p = subprocess.run(
+                [
+                    state.SYSTEMD_RUN_BIN,
+                    "--pipe",
+                    "--wait",
+                    "--collect",
+                    "--quiet",
+                    "-p",
+                    f"User={state.GUEST_USER}",
+                    "-p",
+                    f"Group={state.GUEST_GROUP}",
+                    "-p",
+                    f"Environment=HOME={state.GUEST_HOME}",
+                    "-p",
+                    f"Environment=USER={state.GUEST_USER}",
+                    "-p",
+                    "ProtectSystem=strict",
+                    "-p",
+                    f"ReadWritePaths={state.GUEST_HOME}",
+                    "--",
+                    state.GUEST_OPENCODE_BIN,
+                    "--standalone",
+                    "auth",
+                    "list",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            out = (p.stdout or "").strip()
+            if p.returncode != 0:
+                return "未就绪"
+            if not out or "no authenticated" in out.lower():
+                return "仅内置免费模型（未绑定服务商）"
+            return "已绑定服务商"
+        except Exception:
+            return "未知"
