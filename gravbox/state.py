@@ -94,6 +94,7 @@ STATIC_INACCESSIBLE_PATHS = (
     "/root",
     str(BASE_DIR),
     "/etc/systemd/system",
+    "/opt/gravbox-desktop",
 )
 
 OWNER_IMAGE_ALLOWED_ROOTS = (f"{BASE_DIR}/", f"{Path.home()}/.gemini/", "/tmp/")

@@ -27,8 +27,9 @@
   - `ProtectSystem=strict` + `PrivateTmp=yes` + `NoNewPrivileges=yes` + `CapabilityBoundingSet=` + `InaccessiblePaths` 隐藏宿主机敏感目录；`TemporaryFileSystem=<SPACES_DIR>:ro` + 唯一 `BindPaths=<own_workspace>` 从内核挂载命名空间消除兄弟目录可见性。
   - `MemoryMax` / `CPUQuota` / `TasksMax` / `RuntimeMaxSec` 资源硬限，超时、取消或服务退出自动 `systemctl stop` 回收瞬时 unit。
   - 访客独立密钥文件 `/home/agy-guest/.gravbox_guest.env`（可选）与宿主机 `.env` 完全隔离。
-- **即插即用插件系统（`plugins/`）**：
+- **即插即用插件系统（`plugins/`）+ 图形化浏览器/虚拟桌面控制（Computer Use）**：
   - 放入 `plugins/*.py` 自动发现加载，支持斜杠指令、无锁指令、`on_before_prompt` / `on_after_reply` 中间件 Hook、`scope="owner"`（默认强 RBAC 隔离）与 `scope="all"` 作用域、`/plugins` 状态查询及 `config.json` 按名开关。
+  - 内置可选 **Owner 专属图形化桌面与浏览器插件**（[`plugins/desktop.example.py`](plugins/desktop.example.py) + [`docs/DESKTOP_BROWSER.md`](docs/DESKTOP_BROWSER.md)）：`Xvfb :99` + `openbox` + 真实有头 Chrome (CDP `127.0.0.1:9222`) + Playwright + `xdotool`/`scrot`（含 100px 坐标网格）+ `noVNC` 安全看屏与人工接管，飞书直接 `/open` `/shot` `/click` 或自然语言控屏回图。
 - **全员独立 `/model` + 双层异步子 Agent + 飞书富交互**：
   - 每会话独立持久化 `/model`（按后端独立缓存，支持 `backend_models` 自定义）；`/task`（`/bg`）与 `[[SUBAGENT:...]]` 后台长任务不阻塞主聊天；`Typing → DONE` 已读反应；防越权校验的 `[[IMAGE:...]]` / `[[FILE:...]]` 媒体回传。
 
@@ -153,6 +154,7 @@ GravBox/
 - [x] **v1.1**：模块化包重构（`gravbox/`）+ 可插拔 `backends/` 抽象层 + Drop-In `plugins/` 插件框架
 - [x] **v1.2**：双向跨群只读记忆桥接（`memory_bridge.py`：发言人记忆带入群聊 + 公共群记忆反哺私聊 + 管理员 `MEMORY.md` 硬隔离 + `/sharememory` & `/profile`）
 - [x] **v1.5**：完整五大官方 CLI 后端（`agy` / `opencode` / `codex` / `claude` / `dsh`）+ 首次部署自由选型向导（`init_deploy.py`）+ Owner/Guest 分离后端 + 单机多实例 `gravbox@.service` + 完整 `docs/DEPLOYMENT.md`
+- [x] **v1.6**：Owner 专属图形化有头浏览器与虚拟桌面控制（Computer Use：`Xvfb` + Chrome CDP + Playwright + `xdotool`/`scrot --grid` + `noVNC` 人工接管，详见 [docs/DESKTOP_BROWSER.md](docs/DESKTOP_BROWSER.md)）
 - [ ] **v2.0（多机器人同群协作总线 · Group Bus）**：SQLite 共享群时间线 + Unix Socket 内部接棒路由 + `MAX_HOPS` 死循环熔断 + `/stop` 急停，支持把多个不同后端的机器人拉进同一个飞书群直接接力协作
 
 ---

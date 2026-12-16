@@ -1,0 +1,23 @@
+[Unit]
+Description=GravBox Owner-Only Graphical Browser & Virtual Desktop Stack (Xvfb + Chrome + noVNC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=GRAVBOX_DESKTOP_DIR=/opt/gravbox-desktop
+Environment=GRAVBOX_DISPLAY=:99
+Environment=GRAVBOX_SCREEN_RES=1280x800x24
+Environment=GRAVBOX_CDP_PORT=9222
+Environment=GRAVBOX_VNC_PORT=5900
+Environment=GRAVBOX_NOVNC_PORT=6080
+ExecStart=/bin/bash /opt/feishu-agy/scripts/desktop_stack.sh
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
