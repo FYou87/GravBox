@@ -1,15 +1,21 @@
-"""Backend registry mapping backend names (e.g. `agy`, future `codex`/`dsh`) to implementations."""
+"""Backend registry mapping backend names (`agy`, `opencode`, `codex`, `claude`, `dsh`) to implementations."""
 
 from __future__ import annotations
 
 from .. import state
 from .agy import AgyBackend
 from .base import AgentBackend
+from .claude import ClaudeBackend
+from .codex import CodexBackend
+from .dsh import DshBackend
 from .opencode import OpenCodeBackend
 
 _BACKENDS: dict[str, AgentBackend] = {
     "agy": AgyBackend(),
     "opencode": OpenCodeBackend(),
+    "codex": CodexBackend(),
+    "claude": ClaudeBackend(),
+    "dsh": DshBackend(),
 }
 
 
@@ -41,3 +47,22 @@ def get_backend(name: str | None = None) -> AgentBackend:
         avail = ", ".join(list_backends())
         raise KeyError(f"Unknown GravBox backend {key!r} (available: {avail})")
     return backend
+
+
+def get_owner_backend() -> AgentBackend:
+    """Resolve the configured Admin/Owner backend (`owner_backend` > `backend` > `agy`)."""
+    with state.cfg_lock:
+        raw = state.cfg.get("owner_backend") or state.cfg.get("backend") or "agy"
+    return get_backend(str(raw))
+
+
+def get_guest_backend() -> AgentBackend:
+    """Resolve the configured Guest/Group sandbox backend (`guest_backend` > `backend` > `agy`)."""
+    with state.cfg_lock:
+        raw = state.cfg.get("guest_backend") or state.cfg.get("backend") or "agy"
+    return get_backend(str(raw))
+
+
+def get_backend_for_context(ctx: state.RequestContext) -> AgentBackend:
+    """Return the active backend for this RequestContext (supports split Owner vs Guest backends)."""
+    return get_owner_backend() if ctx.is_owner_p2p else get_guest_backend()

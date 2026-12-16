@@ -1,4 +1,4 @@
-"""Model catalog discovery (via active backend) and per-session model persistence."""
+"""Per-backend model catalog discovery (with 1h cache) and per-session model persistence."""
 
 from __future__ import annotations
 
@@ -8,23 +8,66 @@ import time
 from . import backends, state
 
 
-def get_available_models(force_refresh: bool = False) -> list[tuple[str, str]]:
-    """Fetch live model list from the active backend (cached 1h), falling back to DEFAULT_MODEL_CATALOG."""
+def _get_configured_models(backend_name: str) -> list[tuple[str, str]]:
+    """Allow optional custom model catalog overrides in `config.json` -> `backend_models.<name>`."""
+    with state.cfg_lock:
+        bm = state.cfg.get("backend_models")
+    if not isinstance(bm, dict):
+        return []
+    entries = bm.get(backend_name) or bm.get(backend_name.lower())
+    if not isinstance(entries, list):
+        return []
+    out: list[tuple[str, str]] = []
+    for item in entries:
+        if isinstance(item, str) and item.strip():
+            mid = item.strip()
+            out.append((mid, mid))
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            mid, lbl = str(item[0]).strip(), str(item[1]).strip()
+            if mid:
+                out.append((mid, lbl or mid))
+        elif isinstance(item, dict) and item.get("id"):
+            mid = str(item["id"]).strip()
+            lbl = str(item.get("label") or mid).strip()
+            if mid:
+                out.append((mid, lbl))
+    return out
+
+
+def get_available_models(
+    force_refresh: bool = False,
+    backend_name: str | None = None,
+) -> list[tuple[str, str]]:
+    """
+    Fetch live model list for the specified (or default) backend (cached 1h per backend),
+    falling back to `config.json` `backend_models`, then `backend.default_models`, then
+    `DEFAULT_MODEL_CATALOG`.
+    """
+    backend = backends.get_backend(backend_name)
+    bkey = backend.name
     now = time.time()
+
     with state.models_lock:
-        ts, cached = state.models_cache
-        if not force_refresh and cached and (now - ts) < state.MODEL_CATALOG_TTL_SECS:
-            return list(cached)
+        cached_entry = state.models_cache.get(bkey)
+        if not force_refresh and cached_entry:
+            ts, cached = cached_entry
+            if cached and (now - ts) < state.MODEL_CATALOG_TTL_SECS:
+                return list(cached)
 
     parsed: list[tuple[str, str]] = []
     try:
-        parsed = backends.get_backend().list_models()
+        parsed = backend.list_models()
     except Exception as exc:
-        state.log.debug("get_available_models fallback: %s", exc)
+        state.log.debug("get_available_models (%s) fallback: %s", bkey, exc)
 
+    if not parsed:
+        parsed = _get_configured_models(bkey)
+    if not parsed and backend.default_models:
+        parsed = list(backend.default_models)
     result = parsed or list(state.DEFAULT_MODEL_CATALOG)
+
     with state.models_lock:
-        state.models_cache = (now, result)
+        state.models_cache[bkey] = (now, result)
     return list(result)
 
 

@@ -1,0 +1,29 @@
+[Unit]
+Description=GravBox Multi-Instance Sandboxed Agent Gateway (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/gravbox-%i
+Environment=GRAVBOX_BASE_DIR=/opt/gravbox-%i
+Environment=GRAVBOX_SPACES_DIR=/opt/gravbox-%i-spaces
+Environment=GUEST_USER=agy-guest
+Environment=GUEST_GROUP=agy-guest
+Environment=GUEST_HOME=/home/agy-guest
+Environment=GUEST_MEMORY_MAX=2048M
+Environment=GUEST_CPU_QUOTA=150%
+Environment=GUEST_TASKS_MAX=256
+Environment=PYTHONUNBUFFERED=1
+# Optional per-instance overrides (e.g. GRAVBOX_BACKEND=codex, OPENAI_API_KEY=..., etc.)
+EnvironmentFile=-/opt/gravbox-%i/.env
+ExecStart=/opt/gravbox-%i/venv/bin/python /opt/gravbox-%i/bot.py
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -7,6 +7,7 @@
   "owner_image_roots": [],
   "owner_file_roots": [],
   "status_services": [],
+  "backend_models": {},
   "memory_bridge": {
     "dm_to_group": true,
     "group_to_dm": true,

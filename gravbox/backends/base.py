@@ -31,6 +31,7 @@ class AgentBackend(ABC):
 
     name: str = "base"
     display_name: str = "Base Agent"
+    default_models: tuple[tuple[str, str], ...] = ()
 
     @abstractmethod
     def build_owner_cmd(

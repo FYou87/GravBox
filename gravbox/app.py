@@ -21,9 +21,9 @@ def run_agent(
     ctx: state.RequestContext,
     model_override: str | None = None,
 ) -> tuple[bool, str, str | None]:
-    """Run one conversational turn through the active CLI backend."""
+    """Run one conversational turn through the active CLI backend for this RequestContext."""
     eff_model = model_override if model_override is not None else models.get_session_model(ctx)
-    backend = backends.get_backend()
+    backend = backends.get_backend_for_context(ctx)
     return backend.run_interactive(prompt=prompt, conv_id=conv_id, ctx=ctx, model=eff_model)
 
 
@@ -220,7 +220,7 @@ def _process_message_locked(
                 ctx.session_key[:24],
             )
 
-    backend = backends.get_backend()
+    backend = backends.get_backend_for_context(ctx)
     state.log.info(
         "agent start backend=%s mode=%s key=%s sender=%s conv=%s len=%d imgs=%d files=%d",
         backend.name,
@@ -461,7 +461,8 @@ def main() -> None:
     )
     feishu_io.fetch_bot_info()
 
-    backend = backends.get_backend()
+    owner_backend = backends.get_owner_backend()
+    guest_backend = backends.get_guest_backend()
     plugin_manager.load_all(api=commands.build_plugin_api(), force=True)
 
     event_handler = (
@@ -478,8 +479,9 @@ def main() -> None:
         log_level=lark.LogLevel.WARNING,
     )
     state.log.info(
-        "Starting GravBox (backend=%s plugins=%d guest_user=%s spaces=%s)...",
-        backend.name,
+        "Starting GravBox (owner_backend=%s guest_backend=%s plugins=%d guest_user=%s spaces=%s)...",
+        owner_backend.name,
+        guest_backend.name,
         len(plugin_manager.list_plugins()),
         state.GUEST_USER,
         state.SPACES_DIR,

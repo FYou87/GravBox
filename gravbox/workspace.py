@@ -190,7 +190,7 @@ def ensure_isolated_workspace(workspace_dir: Path, is_group: bool) -> None:
             os.chmod(d, 0o700)
 
         instructions = GROUP_GEMINI_TEMPLATE if is_group else GUEST_P2P_GEMINI_TEMPLATE
-        for instr_name in ("GEMINI.md", "AGENTS.md"):
+        for instr_name in ("GEMINI.md", "AGENTS.md", "CLAUDE.md"):
             instr_md = workspace_dir / instr_name
             if not instr_md.exists():
                 instr_md.write_text(instructions, encoding="utf-8")

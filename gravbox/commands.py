@@ -129,15 +129,12 @@ def handle_admin_command(
             return True, "用法：`/setmodel <open_id或chat_id或后6位> <编号|模型ID|default>`。", "参数提示"
         target_q = split3[1].strip()
         model_q = split3[2].strip()
-        catalog = models.get_available_models()
-        mid, mlabel, merr = models.resolve_model_choice(model_q, catalog)
-        if merr or mid is None:
-            return True, merr or "无效模型。", "参数提示"
         with state.acl_lock:
             acl = state.load_acl()
             matched_u, _ = _match_id_key(acl.get("users") or {}, target_q)
             matched_g, _ = _match_id_key(acl.get("groups") or {}, target_q)
         target_keys: list[str] = []
+        target_is_owner_only = False
         if matched_g:
             target_keys.append(f"group:{matched_g}")
         if matched_u:
@@ -146,6 +143,13 @@ def handle_admin_command(
             for sk in sess:
                 if sk.startswith(f"p2p:{matched_u}:"):
                     target_keys.append(sk)
+            if not matched_g and matched_u in state.get_owner_open_ids():
+                target_is_owner_only = True
+        target_backend = backends.get_owner_backend() if target_is_owner_only else backends.get_guest_backend()
+        catalog = models.get_available_models(backend_name=target_backend.name)
+        mid, mlabel, merr = models.resolve_model_choice(model_q, catalog)
+        if merr or mid is None:
+            return True, merr or "无效模型。", "参数提示"
         if not target_keys:
             return True, f"未找到 `{target_q}` 对应的活跃会话 Key（需对方先发过至少一条消息）。", "未找到会话"
         for sk in target_keys:
@@ -257,15 +261,16 @@ def handle_builtin_command(
         return True, "已开启全新对话，之前上下文已清空。直接发消息即可开始。", "会话已重置"
 
     if cmd in ("/model", "/models"):
-        catalog = models.get_available_models()
+        active_backend = backends.get_backend_for_context(ctx)
+        catalog = models.get_available_models(backend_name=active_backend.name)
         if len(parts) < 2:
             cur = models.get_session_model(ctx)
             cur_txt = f"`{cur}`" if cur else "**系统默认**"
-            lines = [f"当前会话模型：{cur_txt}", ""]
+            lines = [f"当前后端：`{active_backend.display_name}` | 当前会话模型：{cur_txt}", ""]
             for idx, (mid, label) in enumerate(catalog, 1):
                 mark = " ✅" if cur and mid == cur else ""
                 lines.append(f"{idx}. `{mid}` — {label}{mark}")
-            lines.append("\n切换方式：`/model <编号|模型ID|关键词>`（如 `/model 2`、`/model opus-high`、`/model default` 恢复默认）。")
+            lines.append("\n切换方式：`/model <编号|模型ID|关键词>`（如 `/model 2`、`/model default` 恢复默认）。")
             return True, "\n".join(lines), "模型切换"
         model_q = low.split(None, 1)[1].strip()
         mid, mlabel, merr = models.resolve_model_choice(model_q, catalog)
@@ -379,13 +384,14 @@ def handle_builtin_command(
         return True, msg_p, "公开画像已更新" if ok_p else "操作失败"
 
     if cmd in ("/help", "帮助"):
+        active_backend = backends.get_backend_for_context(ctx)
         plugin_help_lines = plugin_manager.get_help_lines(ctx)
         plugin_help = ("\n".join(plugin_help_lines) + "\n") if plugin_help_lines else ""
 
         if not ctx.is_owner_p2p:
             if ctx.chat_type == "group":
                 msg = (
-                    "**Antigravity 飞书群聊助手 · 使用说明**\n"
+                    f"**GravBox（{active_backend.display_name}）飞书群聊助手 · 使用说明**\n"
                     "- **群内对话**：`@机器人` 后直接发文字、图片、图文或文件即可对话\n"
                     "- **跨群认识与公共记忆**：群内共享公共记忆并自动识别发言人（可只读衔接你的个人背景；回到私聊也能同步查阅本群公共记忆）\n"
                     "- **`/sharememory [on|off]`**：控制你在群里发言时是否只读带入你的私聊记忆（私聊间始终严格隔离）\n"
@@ -398,7 +404,7 @@ def handle_builtin_command(
                 )
             else:
                 msg = (
-                    "**Antigravity 飞书 AI 助手 · 使用说明**\n"
+                    f"**GravBox（{active_backend.display_name}）飞书 AI 助手 · 使用说明**\n"
                     "- **直接发消息**：支持自然语言问答、图片、图文混排与文件分析\n"
                     "- **专属隔离记忆 + 公共群同步**：你的私聊记忆与附件和其他用户完全物理隔离；你参与过的群聊公共记忆可只读同步到你的私聊\n"
                     "- **`/sharememory [on|off]`** · **`/profile [内容|clear]`**：控制群聊是否带入你的私聊记忆，或单独设置跨群公开画像\n"
@@ -412,7 +418,7 @@ def handle_builtin_command(
             return True, msg, "使用说明"
 
         msg = (
-            "**Antigravity 飞书助手（管理员模式）· 可用方式**\n"
+            f"**GravBox（{active_backend.display_name}）管理员模式 · 可用方式**\n"
             "- **直接发自然语言 / 图片 / 图文 / 文件**：支持连续上下文、图片识别、附件分析与回传（自动只读同步你所在群的公共记忆）\n"
             "- **`/profile [内容|clear]`** · **`/sharememory [on|off]`**：设置管理员跨群公开画像（私密 `MEMORY.md` 永不进群）\n"
             "- **`/model [编号|模型|default]`**：查看或自由切换当前模型（`/setmodel` 可给他人设置）\n"
@@ -458,8 +464,14 @@ def handle_builtin_command(
             acl = state.load_acl()
             u_cnt = len(acl.get("users") or {})
             g_cnt = len(acl.get("groups") or {})
-        backend = backends.get_backend()
-        guest_auth = backend.check_guest_auth()
+        owner_backend = backends.get_owner_backend()
+        guest_backend = backends.get_guest_backend()
+        guest_auth = guest_backend.check_guest_auth()
+        backend_desc = (
+            f"`{owner_backend.display_name}`"
+            if owner_backend.name == guest_backend.name
+            else f"Owner=`{owner_backend.name}` / Guest=`{guest_backend.name}`"
+        )
         with state.cfg_lock:
             monitored_svcs = [str(x).strip() for x in (state.cfg.get("status_services") or []) if str(x).strip()]
         svc_line = ""
@@ -487,7 +499,7 @@ def handle_builtin_command(
         cur_m = models.get_session_model(ctx) or "默认"
         plugin_cnt = len(plugin_manager.list_plugins())
         msg = (
-            f"- 机器人在线时长：**{up_min} 分钟** | 后端：`{backend.display_name}` | 插件：**{plugin_cnt}** 个\n"
+            f"- 机器人在线时长：**{up_min} 分钟** | 后端：{backend_desc} | 插件：**{plugin_cnt}** 个\n"
             f"- 当前会话 ID：`{cid}`（全站活跃会话数：{total_sessions}）\n"
             f"- 当前模型：`{cur_m}` | 运行中后台子 Agent：**{active_bg}** 个\n"
             f"- 多用户隔离：已登记 **{u_cnt}** 用户 / **{g_cnt}** 群聊 | 沙箱账号 `{state.GUEST_USER}`：`{guest_auth}`"

@@ -116,7 +116,7 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
             raise
 
     try:
-        backend = backends.get_backend()
+        backend = backends.get_backend_for_context(ctx)
         if ctx.is_owner_p2p:
             with state.bg_tasks_lock:
                 if task.cancelled:

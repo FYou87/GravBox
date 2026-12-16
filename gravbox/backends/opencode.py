@@ -19,6 +19,11 @@ class OpenCodeBackend(AgentBackend):
 
     name = "opencode"
     display_name = "OpenCode (opencode)"
+    default_models: tuple[tuple[str, str], ...] = (
+        ("opencode/deepseek-v4.1-flash-free", "deepseek-v4.1-flash-free"),
+        ("opencode/big-pickle", "big-pickle"),
+        ("opencode/mimo-v2.6-flash-free", "mimo-v2.6-flash-free"),
+    )
 
     def _build_run_cmd(
         self,

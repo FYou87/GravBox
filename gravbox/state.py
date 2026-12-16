@@ -25,14 +25,18 @@ except ImportError:  # pragma: no cover (non-Unix dev hosts)
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_DIR = PACKAGE_DIR.parent
 
-BASE_DIR = Path(os.environ.get("FEISHU_AGY_BASE_DIR", str(REPO_DIR)))
-SPACES_DIR = Path(os.environ.get("FEISHU_AGY_SPACES_DIR", "/opt/feishu-agy-spaces"))
+BASE_DIR = Path(os.environ.get("GRAVBOX_BASE_DIR") or os.environ.get("FEISHU_AGY_BASE_DIR") or str(REPO_DIR))
+SPACES_DIR = Path(
+    os.environ.get("GRAVBOX_SPACES_DIR")
+    or os.environ.get("FEISHU_AGY_SPACES_DIR")
+    or "/opt/feishu-agy-spaces"
+)
 USERS_SPACES_DIR = SPACES_DIR / "users"
 GROUPS_SPACES_DIR = SPACES_DIR / "groups"
 
 
 def _resolve_default_config_path() -> Path:
-    env_cfg = os.environ.get("FEISHU_AGY_CONFIG", "").strip()
+    env_cfg = (os.environ.get("GRAVBOX_CONFIG") or os.environ.get("FEISHU_AGY_CONFIG") or "").strip()
     if env_cfg:
         return Path(env_cfg)
     primary = BASE_DIR / "config.json"
@@ -50,6 +54,12 @@ OWNER_AGY_BIN = os.environ.get("AGY_BIN", str(Path.home() / ".local" / "bin" / "
 GUEST_AGY_BIN = os.environ.get("GUEST_AGY_BIN", "/usr/local/bin/agy")
 OWNER_OPENCODE_BIN = os.environ.get("OPENCODE_BIN", "/usr/local/bin/opencode")
 GUEST_OPENCODE_BIN = os.environ.get("GUEST_OPENCODE_BIN", "/usr/local/bin/opencode")
+OWNER_CODEX_BIN = os.environ.get("CODEX_BIN", "/usr/local/bin/codex")
+GUEST_CODEX_BIN = os.environ.get("GUEST_CODEX_BIN", "/usr/local/bin/codex")
+OWNER_CLAUDE_BIN = os.environ.get("CLAUDE_BIN", "/usr/local/bin/claude")
+GUEST_CLAUDE_BIN = os.environ.get("GUEST_CLAUDE_BIN", "/usr/local/bin/claude")
+OWNER_DSH_BIN = os.environ.get("DSH_BIN", "/usr/local/bin/dsh")
+GUEST_DSH_BIN = os.environ.get("GUEST_DSH_BIN", "/usr/local/bin/dsh")
 SYSTEMD_RUN_BIN = os.environ.get("SYSTEMD_RUN_BIN", "/usr/bin/systemd-run")
 
 GUEST_USER = os.environ.get("GUEST_USER", "agy-guest")
@@ -144,7 +154,7 @@ _seen_msg_ids: collections.deque[str] = collections.deque(maxlen=600)
 _seen_msg_set: set[str] = set()
 _chat_locks: dict[str, threading.Lock] = {}
 active_guest_units: set[str] = set()
-models_cache: tuple[float, list[tuple[str, str]]] = (0.0, [])
+models_cache: dict[str, tuple[float, list[tuple[str, str]]]] = {}
 bg_tasks: dict[str, "BackgroundTask"] = {}
 api_client: Any = None
 cfg: dict[str, Any] = {}
@@ -253,6 +263,10 @@ def load_config() -> dict[str, Any]:
             data["owner_open_ids"] = ids
     if os.environ.get("GRAVBOX_BACKEND"):
         data["backend"] = os.environ["GRAVBOX_BACKEND"].strip().lower()
+    if os.environ.get("GRAVBOX_OWNER_BACKEND"):
+        data["owner_backend"] = os.environ["GRAVBOX_OWNER_BACKEND"].strip().lower()
+    if os.environ.get("GRAVBOX_GUEST_BACKEND"):
+        data["guest_backend"] = os.environ["GRAVBOX_GUEST_BACKEND"].strip().lower()
 
     if not data.get("app_id") or not data.get("app_secret"):
         raise ValueError("Config must contain non-empty app_id and app_secret")

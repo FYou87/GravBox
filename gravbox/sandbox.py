@@ -63,6 +63,11 @@ def build_systemd_sandbox_cmd(
         "-p", f"Environment=USER={state.GUEST_USER}",
         "-p", f"Environment=PATH={state.GUEST_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin",
         "-p", "Environment=NO_PROXY=*",
+    ]
+    guest_env_file = os.path.join(state.GUEST_HOME, ".gravbox_guest.env")
+    if os.path.isfile(guest_env_file):
+        cmd += ["-p", f"EnvironmentFile=-{guest_env_file}"]
+    cmd += [
         "-p", "ProtectSystem=strict",
         "-p", "PrivateTmp=yes",
         "-p", "NoNewPrivileges=yes",

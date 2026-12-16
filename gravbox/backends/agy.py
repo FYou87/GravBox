@@ -17,6 +17,7 @@ class AgyBackend(AgentBackend):
 
     name = "agy"
     display_name = "Antigravity (agy)"
+    default_models: tuple[tuple[str, str], ...] = state.DEFAULT_MODEL_CATALOG
 
     def build_owner_cmd(
         self,
