@@ -545,6 +545,52 @@ class PluginsAndBackendsTests(unittest.TestCase):
                 ],
             )
 
+    def test_backend_specific_subagent_prompts_and_workspace_templates(self) -> None:
+        from gravbox import subagents
+
+        _, ctx_g = workspace.build_request_context("oc_sub_g", "group", "ou_alice_aaaaaa")
+        assert ctx_g is not None
+        task = state.BackgroundTask(
+            task_id="t99999",
+            session_key=ctx_g.session_key,
+            chat_id=ctx_g.chat_id,
+            chat_type="group",
+            sender_open_id="ou_alice_aaaaaa",
+            sender_label="Alice",
+            reply_to_msg_id="om_1",
+            is_owner_p2p=False,
+            prompt="build full report",
+            summary="build full report",
+            model="",
+        )
+
+        # Each backend gets accurate native inner-subagent guidance without leaking agy-only names
+        p_agy = subagents._build_subagent_prompt(task, ctx_g, backends.get_backend("agy"))
+        self.assertIn("invoke_subagent", p_agy)
+
+        p_oc = subagents._build_subagent_prompt(task, ctx_g, backends.get_backend("opencode"))
+        self.assertIn("`task`", p_oc)
+        self.assertNotIn("invoke_subagent", p_oc)
+
+        p_cl = subagents._build_subagent_prompt(task, ctx_g, backends.get_backend("claude"))
+        self.assertIn("`Agent` / `Task`", p_cl)
+        self.assertNotIn("invoke_subagent", p_cl)
+
+        for other in ("codex", "dsh"):
+            p_other = subagents._build_subagent_prompt(task, ctx_g, backends.get_backend(other))
+            self.assertNotIn("invoke_subagent", p_other)
+            self.assertIn("build full report", p_other)
+
+        # Workspace templates match each CLI file convention
+        gemini_md = (ctx_g.workspace_dir / "GEMINI.md").read_text(encoding="utf-8")
+        claude_md = (ctx_g.workspace_dir / "CLAUDE.md").read_text(encoding="utf-8")
+        agents_md = (ctx_g.workspace_dir / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("invoke_subagent", gemini_md)
+        self.assertIn("`Agent` / `Task`", claude_md)
+        self.assertNotIn("invoke_subagent", claude_md)
+        self.assertIn("`task`", agents_md)
+        self.assertNotIn("invoke_subagent", agents_md)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

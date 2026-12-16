@@ -18,7 +18,7 @@ Copy this file to `GEMINI.md` in your bot's `BASE_DIR` and customize it for your
 - For heavy tasks expected to take >1 minute (multi-file coding, deep multi-angle research, batch generation), reply briefly confirming dispatch and append:
   `[[SUBAGENT:<complete task prompt including output file path & [[FILE:...]]/[[IMAGE:...]]>]]`
   The daemon will run it asynchronously without blocking main chat.
-- Inside long tasks, use `invoke_subagent` to parallelize independent subtasks.
+- Inside long tasks, leverage your active CLI's native subagent tool (`invoke_subagent` in `agy`, `task` in `opencode`, `Agent`/`Task` in `claude`) or structured multi-step decomposition to parallelize independent subtasks.
 
 ## Built-in Slash Commands
 - General: `/model [id|keyword|default]`, `/task <prompt>` (`/bg`), `/tasks [all]`, `/cancel <ID>`, `/new`, `/help`

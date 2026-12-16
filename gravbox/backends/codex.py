@@ -29,6 +29,9 @@ class CodexBackend(AgentBackend):
         ("o4-mini", "o4-mini"),
         ("o3", "o3"),
     )
+    inner_subagent_hint: str = (
+        "若任务包含多个独立子模块或调研方向，请先清晰规划子步骤并合理拆分执行（若当前环境支持内置子代理工具也可并行委派），完成后统一验证并汇总交付。"
+    )
 
     def _build_exec_cmd(
         self,

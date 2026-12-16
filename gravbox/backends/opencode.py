@@ -24,6 +24,9 @@ class OpenCodeBackend(AgentBackend):
         ("opencode/big-pickle", "big-pickle"),
         ("opencode/mimo-v2.6-flash-free", "mimo-v2.6-flash-free"),
     )
+    inner_subagent_hint: str = (
+        "若任务包含多个独立子模块、多文件编码或调研方向，优先使用 OpenCode 内置 `task` 子 Agent 工具并行/隔离拆分执行，完成后统一汇总交付。"
+    )
 
     def _build_run_cmd(
         self,

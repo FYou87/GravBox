@@ -18,6 +18,9 @@ class AgyBackend(AgentBackend):
     name = "agy"
     display_name = "Antigravity (agy)"
     default_models: tuple[tuple[str, str], ...] = state.DEFAULT_MODEL_CATALOG
+    inner_subagent_hint: str = (
+        "若任务包含多个独立子模块、多文件编码或调研方向，优先使用内置 `invoke_subagent` 并行/隔离拆分（轻量查阅/搜索可用 `flash`），完成后统一汇总交付。"
+    )
 
     def build_owner_cmd(
         self,

@@ -32,6 +32,9 @@ class AgentBackend(ABC):
     name: str = "base"
     display_name: str = "Base Agent"
     default_models: tuple[tuple[str, str], ...] = ()
+    inner_subagent_hint: str = (
+        "若任务包含多个独立子模块或调研方向，优先利用当前引擎内置的子 Agent / 并发工具拆分执行，完成后统一汇总交付。"
+    )
 
     @abstractmethod
     def build_owner_cmd(

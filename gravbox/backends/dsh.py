@@ -25,6 +25,9 @@ class DshBackend(AgentBackend):
         ("deepseek-chat", "DeepSeek Chat"),
         ("deepseek-reasoner", "DeepSeek Reasoner"),
     )
+    inner_subagent_hint: str = (
+        "若任务包含多个独立子模块或调研方向，请先拆解清晰步骤并逐项验证落地（若当前环境支持内置子代理工具也可并发拆分），完成后统一汇总交付。"
+    )
 
     def _build_headless_cmd(
         self,

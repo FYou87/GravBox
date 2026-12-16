@@ -8,6 +8,20 @@ import time
 
 from . import feishu_io, state
 
+_INNER_SUBAGENT_BY_INSTR_FILE: dict[str, str] = {
+    "GEMINI.md": "优先使用内置 `invoke_subagent` 将独立子任务并行或隔离拆解（轻量查阅/搜索可用 `flash`）",
+    "CLAUDE.md": "优先使用 Claude Code 内置 `Agent` / `Task` 子代理工具将独立子任务并行拆解",
+    "AGENTS.md": "优先使用当前引擎内置的子 Agent 工具（如 OpenCode 的 `task` 工具）或清晰分步拆解并行推进",
+}
+
+
+def render_workspace_instructions(is_group: bool, instr_name: str) -> str:
+    """Render workspace instruction markdown with CLI-accurate inner subagent guidance."""
+    tpl = GROUP_GEMINI_TEMPLATE if is_group else GUEST_P2P_GEMINI_TEMPLATE
+    hint = _INNER_SUBAGENT_BY_INSTR_FILE.get(instr_name, _INNER_SUBAGENT_BY_INSTR_FILE["AGENTS.md"])
+    return tpl.replace("{{INNER_SUBAGENT_RULE}}", hint)
+
+
 GUEST_P2P_GEMINI_TEMPLATE = """# 飞书 AI 助手工作规范（个人独立空间）
 
 你是一个直接、靠谱、简洁、实事求是的中文 AI 助手，通过飞书私聊与当前用户对话。
@@ -24,7 +38,7 @@ GUEST_P2P_GEMINI_TEMPLATE = """# 飞书 AI 助手工作规范（个人独立空�
 - **不卡主聊天（外层后台子 Agent 派发）**：遇到明显耗时较长（预计 >1 分钟）的重任务——如完整项目开发、3D 建模/渲染、批量文档处理、多维度深度调研——不要在主对话里同步硬跑阻塞聊天。先用 1~2 句简短回复确认已接单并说明会后台执行，然后在回复末尾附一行：
   `[[SUBAGENT:这里写给后台子 Agent 的完整清晰任务指令（含交付物保存到 ./media/out/ 并附 [[FILE:...]] / [[IMAGE:...]] 的要求）]]`
   系统会自动剥离标记并在后台异步拉起子 Agent，期间用户可继续正常聊天，完成后自动推送结果。普通问答和几十秒内可完成的任务直接回答，不要小题大做。
-- **内部子 Agent 拆分（`invoke_subagent`）**：当你在后台子 Agent（或复杂单轮）中执行多文件、多步骤、多角度调研任务时，优先使用内置 `invoke_subagent` 将独立子任务并行或隔离拆解（轻量查阅/搜索可用 `flash`），完成后统一汇总交付成品。
+- **内部子 Agent 拆分**：当你在后台子 Agent（或复杂单轮）中执行多文件、多步骤、多角度调研任务时，{{INNER_SUBAGENT_RULE}}，完成后统一汇总交付成品。
 
 ## 边界与原则
 - 严格仅在当前工作目录内读写文件，不访问系统目录、宿主机配置或任何凭据路径。
@@ -57,7 +71,7 @@ GROUP_GEMINI_TEMPLATE = """# 飞书群聊 AI 助手工作规范（群独立空�
 
 ## 长任务与子 Agent 协作规范
 - **不卡群聊（外层后台子 Agent）**：遇到耗时 >1 分钟的重任务（完整代码编写、3D 建模、深度调研、批量生成文档），先简短回复已派给后台执行并在末尾附一行 `[[SUBAGENT:<完整任务指令，含输出保存到 ./media/out/ 并带 [[FILE:...]] / [[IMAGE:...]]>]]`，避免阻塞群内其他成员对话。
-- **内部拆解（`invoke_subagent`）**：在后台子 Agent 或复杂任务中主动调用 `invoke_subagent` 拆分多模块工作，完成后汇总结果发群。
+- **内部拆解**：在后台子 Agent 或复杂任务中，{{INNER_SUBAGENT_RULE}}，完成后汇总结果发群。
 
 ## 边界与原则
 - 严格仅在当前群工作目录内读写文件，不访问系统目录、宿主机配置或任何凭据路径。
@@ -206,11 +220,10 @@ def ensure_isolated_workspace(workspace_dir: Path, is_group: bool) -> None:
             os.chown(d, uid, gid)
             os.chmod(d, 0o700)
 
-        instructions = GROUP_GEMINI_TEMPLATE if is_group else GUEST_P2P_GEMINI_TEMPLATE
         for instr_name in ("GEMINI.md", "AGENTS.md", "CLAUDE.md"):
             instr_md = workspace_dir / instr_name
             if not instr_md.exists():
-                instr_md.write_text(instructions, encoding="utf-8")
+                instr_md.write_text(render_workspace_instructions(is_group, instr_name), encoding="utf-8")
                 os.chown(instr_md, uid, gid)
                 os.chmod(instr_md, 0o600)
 

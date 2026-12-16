@@ -29,6 +29,9 @@ class ClaudeBackend(AgentBackend):
         ("claude-sonnet-4-5", "Claude Sonnet 4.5"),
         ("claude-opus-4-5", "Claude Opus 4.5"),
     )
+    inner_subagent_hint: str = (
+        "若任务包含多个独立子模块、多文件编码或调研方向，优先使用 Claude Code 内置 `Agent` / `Task` 子代理工具并行拆分执行，完成后统一汇总交付。"
+    )
 
     def _build_print_cmd(
         self,

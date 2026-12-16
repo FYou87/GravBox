@@ -43,31 +43,41 @@ def _prune_bg_tasks() -> None:
         state.bg_tasks.pop(old.task_id, None)
 
 
-def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestContext) -> None:
-    """Execute a long task asynchronously as an isolated background subagent without blocking main chat."""
+def _build_subagent_prompt(
+    task: state.BackgroundTask,
+    ctx: state.RequestContext,
+    backend: backends.AgentBackend,
+) -> str:
+    """Build backend-aware background subagent prompt (no hardcoded single-CLI tool names)."""
     sender_note = (
         f"（群聊发起人：{ctx.sender_label} | id={state.short_id(ctx.sender_open_id)}）"
         if ctx.chat_type == "group"
         else ""
     )
+    inner_rule = backend.inner_subagent_hint
     if ctx.is_owner_p2p:
-        sub_prompt = (
+        return (
             f"你正在作为后台异步子 Agent 执行长任务 `#{task.task_id}`{sender_note}。\n"
             f"规则：\n"
-            f"1. 若任务包含多个独立子模块或调研方向，优先使用内置 `invoke_subagent` 并行/隔离拆分（轻量检索用 `flash`），最后统一汇总。\n"
+            f"1. {inner_rule}\n"
             f"2. 若产出图片或交付文件，保存到 `{state.BASE_DIR}/media/` 并在最终回复末尾附 `[[IMAGE:<路径>]]` 或 `[[FILE:<路径>]]`。\n"
-            f"3. 完成后直接输出清晰的结果总结与交付物说明。\n\n"
+            f"3. 完成后直接输出清晰的结果总结与交付物说明，不要在回复里再输出 `[[SUBAGENT:...]]`。\n\n"
             f"【任务内容】\n{task.prompt}"
         )
-    else:
-        sub_prompt = (
-            f"你正在作为后台异步子 Agent 执行长任务 `#{task.task_id}`{sender_note}。\n"
-            f"规则：\n"
-            f"1. 若任务包含多个独立子模块、多文件编码或调研方向，优先使用内置 `invoke_subagent` 并行/隔离拆分（轻量查阅/搜索用 `flash`），完成后汇总交付。\n"
-            f"2. 请把最终交付文件（如网页、压缩包、文档、图片）保存到当前工作区的 `./media/out/` 目录，并在最终回复末尾附上 `[[FILE:<路径>]]` 或 `[[IMAGE:<路径>]]` 标记以便自动发到飞书。\n"
-            f"3. 严格只在当前工作目录内操作，不要在回复里再输出 `[[SUBAGENT:...]]`。\n\n"
-            f"【任务内容】\n{task.prompt}"
-        )
+    return (
+        f"你正在作为后台异步子 Agent 执行长任务 `#{task.task_id}`{sender_note}。\n"
+        f"规则：\n"
+        f"1. {inner_rule}\n"
+        f"2. 请把最终交付文件（如网页、压缩包、文档、图片）保存到当前工作区的 `./media/out/` 目录，并在最终回复末尾附上 `[[FILE:<路径>]]` 或 `[[IMAGE:<路径>]]` 标记以便自动发到飞书。\n"
+        f"3. 严格只在当前工作目录内操作，不要在回复里再输出 `[[SUBAGENT:...]]`。\n\n"
+        f"【任务内容】\n{task.prompt}"
+    )
+
+
+def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestContext) -> None:
+    """Execute a long task asynchronously as an isolated background subagent without blocking main chat."""
+    backend = backends.get_backend_for_context(ctx)
+    sub_prompt = _build_subagent_prompt(task, ctx, backend)
 
     eff_model = task.model or ""
     ok = False
@@ -116,7 +126,6 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
             raise
 
     try:
-        backend = backends.get_backend_for_context(ctx)
         if ctx.is_owner_p2p:
             with state.bg_tasks_lock:
                 if task.cancelled:
