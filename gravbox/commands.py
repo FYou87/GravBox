@@ -442,7 +442,7 @@ def handle_builtin_command(
         split3 = low.split(None, 2)
         if len(split3) < 3 or not split3[2].strip():
             return True, "用法：`/relay <机器人标识> <任务描述>`（示例：`/relay opencode 帮我给刚才的代码补单测`；先发 `/bots` 查在线标识）。", "参数提示"
-        target_bot = split3[1].strip().lstrip("@").lower()
+        target_bot = group_bus.resolve_bot_handle(split3[1])
         task_text = split3[2].strip()
         ok_h, hid, err_h = group_bus.enqueue_handoff(
             chat_id=ctx.chat_id,

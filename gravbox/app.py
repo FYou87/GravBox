@@ -244,6 +244,7 @@ def _process_message_locked(
 
     # Bidirectional scoped memory bridge + Group Shared Timeline (host-side read-only injection)
     if ctx.chat_type == "group":
+        roster_block = group_bus.format_online_bots_block()
         timeline_block = group_bus.format_recent_timeline_block(ctx.chat_id, exclude_msg_id=msg_id)
         if not handoff_meta and text:
             group_bus.record_message(
@@ -266,7 +267,8 @@ def _process_message_locked(
             core_prompt = f"{handoff_hdr}\n{body_with_quote}"
         else:
             core_prompt = memory_bridge.build_group_prompt_with_speaker_memory(ctx, body_with_quote)
-        agent_prompt = f"{timeline_block}\n\n{core_prompt}" if timeline_block else core_prompt
+        prefix_parts = [p for p in (roster_block, timeline_block) if p]
+        agent_prompt = ("\n\n".join(prefix_parts) + "\n\n" + core_prompt) if prefix_parts else core_prompt
     else:
         agent_prompt = memory_bridge.build_dm_prompt_with_group_memories(ctx, body_with_quote)
 
@@ -361,7 +363,8 @@ def _process_message_locked(
         # 2. Check for multi-bot group handoff directive [[HANDOFF:@bot:task]] (group chats only)
         reply, handoffs = extract_handoff_requests(reply)
         if handoffs and ctx.chat_type == "group":
-            target_bot, h_prompt = handoffs[0]
+            raw_target_bot, h_prompt = handoffs[0]
+            target_bot = group_bus.resolve_bot_handle(raw_target_bot)
             next_hop = int((handoff_meta or {}).get("hop_count") or 0) + 1
             root_id = str((handoff_meta or {}).get("root_msg_id") or msg_id)
             h_ok, hid, h_err = group_bus.enqueue_handoff(

@@ -282,6 +282,35 @@ class GroupChatAndBusTests(unittest.TestCase):
         _, r_ok2, _ = commands.handle_builtin_command(ctx_g, "/relay opencode 恢复后再查")
         self.assertIn("已通过内部群总线", r_ok2)
 
+        # 5. Display-name (non-ASCII / partial nickname) resolution & peer roster injection
+        group_bus.heartbeat("小蓝助手", "agy", "ou_bot_a")
+        state.cfg["group_bus"]["bot_handle"] = "opencode"
+        group_bus.heartbeat("小绿助手", "opencode", "ou_bot_b")
+        state.cfg["group_bus"]["bot_handle"] = "agy"
+
+        self.assertEqual(group_bus.resolve_bot_handle("@小绿助手"), "opencode")
+        self.assertEqual(group_bus.resolve_bot_handle("小绿"), "opencode")
+        self.assertEqual(group_bus.resolve_bot_handle("小蓝"), "agy")
+
+        roster = group_bus.format_online_bots_block()
+        self.assertIn("@agy（小蓝助手）", roster)
+        self.assertIn("@opencode（小绿助手）", roster)
+
+        cleaned_cn, found_cn = extract_handoff_requests("好的！\n[[HANDOFF:@小绿助手:请帮我打个招呼]]")
+        self.assertEqual(cleaned_cn, "好的！")
+        self.assertEqual(found_cn, [("小绿助手", "请帮我打个招呼")])
+
+        ok_cn, _, err_cn = group_bus.enqueue_handoff("oc_group_bus", "小绿助手", "ou_user1", "Alice", "om_cn", "打个招呼", hop_count=1)
+        self.assertTrue(ok_cn, err_cn)
+        # Drain previous handoff from r_ok2, then verify Chinese-named handoff lands on opencode
+        h1 = group_bus.claim_next_handoff("opencode")
+        h2 = group_bus.claim_next_handoff("opencode")
+        self.assertIsNotNone(h1)
+        self.assertIsNotNone(h2)
+        assert h2 is not None
+        self.assertEqual(h2["to_bot"], "opencode")
+        self.assertEqual(h2["prompt"], "打个招呼")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

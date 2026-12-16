@@ -31,7 +31,7 @@ from typing import Any
 
 from . import state
 
-_HANDOFF_MARKER_RE = re.compile(r"\[\[HANDOFF:@?([A-Za-z0-9._\-]{1,32}):(.*?)\]\]", re.DOTALL)
+_HANDOFF_MARKER_RE = re.compile(r"\[\[HANDOFF:@?([^\s:\[\]]{1,32}):(.*?)\]\]", re.DOTALL)
 _DEFAULT_MAX_HOPS = 3
 _MAX_ALLOWED_HOPS = 6
 _MAX_MSGS_PER_GROUP = 200
@@ -215,6 +215,72 @@ class GroupBus:
                     conn.close()
             except Exception:
                 return []
+
+    def resolve_bot_handle(self, raw_target: str) -> str:
+        """Resolve a bot handle OR display name (including Chinese/partial names) to a registered `bot_handle`."""
+        q = (raw_target or "").strip().lstrip("@")
+        if not q:
+            return ""
+        q_low = q.lower()
+        if not self.is_enabled():
+            return q_low
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    rows = conn.execute(
+                        "SELECT bot_handle, bot_name, last_seen FROM bus_bots ORDER BY last_seen DESC"
+                    ).fetchall()
+                finally:
+                    conn.close()
+            except Exception:
+                return q_low
+
+        # 1. Exact handle match
+        for r in rows:
+            h = str(r["bot_handle"] or "").strip().lower()
+            if h == q_low:
+                return h
+        # 2. Exact display name match
+        for r in rows:
+            nm = str(r["bot_name"] or "").strip().lower()
+            if nm and nm == q_low:
+                return str(r["bot_handle"] or "").strip().lower()
+        # 3. Unique substring match (for natural nicknames or partial display names)
+        if len(q_low) >= 2:
+            sub_matches: list[str] = []
+            for r in rows:
+                h = str(r["bot_handle"] or "").strip().lower()
+                nm = str(r["bot_name"] or "").strip().lower()
+                if q_low in nm or q_low in h:
+                    if h not in sub_matches:
+                        sub_matches.append(h)
+            if len(sub_matches) == 1:
+                return sub_matches[0]
+        return q_low
+
+    def format_online_bots_block(self) -> str:
+        """Return a compact 1-line peer roster when >=1 peer bot is online on the shared bus."""
+        bots = self.list_online_bots()
+        if not bots:
+            return ""
+        self_h = self.get_bot_handle()
+        self_desc = f"@{self_h}"
+        peers: list[str] = []
+        for b in bots:
+            h = str(b.get("bot_handle") or "").strip()
+            nm = str(b.get("bot_name") or "").strip()
+            tag = f"@{h}（{nm}）" if (nm and nm.lower() != h.lower()) else f"@{h}"
+            if h == self_h:
+                self_desc = tag
+            else:
+                peers.append(tag)
+        if not peers:
+            return ""
+        return (
+            f"[同群在线协作机器人：你是 {self_desc}；其他在线伙伴：{'、'.join(peers)}。"
+            f"若群成员明确要求与对方对话或将任务转交给对方，在回复末尾附一行 [[HANDOFF:@<标识>:<清晰内容>]] 即可通过内部总线交棒]"
+        )
 
     def record_message(
         self,
@@ -469,7 +535,7 @@ class GroupBus:
         if not self.is_enabled():
             return False, "", "群聊协作总线未启用。"
         src = (from_bot or self.get_bot_handle()).strip().lower()
-        dst = (to_bot or "").strip().lower().lstrip("@")
+        dst = self.resolve_bot_handle(to_bot)
         clean_prompt = (prompt or "").strip()
         if not dst or not clean_prompt:
             return False, "", "接棒目标机器人和任务内容不能为空。"
