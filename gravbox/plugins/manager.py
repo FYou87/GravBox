@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 from pathlib import Path
+import sys
 import threading
 from typing import Any
 
@@ -243,7 +244,12 @@ class PluginManager:
                             self._load_errors[fname] = "invalid module spec"
                             continue
                         mod = importlib.util.module_from_spec(spec)
-                        spec.loader.exec_module(mod)
+                        sys.modules[mod_name] = mod
+                        try:
+                            spec.loader.exec_module(mod)
+                        except Exception:
+                            sys.modules.pop(mod_name, None)
+                            raise
                         instances = self._extract_plugins_from_module(mod, stem)
                         if not instances:
                             state.log.debug("Plugin file %s exported no GravBoxPlugin instances", fname)
@@ -261,7 +267,12 @@ class PluginManager:
                     spec = importlib.util.spec_from_file_location("gravbox_legacy_custom_commands", str(legacy_file))
                     if spec and spec.loader:
                         mod = importlib.util.module_from_spec(spec)
-                        spec.loader.exec_module(mod)
+                        sys.modules["gravbox_legacy_custom_commands"] = mod
+                        try:
+                            spec.loader.exec_module(mod)
+                        except Exception:
+                            sys.modules.pop("gravbox_legacy_custom_commands", None)
+                            raise
                         self.register_plugin(
                             _LegacyCustomCommandsPlugin(mod),
                             api=api,

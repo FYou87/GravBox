@@ -43,6 +43,7 @@ def process_message(
     lock_free_set = state.LOCK_FREE_CMDS | plugin_manager.get_lock_free_commands()
     if not image_keys and not file_items and first_tok in lock_free_set:
         ok = False
+        finished_lock_free = False
         try:
             handled, quick_reply, title = commands.handle_builtin_command(
                 ctx, text.strip(), reply_to_msg_id=msg_id, api=api
@@ -60,8 +61,10 @@ def process_message(
                     base_dir=ctx.workspace_dir,
                 )
                 ok = True
+                finished_lock_free = True
                 return
         except Exception as exc:
+            finished_lock_free = True
             state.log.exception("lock-free command error key=%s cmd=%s", ctx.session_key[:24], first_tok)
             err_txt = f"⚠️ 指令执行异常：`{exc}`" if ctx.is_owner_p2p else "⚠️ 指令执行异常，请稍后重试。"
             try:
@@ -70,7 +73,7 @@ def process_message(
                 pass
             return
         finally:
-            if read_reaction_id is not None:
+            if finished_lock_free and read_reaction_id is not None:
                 feishu_io.delete_reaction(msg_id, read_reaction_id)
                 if ok:
                     feishu_io.add_reaction(msg_id, "DONE", fallbacks=state.DONE_REACTION_CANDIDATES[1:])

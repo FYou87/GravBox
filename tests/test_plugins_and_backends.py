@@ -314,6 +314,167 @@ class PluginsAndBackendsTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             backends.get_backend()
 
+    def test_dataclass_plugin_and_shipped_sysinfo_example_load_cleanly(self) -> None:
+        # Plugin using `from __future__ import annotations` + `@dataclass` requires sys.modules registration
+        (self.plugins_dir / "dc_plugin.py").write_text(
+            "from __future__ import annotations\n"
+            "from dataclasses import dataclass\n"
+            "from gravbox.plugins import GravBoxPlugin\n"
+            "@dataclass\n"
+            "class Item:\n"
+            "    label: str\n"
+            "class DcPlugin(GravBoxPlugin):\n"
+            "    name = 'dc_plugin'\n"
+            "    scope = 'all'\n"
+            "    commands = {'/dc'}\n"
+            "    def handle_command(self, ctx, cmd, parts, raw_text, api):\n"
+            "        if cmd == '/dc':\n"
+            "            return True, Item(label='ok').label, 'DC'\n"
+            "        return False, '', None\n"
+            "PLUGIN = DcPlugin()\n",
+            encoding="utf-8",
+        )
+        # Copy the real shipped sysinfo.example.py into plugins/sysinfo.py
+        example_src = (REPO_ROOT / "plugins" / "sysinfo.example.py").read_text(encoding="utf-8")
+        (self.plugins_dir / "sysinfo.py").write_text(example_src, encoding="utf-8")
+
+        _, ctx_owner = workspace.build_request_context("oc_owner_p2p", "p2p", "ou_owner_111111")
+        _, ctx_guest = workspace.build_request_context("oc_p2p_a", "p2p", "ou_alice_aaaaaa")
+        assert ctx_owner and ctx_guest
+
+        h_dc, r_dc, _ = commands.handle_builtin_command(ctx_guest, "/dc")
+        self.assertTrue(h_dc)
+        self.assertEqual(r_dc, "ok")
+
+        h_ping, r_ping, _ = commands.handle_builtin_command(ctx_owner, "/ping")
+        self.assertTrue(h_ping)
+        self.assertIn("pong", r_ping)
+
+        h_sys, r_sys, _ = commands.handle_builtin_command(ctx_owner, "/sysinfo")
+        self.assertTrue(h_sys)
+        self.assertIn("Python", r_sys)
+
+        # Guest cannot call owner-scoped /sysinfo
+        h_g, r_g, _ = commands.handle_builtin_command(ctx_guest, "/sysinfo")
+        self.assertTrue(h_g)
+        self.assertIn("未知指令", r_g)
+
+    def test_lock_free_plugin_fallthrough_preserves_read_reaction_until_agent_done(self) -> None:
+        class FallthroughPlugin(GravBoxPlugin):
+            name = "fallthrough"
+            scope = "all"
+            commands = {"/maybe"}
+            lock_free_commands = {"/maybe"}
+
+            def handle_command(self, ctx, cmd, parts, raw_text, api):
+                return False, "", None
+
+        api = commands.build_plugin_api()
+        plugin_manager.load_all(api=api, force=True)
+        plugin_manager.register_plugin(FallthroughPlugin(), api=api)
+
+        _, ctx_owner = workspace.build_request_context("oc_owner_p2p", "p2p", "ou_owner_111111")
+        _, ctx_guest = workspace.build_request_context("oc_p2p_a", "p2p", "ou_alice_aaaaaa")
+        assert ctx_owner and ctx_guest
+
+        events: list[str] = []
+
+        def fake_delete(msg_id, rid):
+            events.append(f"del:{rid}")
+
+        def fake_add(msg_id, emoji, fallbacks=()):
+            events.append(f"add:{emoji}")
+            return "rx_done"
+
+        def fake_run_agent(prompt, conv_id, req_ctx):
+            events.append("agent_run")
+            return True, "agent handled it", "conv_ft"
+
+        with mock.patch.object(feishu_io, "delete_reaction", side_effect=fake_delete), mock.patch.object(
+            feishu_io, "add_reaction", side_effect=fake_add
+        ), mock.patch.object(app, "run_agent", side_effect=fake_run_agent), mock.patch.object(
+            feishu_io, "send_reply"
+        ):
+            # Owner unhandled slash command falls through to LLM; Typing MUST NOT be deleted early!
+            app.process_message(ctx_owner, "om_ft_1", "/maybe ask llm", read_reaction_id="rx_typing")
+            self.assertEqual(events, ["agent_run", "del:rx_typing", "add:DONE"])
+
+            # Guest unhandled slash command is still fail-closed intercepted as "未知指令" without calling LLM
+            events.clear()
+            app.process_message(ctx_guest, "om_ft_2", "/maybe ask llm", read_reaction_id="rx_typing2")
+            self.assertEqual(events, ["del:rx_typing2", "add:DONE"])
+
+    def test_agy_backend_run_interactive_and_background_subagent_end_to_end(self) -> None:
+        _, ctx_owner = workspace.build_request_context("oc_owner_p2p", "p2p", "ou_owner_111111")
+        _, ctx_guest = workspace.build_request_context("oc_p2p_a", "p2p", "ou_alice_aaaaaa")
+        assert ctx_owner and ctx_guest
+
+        agy = backends.get_backend("agy")
+        fake_stdout = json.dumps({"status": "SUCCESS", "response": "hello from agy", "conversation_id": "cid_999"})
+        fake_proc_res = types.SimpleNamespace(returncode=0, stdout=fake_stdout, stderr="")
+
+        with mock.patch("subprocess.run", return_value=fake_proc_res) as m_run:
+            ok, reply, cid = agy.run_interactive("ping", None, ctx_owner, model="gemini-2.5-pro")
+            self.assertTrue(ok)
+            self.assertEqual(reply, "hello from agy")
+            self.assertEqual(cid, "cid_999")
+            called_cmd = m_run.call_args[0][0]
+            self.assertIn("--model", called_cmd)
+            self.assertIn("gemini-2.5-pro", called_cmd)
+
+        # Guest sandbox path
+        with mock.patch.object(agy, "check_sandbox_ready", return_value=(True, "")), mock.patch(
+            "subprocess.run", return_value=fake_proc_res
+        ) as m_run_g:
+            ok_g, reply_g, cid_g = agy.run_interactive("ping guest", "cid_1", ctx_guest, model="gemini-2.5-flash")
+            self.assertTrue(ok_g)
+            self.assertEqual(reply_g, "hello from agy")
+            self.assertEqual(cid_g, "cid_999")
+            called_g = m_run_g.call_args[0][0]
+            self.assertEqual(called_g[0], state.SYSTEMD_RUN_BIN)
+            self.assertIn("--disable-slash-commands", called_g)
+
+        # Background subagent end-to-end execution
+        from gravbox import subagents
+
+        sent_bg: list[tuple[str, str]] = []
+
+        class FakePopen:
+            def __init__(self, *a, **kw):
+                self.returncode = 0
+                self.pid = 99999
+
+            def communicate(self, timeout=None):
+                return fake_stdout, ""
+
+            def poll(self):
+                return 0
+
+        task = state.BackgroundTask(
+            task_id="abc123",
+            session_key=ctx_owner.session_key,
+            chat_id=ctx_owner.chat_id,
+            chat_type="p2p",
+            sender_open_id=ctx_owner.sender_open_id,
+            sender_label="Owner",
+            reply_to_msg_id="om_bg_1",
+            is_owner_p2p=True,
+            prompt="build demo",
+            summary="build demo",
+            model="gemini-2.5-pro",
+            status="queued",
+            created_at=1.0,
+        )
+        with mock.patch("subprocess.Popen", FakePopen), mock.patch.object(
+            feishu_io, "send_reply", side_effect=lambda cid, mid, text, **kw: sent_bg.append((kw.get("title", ""), text))
+        ):
+            subagents._run_background_subagent(task, ctx_owner)
+
+        self.assertEqual(task.status, "done")
+        self.assertEqual(len(sent_bg), 1)
+        self.assertIn("#abc123", sent_bg[0][0])
+        self.assertIn("hello from agy", sent_bg[0][1])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
