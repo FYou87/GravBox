@@ -1,0 +1,576 @@
+"""
+GravBox Group Shared Timeline & Multi-Bot Collaboration Bus (SQLite WAL).
+
+Capabilities:
+  1. Passive Group Context Timeline: records recent group messages (humans + bots)
+     so when a bot is `@mentioned`, it sees recent group conversation context even
+     from messages that did not `@mention` it, and across multiple bots in the same group.
+  2. Quoted Message Lookup: resolves `parent_id` instantly from local group history
+     before falling back to Feishu API.
+  3. Multi-Bot Handoff Bus (v2.0): enables structured bot-to-bot collaboration in
+     shared Feishu groups (`[[HANDOFF:@<bot>:<task>]]` and `/relay <bot> <task>`)
+     without hitting Feishu's native bot-to-bot webhook suppression.
+  4. Hard Anti-Loop Circuit Breakers:
+       - Strict `max_hops` cap per `root_msg_id` chain (default 3, max 6)
+       - Self-handoff strictly rejected
+       - Per-group `/stop` emergency brake cancels queued handoffs & pauses the group
+       - Host-side DB only (0600 root:root, NEVER mounted into guest sandboxes),
+         always strictly filtered by `chat_id`.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from typing import Any
+
+from . import state
+
+_HANDOFF_MARKER_RE = re.compile(r"\[\[HANDOFF:@?([A-Za-z0-9._\-]{1,32}):(.*?)\]\]", re.DOTALL)
+_DEFAULT_MAX_HOPS = 3
+_MAX_ALLOWED_HOPS = 6
+_MAX_MSGS_PER_GROUP = 200
+_DEFAULT_CONTEXT_MSGS = 12
+_DEFAULT_CONTEXT_CHARS = 2200
+_HEARTBEAT_TTL_SECS = 90
+
+
+def extract_handoff_requests(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Extract up to 1 `[[HANDOFF:@bot:task]]` directive from a reply and strip it cleanly."""
+    if not text or "[[HANDOFF:" not in text:
+        return text, []
+    found: list[tuple[str, str]] = []
+
+    def _collect(match: re.Match) -> str:
+        target = (match.group(1) or "").strip().lower()
+        body = (match.group(2) or "").strip()
+        if target and body and len(found) < 1:
+            found.append((target, body))
+        return ""
+
+    cleaned = _HANDOFF_MARKER_RE.sub(_collect, text)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, found
+
+
+class GroupBus:
+    """Thread-safe, multi-process-safe SQLite WAL group timeline & multi-bot handoff bus."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._init_db_path: Path | None = None
+
+    def get_config(self) -> dict[str, Any]:
+        with state.cfg_lock:
+            raw = state.cfg.get("group_bus")
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def is_enabled(self) -> bool:
+        return bool(self.get_config().get("enabled", True))
+
+    def get_bot_handle(self) -> str:
+        cfg = self.get_config()
+        raw = str(cfg.get("bot_handle") or os.environ.get("GRAVBOX_BOT_HANDLE") or "").strip().lower()
+        if raw and re.fullmatch(r"[a-z0-9._\-]{1,32}", raw):
+            return raw
+        with state.cfg_lock:
+            bname = str(state.cfg.get("guest_backend") or state.cfg.get("backend") or "agy").strip().lower()
+        return re.sub(r"[^a-z0-9._\-]", "", bname)[:24] or "gravbox"
+
+    def get_max_hops(self) -> int:
+        raw = int(self.get_config().get("max_hops", _DEFAULT_MAX_HOPS))
+        return max(1, min(raw, _MAX_ALLOWED_HOPS))
+
+    def get_context_limits(self) -> tuple[int, int]:
+        cfg = self.get_config()
+        max_msgs = max(0, min(int(cfg.get("context_messages", _DEFAULT_CONTEXT_MSGS)), 30))
+        max_chars = max(200, min(int(cfg.get("context_chars", _DEFAULT_CONTEXT_CHARS)), 6000))
+        return max_msgs, max_chars
+
+    def get_db_path(self) -> Path:
+        cfg = self.get_config()
+        raw = str(cfg.get("db_path") or os.environ.get("GRAVBOX_GROUP_BUS_DB") or "").strip()
+        if raw:
+            return Path(raw)
+        return state.BASE_DIR / "group_bus.db"
+
+    def reset(self) -> None:
+        with self._lock:
+            self._init_db_path = None
+
+    def _connect(self) -> sqlite3.Connection:
+        db_path = self.get_db_path()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        if self._init_db_path != db_path:
+            self._init_schema(conn)
+            try:
+                os.chmod(db_path, 0o600)
+            except Exception:
+                pass
+            self._init_db_path = db_path
+        return conn
+
+    def _init_schema(self, conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS group_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id TEXT NOT NULL,
+                msg_id TEXT NOT NULL UNIQUE,
+                sender_id TEXT NOT NULL,
+                sender_name TEXT NOT NULL,
+                sender_kind TEXT NOT NULL DEFAULT 'human',
+                bot_handle TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                parent_id TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_gm_chat_id ON group_messages(chat_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS bus_bots (
+                bot_handle TEXT PRIMARY KEY,
+                bot_name TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                bot_open_id TEXT NOT NULL DEFAULT '',
+                last_seen REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS bus_group_state (
+                chat_id TEXT PRIMARY KEY,
+                paused_until REAL NOT NULL DEFAULT 0,
+                paused_by TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS bus_handoffs (
+                handoff_id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                from_bot TEXT NOT NULL,
+                to_bot TEXT NOT NULL,
+                origin_sender_id TEXT NOT NULL,
+                origin_sender_name TEXT NOT NULL,
+                root_msg_id TEXT NOT NULL,
+                hop_count INTEGER NOT NULL,
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at REAL NOT NULL,
+                claimed_at REAL NOT NULL DEFAULT 0,
+                finished_at REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_bh_poll ON bus_handoffs(to_bot, status, created_at ASC);
+            """
+        )
+
+    def heartbeat(self, bot_name: str, backend_name: str, bot_open_id: str = "") -> None:
+        if not self.is_enabled():
+            return
+        handle = self.get_bot_handle()
+        now = time.time()
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO bus_bots(bot_handle, bot_name, backend, bot_open_id, last_seen)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(bot_handle) DO UPDATE SET
+                            bot_name=excluded.bot_name,
+                            backend=excluded.backend,
+                            bot_open_id=excluded.bot_open_id,
+                            last_seen=excluded.last_seen
+                        """,
+                        (handle, bot_name or handle, backend_name, bot_open_id or "", now),
+                    )
+                finally:
+                    conn.close()
+            except Exception as exc:
+                state.log.debug("group_bus heartbeat ignored: %s", exc)
+
+    def list_online_bots(self, ttl_secs: int = _HEARTBEAT_TTL_SECS) -> list[dict[str, Any]]:
+        if not self.is_enabled():
+            return []
+        cutoff = time.time() - ttl_secs
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    rows = conn.execute(
+                        "SELECT bot_handle, bot_name, backend, bot_open_id, last_seen "
+                        "FROM bus_bots WHERE last_seen >= ? ORDER BY bot_handle ASC",
+                        (cutoff,),
+                    ).fetchall()
+                    return [dict(r) for r in rows]
+                finally:
+                    conn.close()
+            except Exception:
+                return []
+
+    def record_message(
+        self,
+        chat_id: str,
+        msg_id: str,
+        sender_id: str,
+        sender_name: str,
+        content: str,
+        sender_kind: str = "human",
+        bot_handle: str = "",
+        parent_id: str = "",
+    ) -> None:
+        if not self.is_enabled() or not chat_id or not msg_id:
+            return
+        clean = (content or "").strip()
+        if not clean:
+            return
+        clean = clean[:2000]
+        now = time.time()
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO group_messages
+                            (chat_id, msg_id, sender_id, sender_name, sender_kind, bot_handle, content, parent_id, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            chat_id,
+                            msg_id,
+                            sender_id or "",
+                            sender_name or "未知成员",
+                            sender_kind,
+                            bot_handle or "",
+                            clean,
+                            parent_id or "",
+                            now,
+                        ),
+                    )
+                    # Prune old rows per group to bound disk size
+                    conn.execute(
+                        """
+                        DELETE FROM group_messages
+                        WHERE chat_id = ? AND id NOT IN (
+                            SELECT id FROM group_messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?
+                        )
+                        """,
+                        (chat_id, chat_id, _MAX_MSGS_PER_GROUP),
+                    )
+                finally:
+                    conn.close()
+            except Exception as exc:
+                state.log.debug("group_bus record_message ignored: %s", exc)
+
+    def get_message_by_id(self, chat_id: str, msg_id: str) -> dict[str, Any] | None:
+        if not self.is_enabled() or not chat_id or not msg_id:
+            return None
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    row = conn.execute(
+                        "SELECT msg_id, sender_id, sender_name, sender_kind, bot_handle, content, created_at "
+                        "FROM group_messages WHERE chat_id = ? AND msg_id = ? LIMIT 1",
+                        (chat_id, msg_id),
+                    ).fetchone()
+                    return dict(row) if row else None
+                finally:
+                    conn.close()
+            except Exception:
+                return None
+
+    def get_recent_messages(
+        self,
+        chat_id: str,
+        limit: int | None = None,
+        exclude_msg_id: str = "",
+    ) -> list[dict[str, Any]]:
+        if not self.is_enabled() or not chat_id:
+            return []
+        max_msgs, _ = self.get_context_limits()
+        eff_limit = max_msgs if limit is None else max(0, limit)
+        if eff_limit == 0:
+            return []
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    if exclude_msg_id:
+                        rows = conn.execute(
+                            "SELECT msg_id, sender_id, sender_name, sender_kind, bot_handle, content, created_at "
+                            "FROM group_messages WHERE chat_id = ? AND msg_id != ? ORDER BY id DESC LIMIT ?",
+                            (chat_id, exclude_msg_id, eff_limit),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT msg_id, sender_id, sender_name, sender_kind, bot_handle, content, created_at "
+                            "FROM group_messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+                            (chat_id, eff_limit),
+                        ).fetchall()
+                    return [dict(r) for r in reversed(rows)]
+                finally:
+                    conn.close()
+            except Exception:
+                return []
+
+    def count_messages(self, chat_id: str) -> int:
+        if not self.is_enabled() or not chat_id:
+            return 0
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS c FROM group_messages WHERE chat_id = ?",
+                        (chat_id,),
+                    ).fetchone()
+                    return int(row["c"]) if row else 0
+                finally:
+                    conn.close()
+            except Exception:
+                return 0
+
+    def format_recent_timeline_block(self, chat_id: str, exclude_msg_id: str = "") -> str:
+        """Build a compact recent group timeline snippet (including other bots' replies)."""
+        max_msgs, max_chars = self.get_context_limits()
+        if max_msgs == 0:
+            return ""
+        msgs = self.get_recent_messages(chat_id, limit=max_msgs, exclude_msg_id=exclude_msg_id)
+        if not msgs:
+            return ""
+
+        lines: list[str] = []
+        used = 0
+        for m in reversed(msgs):
+            tag = f"🤖@{m['bot_handle']}" if m["sender_kind"] == "bot" and m["bot_handle"] else m["sender_name"]
+            snippet = re.sub(r"\s+", " ", str(m["content"])).strip()
+            if len(snippet) > 320:
+                snippet = snippet[:317] + "…"
+            line = f"- {tag}: {snippet}"
+            if used + len(line) > max_chars and lines:
+                break
+            lines.append(line)
+            used += len(line) + 1
+
+        if not lines:
+            return ""
+        lines.reverse()
+        return (
+            "[本群近期上下文时间线（含未 @ 你的群友讨论与其他协作成员回复，供衔接语境）]\n"
+            + "\n".join(lines)
+            + "\n[/近期上下文]"
+        )
+
+    def is_group_paused(self, chat_id: str) -> tuple[bool, float]:
+        if not self.is_enabled() or not chat_id:
+            return False, 0.0
+        now = time.time()
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    row = conn.execute(
+                        "SELECT paused_until FROM bus_group_state WHERE chat_id = ?",
+                        (chat_id,),
+                    ).fetchone()
+                    if row and float(row["paused_until"]) > now:
+                        return True, float(row["paused_until"]) - now
+                    return False, 0.0
+                finally:
+                    conn.close()
+            except Exception:
+                return False, 0.0
+
+    def stop_group(self, chat_id: str, by_label: str, pause_secs: int = 300) -> int:
+        """Emergency brake: cancel all pending handoffs for `chat_id` and pause handoffs for `pause_secs`."""
+        if not self.is_enabled() or not chat_id:
+            return 0
+        now = time.time()
+        until = now + max(30, pause_secs)
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    cur = conn.execute(
+                        "UPDATE bus_handoffs SET status='cancelled', finished_at=? "
+                        "WHERE chat_id = ? AND status = 'pending'",
+                        (now, chat_id),
+                    )
+                    cancelled = cur.rowcount or 0
+                    conn.execute(
+                        """
+                        INSERT INTO bus_group_state(chat_id, paused_until, paused_by, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(chat_id) DO UPDATE SET
+                            paused_until=excluded.paused_until,
+                            paused_by=excluded.paused_by,
+                            updated_at=excluded.updated_at
+                        """,
+                        (chat_id, until, by_label or "", now),
+                    )
+                    return cancelled
+                finally:
+                    conn.close()
+            except Exception:
+                return 0
+
+    def resume_group(self, chat_id: str) -> None:
+        if not self.is_enabled() or not chat_id:
+            return
+        now = time.time()
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO bus_group_state(chat_id, paused_until, paused_by, updated_at)
+                        VALUES (?, 0, '', ?)
+                        ON CONFLICT(chat_id) DO UPDATE SET
+                            paused_until=0,
+                            paused_by='',
+                            updated_at=excluded.updated_at
+                        """,
+                        (chat_id, now),
+                    )
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+    def enqueue_handoff(
+        self,
+        chat_id: str,
+        to_bot: str,
+        origin_sender_id: str,
+        origin_sender_name: str,
+        root_msg_id: str,
+        prompt: str,
+        hop_count: int = 1,
+        from_bot: str | None = None,
+    ) -> tuple[bool, str, str]:
+        """
+        Enqueue a bot-to-bot handoff with hard anti-loop guards:
+          - Rejects self-handoff
+          - Rejects when group is paused via `/stop`
+          - Rejects when `hop_count > max_hops`
+        Returns `(ok, handoff_id, error_message)`.
+        """
+        if not self.is_enabled():
+            return False, "", "群聊协作总线未启用。"
+        src = (from_bot or self.get_bot_handle()).strip().lower()
+        dst = (to_bot or "").strip().lower().lstrip("@")
+        clean_prompt = (prompt or "").strip()
+        if not dst or not clean_prompt:
+            return False, "", "接棒目标机器人和任务内容不能为空。"
+        if dst == src:
+            return False, "", f"禁止自接棒（`@{src}` 不能接棒给自己，防止死循环）。"
+        max_hops = self.get_max_hops()
+        if hop_count > max_hops:
+            return False, "", f"已触发死循环熔断上限（最多连续接棒 {max_hops} 棒，已停止继续转交）。"
+        paused, rem = self.is_group_paused(chat_id)
+        if paused:
+            return False, "", f"本群协作接棒已处于 `/stop` 暂停状态（剩余约 {int(rem)} 秒，发 `/resume` 恢复）。"
+
+        hid = uuid.uuid4().hex[:8]
+        now = time.time()
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO bus_handoffs
+                            (handoff_id, chat_id, from_bot, to_bot, origin_sender_id, origin_sender_name,
+                             root_msg_id, hop_count, prompt, status, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                        """,
+                        (
+                            hid,
+                            chat_id,
+                            src,
+                            dst,
+                            origin_sender_id or "",
+                            origin_sender_name or "群成员",
+                            root_msg_id or hid,
+                            hop_count,
+                            clean_prompt[:4000],
+                            now,
+                        ),
+                    )
+                finally:
+                    conn.close()
+                return True, hid, ""
+            except Exception as exc:
+                return False, "", f"写入接棒队列失败：{exc}"
+
+    def claim_next_handoff(self, bot_handle: str | None = None) -> dict[str, Any] | None:
+        """Atomically claim one pending handoff targeted at `bot_handle`."""
+        if not self.is_enabled():
+            return None
+        target = (bot_handle or self.get_bot_handle()).strip().lower()
+        now = time.time()
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    row = conn.execute(
+                        """
+                        SELECT h.* FROM bus_handoffs h
+                        LEFT JOIN bus_group_state s ON s.chat_id = h.chat_id
+                        WHERE h.to_bot = ? AND h.status = 'pending'
+                          AND COALESCE(s.paused_until, 0) <= ?
+                        ORDER BY h.created_at ASC
+                        LIMIT 1
+                        """,
+                        (target, now),
+                    ).fetchone()
+                    if not row:
+                        conn.execute("COMMIT")
+                        return None
+                    conn.execute(
+                        "UPDATE bus_handoffs SET status='running', claimed_at=? WHERE handoff_id=?",
+                        (now, row["handoff_id"]),
+                    )
+                    conn.execute("COMMIT")
+                    return dict(row)
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    return None
+                finally:
+                    conn.close()
+            except Exception:
+                return None
+
+    def finish_handoff(self, handoff_id: str, ok: bool) -> None:
+        if not self.is_enabled() or not handoff_id:
+            return
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        "UPDATE bus_handoffs SET status=?, finished_at=? WHERE handoff_id=?",
+                        ("done" if ok else "failed", time.time(), handoff_id),
+                    )
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+
+group_bus = GroupBus()

@@ -95,6 +95,7 @@ STATIC_INACCESSIBLE_PATHS = (
     str(BASE_DIR),
     "/etc/systemd/system",
     "/opt/gravbox-desktop",
+    "/opt/gravbox-bus",
 )
 
 OWNER_IMAGE_ALLOWED_ROOTS = (f"{BASE_DIR}/", f"{Path.home()}/.gemini/", "/tmp/")
@@ -129,6 +130,12 @@ LOCK_FREE_CMDS = {
     "/plugins",
     "/sharememory",
     "/profile",
+    "/bots",
+    "/relay",
+    "/stop",
+    "/resume",
+    "/groupinfo",
+    "/groupname",
 }
 
 logging.basicConfig(
@@ -163,6 +170,7 @@ started_at: float = time.time()
 bot_open_id: str = ""
 bot_name: str = ""
 contact_api_disabled: bool = False
+chat_api_disabled: bool = False
 guest_uid_gid: tuple[int, int] | None = None
 resolved_reactions: dict[str, str] = {}
 

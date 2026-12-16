@@ -20,6 +20,8 @@ from lark_oapi.api.im.v1 import (
     CreateMessageReactionRequestBody,
     DeleteMessageReactionRequest,
     Emoji,
+    GetChatRequest,
+    GetMessageRequest,
     GetMessageResourceRequest,
     ReplyMessageRequest,
     ReplyMessageRequestBody,
@@ -84,6 +86,90 @@ def fetch_feishu_user_name(open_id: str) -> str | None:
     except Exception as exc:
         state.log.debug("contact.v3.user.get error: %s", exc)
     return None
+
+
+def fetch_feishu_chat_name(chat_id: str) -> str | None:
+    """Best-effort lookup of Feishu group chat title via im.v1.chat.get; disables cleanly if scope missing."""
+    if state.chat_api_disabled or not state.api_client or not chat_id:
+        return None
+    try:
+        req = GetChatRequest.builder().chat_id(chat_id).build()
+        resp = state.api_client.im.v1.chat.get(req)
+        if resp.success() and resp.data and getattr(resp.data, "name", None):
+            return str(resp.data.name).strip()
+        code = getattr(resp, "code", None)
+        if code in (99991672, 99991663, 99991668, 40003, 40004):
+            state.chat_api_disabled = True
+            state.log.info("Feishu chat.get API scope unavailable (code=%s); using /groupname fallback.", code)
+    except Exception as exc:
+        state.log.debug("im.v1.chat.get error: %s", exc)
+    return None
+
+
+def _extract_snippet_from_raw_msg(mtype: str, raw_body: str) -> str:
+    try:
+        obj = json.loads(raw_body or "{}")
+    except Exception:
+        obj = {}
+    if not isinstance(obj, dict):
+        return (raw_body or "").strip()[:400]
+    if mtype == "text":
+        return str(obj.get("text") or "").strip()[:500]
+    if mtype == "post":
+        txt, _, _ = parse_post_content(obj)
+        return txt[:500]
+    if mtype == "interactive":
+        # Extract markdown/text strings from Feishu card JSON (v1 or schema 2.0)
+        pieces: list[str] = []
+        title = ((obj.get("header") or {}).get("title") or {}).get("content")
+        if isinstance(title, str) and title.strip():
+            pieces.append(title.strip())
+        elems = ((obj.get("body") or {}).get("elements")) or obj.get("elements") or []
+        if isinstance(elems, list):
+            for el in elems:
+                if isinstance(el, dict):
+                    c = el.get("content") or (el.get("text") or {}).get("content") if isinstance(el.get("text"), dict) else el.get("content")
+                    if isinstance(c, str) and c.strip():
+                        pieces.append(c.strip())
+        return "\n".join(pieces).strip()[:500] or "[交互卡片消息]"
+    if mtype == "image":
+        return "[图片消息]"
+    if mtype == "file":
+        fn = str(obj.get("file_name") or "").strip()
+        return f"[文件：{fn}]" if fn else "[文件消息]"
+    return f"[{mtype or '消息'}]"
+
+
+def fetch_message_snippet(message_id: str) -> tuple[str, str] | None:
+    """
+    Best-effort lookup of a quoted (`parent_id`) Feishu message via im.v1.message.get.
+    Returns `(sender_label, text_snippet)` or None if unavailable.
+    """
+    if not state.api_client or not message_id:
+        return None
+    try:
+        req = GetMessageRequest.builder().message_id(message_id).build()
+        resp = state.api_client.im.v1.message.get(req)
+        if not resp.success() or not resp.data:
+            return None
+        items = getattr(resp.data, "items", None) or []
+        if not items:
+            return None
+        item = items[0]
+        mtype = str(getattr(item, "msg_type", "") or "")
+        body = getattr(item, "body", None)
+        raw_content = str(getattr(body, "content", "") or "") if body else ""
+        snippet = _extract_snippet_from_raw_msg(mtype, raw_content)
+        if not snippet:
+            return None
+        sender = getattr(item, "sender", None)
+        stype = str(getattr(sender, "sender_type", "") or "").lower()
+        sid = str(getattr(sender, "id", "") or "")
+        sender_lbl = "机器人" if stype == "app" else (f"成员_{state.short_id(sid)}" if sid else "群成员")
+        return sender_lbl, snippet
+    except Exception as exc:
+        state.log.debug("im.v1.message.get (%s) ignored: %s", message_id[:12], exc)
+        return None
 
 
 def add_reaction(
@@ -706,6 +792,12 @@ def is_group_message_for_bot(msg, text: str, post_at_ids: list[str], extra_group
         "/cancel",
         "/sharememory",
         "/profile",
+        "/bots",
+        "/relay",
+        "/stop",
+        "/resume",
+        "/groupinfo",
+        "/groupname",
     }
     if extra_group_cmds:
         direct_cmds |= extra_group_cmds

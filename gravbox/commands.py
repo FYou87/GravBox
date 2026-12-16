@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from . import backends, feishu_io, memory_bridge, models, state, subagents
+from .group_bus import group_bus
 from .plugins import PluginAPI, plugin_manager
 
 
@@ -33,6 +34,10 @@ def build_plugin_api() -> PluginAPI:
         spawn_subagent=subagents.spawn_background_subagent,
         get_plugin_config=_get_plugin_config,
     )
+
+
+def hid_fallback(ctx: state.RequestContext) -> str:
+    return f"relay_{state.short_id(ctx.chat_id)}_{int(time.time())}"
 
 
 def _match_id_key(mapping: dict, query: str) -> tuple[str | None, str]:
@@ -114,8 +119,10 @@ def handle_admin_command(
                 last_t = info.get("last_seen", "-")
                 g_model = models_map.get(f"group:{cid}", "")
                 m_tag = f" | 模型 `{g_model}`" if g_model else ""
+                g_title = str(info.get("title") or "").strip()
+                g_disp = f"**{g_title}** (`...{state.short_id(cid)}`)" if g_title else f"群 `...{state.short_id(cid)}` (`{cid}`)"
                 lines.append(
-                    f"- 群 `...{state.short_id(cid)}` (`{cid}`) | {st_txt} | 消息 {cnt}{m_tag} | 最近 {last_t}"
+                    f"- {g_disp} | {st_txt} | 消息 {cnt}{m_tag} | 最近 {last_t}"
                 )
 
         lines.append(
@@ -383,6 +390,134 @@ def handle_builtin_command(
             ok_p, msg_p = memory_bridge.write_user_profile(ctx, body)
         return True, msg_p, "公开画像已更新" if ok_p else "操作失败"
 
+    if cmd == "/bots":
+        bots = group_bus.list_online_bots()
+        self_h = group_bus.get_bot_handle()
+        max_hops = group_bus.get_max_hops()
+        paused, rem = group_bus.is_group_paused(ctx.chat_id) if ctx.chat_type == "group" else (False, 0.0)
+        lines = [f"**群聊协作总线在线机器人（本机标识：`@{self_h}` · 最大接棒 {max_hops} 棒）**"]
+        if not bots:
+            active_b = backends.get_backend_for_context(ctx)
+            lines.append(f"- **`@{self_h}`**（{state.bot_name or '本机器人'}）| 后端 `{active_b.name}` | ✅ 当前在线")
+        else:
+            for b in bots:
+                me = "（当前）" if b["bot_handle"] == self_h else ""
+                lines.append(f"- **`@{b['bot_handle']}`**{me}（{b['bot_name']}）| 后端 `{b['backend']}` | ✅ 在线")
+        if ctx.chat_type == "group":
+            st_line = f"⏸️ 本群已 `/stop` 暂停（剩余约 {int(rem)}s，发 `/resume` 恢复）" if paused else "✅ 本群协作接棒正常"
+            lines.append(f"\n{st_line}\n用法：`/relay <机器人标识> <任务>` · `/stop` 急停 · `/resume` 恢复")
+        return True, "\n".join(lines), "在线协作机器人"
+
+    if cmd == "/stop":
+        cancelled_handoffs = group_bus.stop_group(ctx.chat_id, by_label=ctx.sender_label, pause_secs=300) if ctx.chat_type == "group" else 0
+        # Also cancel any queued/running background subagent tasks in THIS session
+        cancelled_bg = 0
+        with state.bg_tasks_lock:
+            own_task_ids = [
+                t.task_id
+                for t in state.bg_tasks.values()
+                if t.session_key == ctx.session_key and t.status in ("queued", "running")
+            ]
+        for tid in own_task_ids:
+            ok_c, _ = subagents.cancel_background_subagent(ctx, tid)
+            if ok_c:
+                cancelled_bg += 1
+        if ctx.chat_type == "group":
+            return (
+                True,
+                f"🛑 已执行群聊急停：中止待处理接棒 **{cancelled_handoffs}** 个、后台任务 **{cancelled_bg}** 个，并暂停本群机器人接棒 5 分钟（发送 `/resume` 可立即恢复）。",
+                "群聊已急停",
+            )
+        return True, f"🛑 已中止当前会话运行中的后台任务 **{cancelled_bg}** 个。", "已中止"
+
+    if cmd == "/resume":
+        if ctx.chat_type == "group":
+            group_bus.resume_group(ctx.chat_id)
+            return True, "▶️ 已恢复本群机器人协作接棒。", "已恢复协作"
+        return True, "当前私聊无需恢复群聊协作状态。", "提示"
+
+    if cmd == "/relay":
+        if ctx.chat_type != "group":
+            return True, "`/relay <机器人标识> <任务>` 仅在群聊中使用（先发 `/bots` 查看同群在线机器人）。", "参数提示"
+        split3 = low.split(None, 2)
+        if len(split3) < 3 or not split3[2].strip():
+            return True, "用法：`/relay <机器人标识> <任务描述>`（示例：`/relay opencode 帮我给刚才的代码补单测`；先发 `/bots` 查在线标识）。", "参数提示"
+        target_bot = split3[1].strip().lstrip("@").lower()
+        task_text = split3[2].strip()
+        ok_h, hid, err_h = group_bus.enqueue_handoff(
+            chat_id=ctx.chat_id,
+            to_bot=target_bot,
+            origin_sender_id=ctx.sender_open_id,
+            origin_sender_name=ctx.sender_label,
+            root_msg_id=reply_to_msg_id or hid_fallback(ctx),
+            prompt=task_text,
+            hop_count=1,
+            from_bot=group_bus.get_bot_handle(),
+        )
+        if not ok_h:
+            return True, f"⚠️ 无法派发接棒：{err_h}", "接棒未发送"
+        return (
+            True,
+            f"🤝 已通过内部群总线将任务转交给 **`@{target_bot}`**（接棒 ID `#{hid}`，第 `1/{group_bus.get_max_hops()}` 棒）。对方接棒后将直接在群内回复，随时可发 `/stop` 急停。",
+            "已转交协作机器人",
+        )
+
+    if cmd == "/groupinfo":
+        if ctx.chat_type != "group":
+            return True, "`/groupinfo` 仅在群聊中使用。", "提示"
+        with state.acl_lock:
+            acl = state.load_acl()
+            g = (acl.get("groups") or {}).get(ctx.chat_id) or {}
+        title = str(g.get("title") or "").strip() or f"群_{state.short_id(ctx.chat_id)}"
+        members = g.get("members") or []
+        cur_m = models.get_session_model(ctx) or "系统默认"
+        active_b = backends.get_backend_for_context(ctx)
+        tl_cnt = group_bus.count_messages(ctx.chat_id)
+        paused, rem = group_bus.is_group_paused(ctx.chat_id)
+        bots = group_bus.list_online_bots()
+        bot_names = ", ".join(f"`@{b['bot_handle']}`" for b in bots) or f"`@{group_bus.get_bot_handle()}`"
+        share_me = "✅开启" if memory_bridge.get_user_share_memory_flag(ctx.sender_open_id) else "🔒关闭"
+        pause_txt = f"⏸️ 已暂停（剩 {int(rem)}s）" if paused else "✅ 正常"
+        msg = (
+            f"**群聊档案：{title}** (`...{state.short_id(ctx.chat_id)}`)\n"
+            f"- 当前后端：`{active_b.display_name}` | 群模型：`{cur_m}`\n"
+            f"- 已互动成员：**{len(members)}** 人 | 群近期上下文记录：**{tl_cnt}** 条\n"
+            f"- 你的个人记忆进群状态：{share_me}（`/sharememory on|off`）\n"
+            f"- 群协作总线：{pause_txt} | 在线机器人：{bot_names}\n"
+            f"- 常用群指令：`/groupname <新群名>` · `/bots` · `/relay <bot> <任务>` · `/stop` · `/resume`"
+        )
+        return True, msg, "群聊信息"
+
+    if cmd == "/groupname":
+        if ctx.chat_type == "group":
+            split2 = low.split(None, 1)
+            if len(split2) < 2 or not split2[1].strip():
+                return True, "用法：`/groupname <群名称>`（设置后，在私聊同步群记忆与 `/groupinfo` 中显示友好名称）。", "参数提示"
+            new_title = split2[1].strip()
+            if len(new_title) > 40:
+                return True, "群名称长度需在 1~40 字符之间。", "参数提示"
+            with state.acl_lock:
+                acl = state.load_acl()
+                g = acl.setdefault("groups", {}).setdefault(ctx.chat_id, {})
+                g["title"] = new_title
+                g["custom_title"] = True
+                state.save_acl(acl)
+            return True, f"已将本群显示名称设为 **{new_title}**（回私聊同步公共群记忆时也会显示该名称）。", "群名已更新"
+        if ctx.is_owner_p2p:
+            split3 = low.split(None, 2)
+            if len(split3) < 3 or not split3[2].strip():
+                return True, "用法：`/groupname <群chat_id或后6位> <群名称>`。", "参数提示"
+            with state.acl_lock:
+                acl = state.load_acl()
+                matched, err = _match_id_key(acl.get("groups") or {}, split3[1].strip())
+                if not matched:
+                    return True, err, "未找到群聊"
+                acl["groups"][matched]["title"] = split3[2].strip()[:40]
+                acl["groups"][matched]["custom_title"] = True
+                state.save_acl(acl)
+            return True, f"已将群 `...{state.short_id(matched)}` 名称设为 **{split3[2].strip()[:40]}**。", "群名已更新"
+        return True, "请在群内发送 `/groupname <名称>` 设置群显示名。", "参数提示"
+
     if cmd in ("/help", "帮助"):
         active_backend = backends.get_backend_for_context(ctx)
         plugin_help_lines = plugin_manager.get_help_lines(ctx)
@@ -393,7 +528,9 @@ def handle_builtin_command(
                 msg = (
                     f"**GravBox（{active_backend.display_name}）飞书群聊助手 · 使用说明**\n"
                     "- **群内对话**：`@机器人` 后直接发文字、图片、图文或文件即可对话\n"
-                    "- **跨群认识与公共记忆**：群内共享公共记忆并自动识别发言人（可只读衔接你的个人背景；回到私聊也能同步查阅本群公共记忆）\n"
+                    "- **跨群认识与公共记忆**：群内共享公共记忆并自动识别发言人（可只读衔接你的个人背景；自动保留近期群上下文与引用回复；回私聊也能同步查阅本群公共记忆）\n"
+                    "- **`/groupinfo` · `/groupname <名>`**：查看本群状态或设置友好群名称\n"
+                    "- **`/bots` · `/relay <bot> <任务>` · `/stop` · `/resume`**：多机器人同群协作、手动接棒与急停熔断\n"
                     "- **`/sharememory [on|off]`**：控制你在群里发言时是否只读带入你的私聊记忆（私聊间始终严格隔离）\n"
                     "- **`/model [编号|模型|default]`**：查看或自由切换本群模型（独立生效，不影响私聊）\n"
                     "- **`/task <长任务>`**（别名 `/bg`）：派发后台异步子 Agent 执行耗时任务，不卡群聊\n"

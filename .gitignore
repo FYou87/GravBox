@@ -4,6 +4,9 @@ feishu_bot.json
 .env
 sessions.json
 users_acl.json
+group_bus.db
+group_bus.db-wal
+group_bus.db-shm
 custom_commands.py
 GEMINI.md
 AGENTS.md

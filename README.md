@@ -21,7 +21,10 @@
 - **三路路由 + 双向跨群只读记忆桥接（`memory_bridge.py`）**：
   - **管理员私聊（Owner `p2p`）**：运行在 `BASE_DIR`，享有个人记忆、管理员指令与 Owner 级插件；管理员私密 `MEMORY.md` **硬编码永不进群**，仅可通过 `/profile`（`PROFILE.md`）选择性共享公开画像到群聊。
   - **普通用户私聊（Guest `p2p`）**：新用户首次私聊自动分配物理隔离空间 `<SPACES_DIR>/users/<open_id>/`（自动初始化 `GEMINI.md` / `AGENTS.md` / `CLAUDE.md`、`MEMORY.md`、附件与上下文），私聊之间 100% 物理隔离。
-  - **群聊（Group）**：按群分配隔离空间 `<SPACES_DIR>/groups/<chat_id>/`，群内共享公共上下文并由宿主机只读注入当前发言人的个人背景（访客默认带入 `MEMORY.md`，可发 `/sharememory off` 关闭或用 `/profile` 指定公开名片）；同时，**你参与过的群聊公共记忆会自动只读同步回你的私聊**；**即使管理员在群内发言也强制降权至低权限沙箱**。
+  - **群聊（Group）+ 多机器人协作总线（`group_bus.py` · v2.0）**：
+    - 按群分配隔离空间 `<SPACES_DIR>/groups/<chat_id>/`，群内共享公共上下文并由宿主机只读注入当前发言人的个人背景（访客默认带入 `MEMORY.md`，可发 `/sharememory off` 关闭或用 `/profile` 指定公开名片）；同时**你参与过的群聊公共记忆会自动只读同步回你的私聊**；**即使管理员在群内发言也强制降权至低权限沙箱**。
+    - **近期群上下文时间线 + 引用回复还原**：自动记录群内近期讨论（开启 `im:message.group_msg` 后连未 `@机器人` 的前情也能接上）与右键「引用回复」原文（`parent_id`），并自动拉取群名（支持 `/groupinfo` 与 `/groupname`）。
+    - **多机器人同群协作总线（SQLite WAL）**：同一服务器部署多个不同后端的机器人只需指向同一份 `group_bus.db`，即可共享群时间线互相看到对方发言，并通过 `[[HANDOFF:@bot:任务]]` 或 `/relay <bot> <任务>` 无缝接棒；内置 **`max_hops` 死循环硬熔断**、**禁止自接棒**、`/bots` 在线名单与 `/stop` 急停。
 - **Linux 内核级沙箱隔离（Fail-Closed）**：
   - 每次访客/群聊调用均通过 `systemd-run` 以无 sudo、`/usr/sbin/nologin` 的低权限用户 `agy-guest` 启动瞬时 unit。
   - `ProtectSystem=strict` + `PrivateTmp=yes` + `NoNewPrivileges=yes` + `CapabilityBoundingSet=` + `InaccessiblePaths` 隐藏宿主机敏感目录；`TemporaryFileSystem=<SPACES_DIR>:ro` + 唯一 `BindPaths=<own_workspace>` 从内核挂载命名空间消除兄弟目录可见性。
@@ -75,6 +78,7 @@ GravBox/
 │   ├── media.py                  # 出站 [[IMAGE]]/[[FILE]] 防越权校验与入站附件管理
 │   ├── workspace.py              # 三路身份路由、ACL 记账与隔离工作区初始化
 │   ├── memory_bridge.py          # 双向跨群只读记忆桥接（私聊→群聊 / 公共群→私聊）
+│   ├── group_bus.py              # SQLite WAL 群时间线、引用缓存与多机器人协作总线
 │   ├── sandbox.py                # 后端无关的 Linux systemd-run 内核沙箱封装
 │   ├── backends/                 # 可插拔 CLI Agent 引擎层
 │   │   ├── base.py               # AgentBackend 抽象基类（复用沙箱与限流）
@@ -118,6 +122,9 @@ GravBox/
 | `/model [编号\|模型ID\|关键词\|default]`（别名 `/models`） | 查看当前后端模型列表或为本会话独立切换模型 |
 | `/sharememory [on\|off]` | 控制群里发言时是否只读带入个人记忆（访客默认开启，管理员仅带入 `PROFILE.md`） |
 | `/profile [内容\|clear]` | 在私聊中查看、设置或清空你的跨群公开画像（`PROFILE.md`） |
+| `/groupinfo` · `/groupname <名>` | 查看当前群聊状态、在线成员/机器人，或设置友好群名称 |
+| `/bots` · `/relay <bot> <任务>` | 查看同群在线协作机器人，或手动将任务接棒转交给指定机器人 |
+| `/stop` · `/resume` | 群聊急停熔断（立即中止待处理接棒与本会话后台任务并暂停 5 分钟）与恢复 |
 | `/task <任务内容>`（别名 `/bg`） | 派发后台异步子 Agent 执行长任务，不阻塞主聊天 |
 | `/tasks` | 查看当前会话后台任务进度（无锁即时响应） |
 | `/cancel <任务ID>` | 立即中止指定运行中的后台任务并清理其 systemd unit |
@@ -155,7 +162,7 @@ GravBox/
 - [x] **v1.2**：双向跨群只读记忆桥接（`memory_bridge.py`：发言人记忆带入群聊 + 公共群记忆反哺私聊 + 管理员 `MEMORY.md` 硬隔离 + `/sharememory` & `/profile`）
 - [x] **v1.5**：完整五大官方 CLI 后端（`agy` / `opencode` / `codex` / `claude` / `dsh`）+ 首次部署自由选型向导（`init_deploy.py`）+ Owner/Guest 分离后端 + 单机多实例 `gravbox@.service` + 完整 `docs/DEPLOYMENT.md`
 - [x] **v1.6**：Owner 专属图形化有头浏览器与虚拟桌面控制（Computer Use：`Xvfb` + Chrome CDP + Playwright + `xdotool`/`scrot --grid` + `noVNC` 人工接管，详见 [docs/DESKTOP_BROWSER.md](docs/DESKTOP_BROWSER.md)）
-- [ ] **v2.0（多机器人同群协作总线 · Group Bus）**：SQLite 共享群时间线 + Unix Socket 内部接棒路由 + `MAX_HOPS` 死循环熔断 + `/stop` 急停，支持把多个不同后端的机器人拉进同一个飞书群直接接力协作
+- [x] **v2.0**：群聊全面增强与多机器人同群协作总线（SQLite WAL 共享群时间线 + 未 `@` 前情捕获 + 引用回复 `parent_id` 还原 + 自动群名 `/groupinfo` `/groupname` + `[[HANDOFF:@bot:...]]` / `/relay` 接棒 + `max_hops` 死循环硬熔断 + `/stop` 急停）
 
 ---
 

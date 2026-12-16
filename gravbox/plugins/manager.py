@@ -38,6 +38,12 @@ CORE_RESERVED_COMMANDS: frozenset[str] = frozenset(
         "/plugins",
         "/sharememory",
         "/profile",
+        "/bots",
+        "/relay",
+        "/stop",
+        "/resume",
+        "/groupinfo",
+        "/groupname",
     }
 )
 

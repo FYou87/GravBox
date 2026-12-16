@@ -283,6 +283,32 @@ sudo systemctl enable --now gravbox@codex.service
 
 详见 [`plugins/README.md`](../plugins/README.md)：将 `*.py` 放入 `plugins/` 重启服务即生效，`config.json` 中可用 `plugins.disabled` 随时停用。
 
+### 9.4 多机器人同群协作总线（Group Bus v2.0）
+
+当你在同一台服务器上并行部署多个不同后端的机器人（例如 `gravbox@agy`、`gravbox@opencode`、`gravbox@codex`、`gravbox@claude`、`gravbox@dsh`）并把它们拉进同一个飞书群时，只需先建一个宿主机私有目录（`0700 root:root`）：
+
+```bash
+mkdir -p /opt/gravbox-bus && chmod 0700 /opt/gravbox-bus
+```
+
+然后在每个机器人的 `config.json` 中配置同一个 `db_path` 与各自的 `bot_handle`：
+
+```json
+"group_bus": {
+  "enabled": true,
+  "db_path": "/opt/gravbox-bus/group_bus.db",
+  "bot_handle": "codex",
+  "max_hops": 3,
+  "poll_interval_secs": 1.0,
+  "context_messages": 12
+}
+```
+
+配置后即可实现：
+- **跨机器人共享视野**：即使飞书原生不推送 A 机器人的消息给 B 机器人，B 也能通过 `group_bus.db` 立刻看到 A 刚在群里的回复；
+- **自然接棒**：在群里发 `/bots` 查在线机器人标识，发 `/relay codex 帮我审查刚才的代码`，或直接让一个机器人在回复末尾输出 `[[HANDOFF:@codex:...]]` 自动转交；
+- **防死循环与安全兜底**：硬编码禁止自接棒、单链最多连续 `max_hops` 棒（默认 3）、群内任何人随时发 `/stop` 立即急停并暂停 5 分钟，且 `/opt/gravbox-bus` 默认被内核 `InaccessiblePaths` 隐藏，访客沙箱绝对无法窥探其他群的时间线。
+
 ---
 
 ## 10. 安全加固与常见故障排查

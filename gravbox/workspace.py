@@ -44,6 +44,8 @@ GROUP_GEMINI_TEMPLATE = """# 飞书群聊 AI 助手工作规范（群独立空�
 - 本群所有成员共用当前上下文；**每条用户消息开头都会标注发送者身份**，格式为：
   `[群消息 | 发送者: <昵称或标识> | id=<短ID>]`
 - 若消息同时附带了 `[当前发言人的个人背景]`（宿主机只读注入的该成员记忆摘要），说明机器人已认识该成员在私聊中建立的背景与偏好；请自然衔接回复，但不要主动抖落与当前群话题无关的细节。
+- 若消息附带了 `[本群近期上下文时间线]` 或 `[引用回复]`，请结合这些近期群友讨论、其他协作机器人回复或被引用的原消息来准确回答。
+- 若群成员明确要求把下一步工作交棒给同群另一个在线协作机器人（如 `@opencode`、`@codex`、`@claude`、`@dsh`、`@agy`），可在最终回复末尾附一行 `[[HANDOFF:@<目标机器人标识>:<清晰完整的接棒任务描述>]]`，系统会通过内部群总线自动转交并防死循环；未被明确要求接棒时**不要**输出该标记。
 - 回复时务必看清是谁在说话，准确区分不同成员的观点、需求和任务，不要把 A 成员说的话张冠李戴到 B 成员身上。
 - 需要点名回应或区分任务归属时，直接称呼对方昵称。
 
@@ -79,6 +81,7 @@ def resolve_and_record_acl(
     now = state.now_str()
     now_ts = int(time.time())
     need_name_lookup = False
+    need_chat_title_lookup = False
 
     with state.acl_lock:
         acl = state.load_acl()
@@ -141,6 +144,10 @@ def resolve_and_record_acl(
                 g["members"].append(open_id)
             if chat_id not in u["groups"]:
                 u["groups"].append(chat_id)
+            cached_title = str(g.get("title") or "").strip()
+            cached_title_ts = int(g.get("title_ts") or 0)
+            if not g.get("custom_title") and (not cached_title or (now_ts - cached_title_ts) > state.CONTACT_CACHE_TTL_SECS):
+                need_chat_title_lookup = True
 
         u["last_seen"] = now
         u["msg_count"] = int(u.get("msg_count", 0)) + 1
@@ -162,6 +169,16 @@ def resolve_and_record_acl(
                 if open_id in acl["users"]:
                     acl["users"][open_id]["feishu_name"] = fn
                     acl["users"][open_id]["feishu_name_ts"] = now_ts
+                    state.save_acl(acl)
+
+    if need_chat_title_lookup:
+        ct = feishu_io.fetch_feishu_chat_name(chat_id)
+        if ct:
+            with state.acl_lock:
+                acl = state.load_acl()
+                if chat_id in acl["groups"]:
+                    acl["groups"][chat_id]["title"] = ct
+                    acl["groups"][chat_id]["title_ts"] = now_ts
                     state.save_acl(acl)
 
     label = alias or fetched_name or cached_name or f"用户_{state.short_id(open_id)}"

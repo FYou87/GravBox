@@ -1,4 +1,4 @@
-"""Message processing pipeline, Feishu WebSocket event dispatcher, and process lifecycle."""
+"""Message processing pipeline, Group Bus handoff worker, Feishu WS dispatcher, and lifecycle."""
 
 from __future__ import annotations
 
@@ -7,12 +7,16 @@ import signal
 import sys
 import threading
 import time
+from typing import Any
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
 
 from . import backends, commands, feishu_io, memory_bridge, models, sandbox, state, subagents, workspace
+from .group_bus import extract_handoff_requests, group_bus
 from .plugins import plugin_manager
+
+_bus_stop_ev = threading.Event()
 
 
 def run_agent(
@@ -27,6 +31,30 @@ def run_agent(
     return backend.run_interactive(prompt=prompt, conv_id=conv_id, ctx=ctx, model=eff_model)
 
 
+def _resolve_quoted_block(ctx: state.RequestContext, parent_id: str) -> str:
+    """Resolve a Feishu `parent_id` quoted message (local group_bus first, then Feishu API)."""
+    if not parent_id:
+        return ""
+    sender_lbl = ""
+    snippet = ""
+    if ctx.chat_type == "group":
+        cached = group_bus.get_message_by_id(ctx.chat_id, parent_id)
+        if cached:
+            sender_lbl = (
+                f"🤖@{cached['bot_handle']}"
+                if cached["sender_kind"] == "bot" and cached["bot_handle"]
+                else str(cached["sender_name"])
+            )
+            snippet = str(cached["content"] or "").strip()
+    if not snippet:
+        fetched = feishu_io.fetch_message_snippet(parent_id)
+        if fetched:
+            sender_lbl, snippet = fetched
+    if not snippet:
+        return ""
+    return f"[引用回复 | 原消息发送者: {sender_lbl or '群成员'}]\n{snippet[:600]}\n[/引用回复]"
+
+
 def process_message(
     ctx: state.RequestContext,
     msg_id: str,
@@ -34,14 +62,16 @@ def process_message(
     image_keys: list[str] | None = None,
     file_items: list[tuple[str, str]] | None = None,
     read_reaction_id: str | None = None,
-) -> None:
+    parent_id: str = "",
+    handoff_meta: dict[str, Any] | None = None,
+) -> bool:
     api = commands.build_plugin_api()
     plugin_manager.ensure_loaded(api=api)
 
-    # Fast lock-free path for control/task/model/lock-free plugin commands
+    # Fast lock-free path for control/task/model/group-bus/lock-free plugin commands
     first_tok = (text or "").strip().split()[0].lower() if (text or "").strip() else ""
     lock_free_set = state.LOCK_FREE_CMDS | plugin_manager.get_lock_free_commands()
-    if not image_keys and not file_items and first_tok in lock_free_set:
+    if not handoff_meta and not image_keys and not file_items and first_tok in lock_free_set:
         ok = False
         finished_lock_free = False
         try:
@@ -62,7 +92,7 @@ def process_message(
                 )
                 ok = True
                 finished_lock_free = True
-                return
+                return True
         except Exception as exc:
             finished_lock_free = True
             state.log.exception("lock-free command error key=%s cmd=%s", ctx.session_key[:24], first_tok)
@@ -71,7 +101,7 @@ def process_message(
                 feishu_io.send_reply(ctx.chat_id, msg_id, err_txt, title="执行异常", template="orange")
             except Exception:
                 pass
-            return
+            return False
         finally:
             if finished_lock_free and read_reaction_id is not None:
                 feishu_io.delete_reaction(msg_id, read_reaction_id)
@@ -82,7 +112,16 @@ def process_message(
     ok = False
     try:
         with lock:
-            ok = _process_message_locked(ctx, msg_id, text, image_keys, file_items, api=api)
+            ok = _process_message_locked(
+                ctx,
+                msg_id,
+                text,
+                image_keys,
+                file_items,
+                api=api,
+                parent_id=parent_id,
+                handoff_meta=handoff_meta,
+            )
     except Exception as exc:
         state.log.exception(
             "process_message uncaught error key=%s msg=%s",
@@ -99,6 +138,7 @@ def process_message(
             feishu_io.delete_reaction(msg_id, read_reaction_id)
             if ok:
                 feishu_io.add_reaction(msg_id, "DONE", fallbacks=state.DONE_REACTION_CANDIDATES[1:])
+    return ok
 
 
 def _process_message_locked(
@@ -108,6 +148,8 @@ def _process_message_locked(
     image_keys: list[str] | None = None,
     file_items: list[tuple[str, str]] | None = None,
     api=None,
+    parent_id: str = "",
+    handoff_meta: dict[str, Any] | None = None,
 ) -> bool:
     eff_api = api or commands.build_plugin_api()
     plugin_manager.ensure_loaded(api=eff_api)
@@ -178,7 +220,7 @@ def _process_message_locked(
     else:
         prompt_text = text
 
-    if not has_requested_media:
+    if not handoff_meta and not has_requested_media:
         handled, quick_reply, title = commands.handle_builtin_command(
             ctx, prompt_text, reply_to_msg_id=msg_id, api=eff_api
         )
@@ -196,13 +238,37 @@ def _process_message_locked(
             )
             return True
 
-    # Bidirectional scoped memory bridge (host-side read-only injection):
-    # - Group chat: inject sender identity + read-only personal memory (Owner strictly PROFILE.md only)
-    # - Private chat: inject read-only public MEMORY.md of non-blocked groups this user belongs to
+    # Resolve quoted parent message (works for both Group & DM)
+    quoted_block = _resolve_quoted_block(ctx, parent_id) if parent_id else ""
+    body_with_quote = f"{quoted_block}\n{prompt_text}" if quoted_block else prompt_text
+
+    # Bidirectional scoped memory bridge + Group Shared Timeline (host-side read-only injection)
     if ctx.chat_type == "group":
-        agent_prompt = memory_bridge.build_group_prompt_with_speaker_memory(ctx, prompt_text)
+        timeline_block = group_bus.format_recent_timeline_block(ctx.chat_id, exclude_msg_id=msg_id)
+        if not handoff_meta and text:
+            group_bus.record_message(
+                chat_id=ctx.chat_id,
+                msg_id=msg_id,
+                sender_id=ctx.sender_open_id,
+                sender_name=ctx.sender_label,
+                content=text,
+                sender_kind="human",
+                parent_id=parent_id,
+            )
+        if handoff_meta:
+            hop = int(handoff_meta.get("hop_count") or 1)
+            max_hops = group_bus.get_max_hops()
+            from_bot = str(handoff_meta.get("from_bot") or "协作机器人")
+            handoff_hdr = (
+                f"[多机器人群总线接棒 | 来自: @{from_bot} | 原始发起人: {ctx.sender_label} | 第 {hop}/{max_hops} 棒]\n"
+                f"（请基于上方本群近期上下文完成接棒任务；如已完成全部工作直接输出最终答复，不要无故继续接棒。）"
+            )
+            core_prompt = f"{handoff_hdr}\n{body_with_quote}"
+        else:
+            core_prompt = memory_bridge.build_group_prompt_with_speaker_memory(ctx, body_with_quote)
+        agent_prompt = f"{timeline_block}\n\n{core_prompt}" if timeline_block else core_prompt
     else:
-        agent_prompt = memory_bridge.build_dm_prompt_with_group_memories(ctx, prompt_text)
+        agent_prompt = memory_bridge.build_dm_prompt_with_group_memories(ctx, body_with_quote)
 
     # Plugin pre-prompt middleware (strictly scoped by plugin.scope)
     agent_prompt = plugin_manager.run_before_prompt(ctx, agent_prompt, eff_api)
@@ -240,7 +306,7 @@ def _process_message_locked(
         if not done_ev.wait(state.PROGRESS_HINT_SECS):
             feishu_io.send_reply(
                 ctx.chat_id,
-                msg_id,
+                msg_id if not handoff_meta else "",
                 f"⏳ 任务较复杂，仍在当前会话后台执行中（单轮上限 {state.AGY_TIMEOUT_SECS // 60} 分钟，不会重置上下文），完成后马上发你…",
                 title=None,
                 template="wathet",
@@ -275,11 +341,12 @@ def _process_message_locked(
             sessions[ctx.session_key] = new_cid
             state.save_sessions(sessions)
 
-    # Check if main agent delegated a heavy task to an async background subagent via [[SUBAGENT:...]]
+    handoff_footer = ""
     if ok:
+        # 1. Check for async background subagent directive [[SUBAGENT:...]]
         reply, bg_prompts = subagents.extract_subagent_tasks(reply)
         if bg_prompts:
-            sp_ok, tid, sp_err = subagents.spawn_background_subagent(ctx, msg_id, bg_prompts[0])
+            sp_ok, tid, sp_err = subagents.spawn_background_subagent(ctx, msg_id if not handoff_meta else "", bg_prompts[0])
             if sp_ok:
                 cur_m = models.get_session_model(ctx) or "默认"
                 footer = f"🚀 后台子 Agent 已启动：**`#{tid}`**（模型：`{cur_m}`）· 期间可继续聊天 · 发 `/tasks` 查进度 · 发 `/cancel {tid}` 中止"
@@ -290,8 +357,48 @@ def _process_message_locked(
                     if reply
                     else f"⚠️ 未能自动派发后台任务：{sp_err}"
                 )
-        # Plugin post-reply middleware (strictly scoped by plugin.scope)
+
+        # 2. Check for multi-bot group handoff directive [[HANDOFF:@bot:task]] (group chats only)
+        reply, handoffs = extract_handoff_requests(reply)
+        if handoffs and ctx.chat_type == "group":
+            target_bot, h_prompt = handoffs[0]
+            next_hop = int((handoff_meta or {}).get("hop_count") or 0) + 1
+            root_id = str((handoff_meta or {}).get("root_msg_id") or msg_id)
+            h_ok, hid, h_err = group_bus.enqueue_handoff(
+                chat_id=ctx.chat_id,
+                to_bot=target_bot,
+                origin_sender_id=ctx.sender_open_id,
+                origin_sender_name=ctx.sender_label,
+                root_msg_id=root_id,
+                prompt=h_prompt,
+                hop_count=next_hop,
+                from_bot=group_bus.get_bot_handle(),
+            )
+            if h_ok:
+                handoff_footer = (
+                    f"🤝 已接棒交给 **`@{target_bot}`**（`#{hid}` · 第 `{next_hop}/{group_bus.get_max_hops()}` 棒，发 `/stop` 可随时急停）"
+                )
+            else:
+                handoff_footer = f"⚠️ 接棒未继续：{h_err}"
+
+        # 3. Plugin post-reply middleware (strictly scoped by plugin.scope)
         reply = plugin_manager.run_after_reply(ctx, reply, eff_api)
+
+    # Record bot's own group reply into shared Group Bus timeline BEFORE appending UI handoff footer
+    if ok and ctx.chat_type == "group" and reply:
+        bot_msg_id = f"bot_{group_bus.get_bot_handle()}_{int(time.time() * 1000)}_{state.short_id(msg_id)}"
+        group_bus.record_message(
+            chat_id=ctx.chat_id,
+            msg_id=bot_msg_id,
+            sender_id=state.bot_open_id or group_bus.get_bot_handle(),
+            sender_name=state.bot_name or group_bus.get_bot_handle(),
+            content=reply,
+            sender_kind="bot",
+            bot_handle=group_bus.get_bot_handle(),
+            parent_id=msg_id,
+        )
+
+    final_reply = f"{reply}\n\n---\n{handoff_footer}" if (handoff_footer and reply) else (handoff_footer or reply)
 
     guest_req_uid: int | None = None
     if not ctx.is_owner_p2p:
@@ -300,12 +407,32 @@ def _process_message_locked(
         except Exception:
             guest_req_uid = None
 
+    card_title: str | None = None
+    card_tpl = "blue" if ok else "orange"
+    reply_target = msg_id
+    if handoff_meta:
+        hop = int(handoff_meta.get("hop_count") or 1)
+        max_hops = group_bus.get_max_hops()
+        from_bot = str(handoff_meta.get("from_bot") or "协作机器人")
+        card_title = (
+            f"🤖 接棒回复 · @{group_bus.get_bot_handle()} ← @{from_bot} ({hop}/{max_hops})"
+            if ok
+            else f"⚠️ 接棒执行异常 · @{group_bus.get_bot_handle()}"
+        )
+        card_tpl = "indigo" if ok else "orange"
+        reply_target = str(handoff_meta.get("root_msg_id") or "")
+        # Only reply to a genuine Feishu message ID (om_...), otherwise post cleanly to chat_id
+        if not reply_target.startswith("om_"):
+            reply_target = ""
+    elif not ok:
+        card_title = "执行提示"
+
     feishu_io.send_reply(
         ctx.chat_id,
-        msg_id,
-        reply,
-        title=None if ok else "执行提示",
-        template="blue" if ok else "orange",
+        reply_target,
+        final_reply,
+        title=card_title,
+        template=card_tpl,
         image_allowed_roots=ctx.image_allowed_roots,
         file_allowed_roots=ctx.file_allowed_roots,
         strict_no_symlink=not ctx.is_owner_p2p,
@@ -313,6 +440,86 @@ def _process_message_locked(
         base_dir=ctx.workspace_dir,
     )
     return ok
+
+
+def _execute_bus_handoff(handoff: dict[str, Any]) -> None:
+    hid = str(handoff.get("handoff_id") or "")
+    chat_id = str(handoff.get("chat_id") or "")
+    origin_sender_id = str(handoff.get("origin_sender_id") or "ou_bus_relay")
+    prompt = str(handoff.get("prompt") or "")
+    ok = False
+    try:
+        allowed, ctx = workspace.build_request_context(chat_id, "group", origin_sender_id)
+        if not allowed or not ctx:
+            state.log.warning("Group Bus handoff #%s skipped: blocked chat/sender", hid)
+            return
+        ok = process_message(
+            ctx,
+            msg_id=f"handoff_{hid}",
+            text=prompt,
+            handoff_meta=handoff,
+        )
+    except Exception:
+        state.log.exception("Group Bus handoff #%s execution error", hid)
+        ok = False
+    finally:
+        group_bus.finish_handoff(hid, ok=ok)
+
+
+def _group_bus_loop() -> None:
+    last_hb = 0.0
+    while not _bus_stop_ev.is_set():
+        try:
+            if group_bus.is_enabled():
+                now = time.time()
+                if (now - last_hb) >= 30.0:
+                    guest_b = backends.get_guest_backend()
+                    group_bus.heartbeat(state.bot_name or group_bus.get_bot_handle(), guest_b.name, state.bot_open_id)
+                    last_hb = now
+                handoff = group_bus.claim_next_handoff()
+                if handoff:
+                    t = threading.Thread(target=_execute_bus_handoff, args=(handoff,), daemon=True)
+                    t.start()
+                    continue
+        except Exception as exc:
+            state.log.debug("group_bus_loop iteration ignored: %s", exc)
+        poll_secs = max(0.3, min(float(group_bus.get_config().get("poll_interval_secs", 1.0)), 10.0))
+        _bus_stop_ev.wait(poll_secs)
+
+
+def _record_passive_group_msg(
+    chat_id: str,
+    sender_open_id: str,
+    msg_id: str,
+    text: str,
+    parent_id: str = "",
+) -> None:
+    """Silently record a non-@ group human message into the shared timeline (respecting ACL blocks)."""
+    try:
+        with state.acl_lock:
+            acl = state.load_acl()
+            u = (acl.get("users") or {}).get(sender_open_id)
+            g = (acl.get("groups") or {}).get(chat_id)
+            if isinstance(u, dict) and u.get("blocked") and not state.is_owner_user(sender_open_id, chat_type="group"):
+                return
+            if isinstance(g, dict) and g.get("blocked"):
+                return
+            label = ""
+            if isinstance(u, dict):
+                label = str(u.get("alias") or u.get("feishu_name") or "").strip()
+        if not label:
+            label = f"用户_{state.short_id(sender_open_id)}"
+        group_bus.record_message(
+            chat_id=chat_id,
+            msg_id=msg_id,
+            sender_id=sender_open_id,
+            sender_name=label,
+            content=text,
+            sender_kind="human",
+            parent_id=parent_id,
+        )
+    except Exception:
+        pass
 
 
 def _dispatch_worker(
@@ -324,6 +531,7 @@ def _dispatch_worker(
     image_keys: list[str],
     file_items: list[tuple[str, str]],
     unsupported_mtype: str = "",
+    parent_id: str = "",
 ) -> None:
     try:
         allowed, ctx = workspace.build_request_context(chat_id, chat_type, sender_open_id)
@@ -346,7 +554,15 @@ def _dispatch_worker(
                 )
             return
         read_reaction_id = feishu_io.add_reaction(msg_id, "Typing", fallbacks=state.READ_REACTION_CANDIDATES[1:])
-        process_message(ctx, msg_id, text, image_keys, file_items, read_reaction_id=read_reaction_id)
+        process_message(
+            ctx,
+            msg_id,
+            text,
+            image_keys,
+            file_items,
+            read_reaction_id=read_reaction_id,
+            parent_id=parent_id,
+        )
     except Exception:
         state.log.exception("dispatch_worker error chat=%s msg=%s", chat_id[:10], msg_id[:12])
 
@@ -373,6 +589,7 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
             state.log.warning("Ignored message with invalid chat_id/chat_type=%r", chat_type)
             return
 
+        parent_id = str(getattr(msg, "parent_id", "") or "").strip()
         mtype = msg.message_type or ""
         try:
             raw_content = json.loads(msg.content or "{}")
@@ -407,7 +624,7 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
             if chat_type == "p2p":
                 t = threading.Thread(
                     target=_dispatch_worker,
-                    args=(chat_id, chat_type, sender_open_id, msg_id, "", [], [], mtype),
+                    args=(chat_id, chat_type, sender_open_id, msg_id, "", [], [], mtype, parent_id),
                     daemon=True,
                 )
                 t.start()
@@ -420,7 +637,16 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
             post_at_ids,
             extra_group_cmds=plugin_manager.get_group_direct_commands(),
         ):
-            state.log.debug("Ignored group msg not directed at bot chat=%s msg=%s", chat_id[:10], msg_id[:12])
+            # Passively record human discussion into local Group Bus timeline for future @mentions
+            passive_txt = feishu_io.strip_bot_mentions(text, msg.mentions) if (text and msg.mentions) else text
+            if passive_txt:
+                t_rec = threading.Thread(
+                    target=_record_passive_group_msg,
+                    args=(chat_id, sender_open_id, msg_id, passive_txt, parent_id),
+                    daemon=True,
+                )
+                t_rec.start()
+            state.log.debug("Recorded passive group msg chat=%s msg=%s", chat_id[:10], msg_id[:12])
             return
 
         if text and msg.mentions:
@@ -430,7 +656,7 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
 
         t = threading.Thread(
             target=_dispatch_worker,
-            args=(chat_id, chat_type, sender_open_id, msg_id, text, image_keys, file_items, ""),
+            args=(chat_id, chat_type, sender_open_id, msg_id, text, image_keys, file_items, "", parent_id),
             daemon=True,
         )
         t.start()
@@ -440,6 +666,7 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
 
 def _handle_shutdown(signum, _frame) -> None:
     state.log.info("Received signal %s, stopping active guest sandbox units...", signum)
+    _bus_stop_ev.set()
     sandbox.stop_all_active_guest_units()
     plugin_manager.reset()
     sys.exit(0)
@@ -465,6 +692,12 @@ def main() -> None:
     guest_backend = backends.get_guest_backend()
     plugin_manager.load_all(api=commands.build_plugin_api(), force=True)
 
+    if group_bus.is_enabled():
+        _bus_stop_ev.clear()
+        group_bus.heartbeat(state.bot_name or group_bus.get_bot_handle(), guest_backend.name, state.bot_open_id)
+        bus_t = threading.Thread(target=_group_bus_loop, daemon=True)
+        bus_t.start()
+
     event_handler = (
         lark.EventDispatcherHandler.builder("", "")
         .register_p2_im_message_receive_v1(on_message_receive)
@@ -479,9 +712,11 @@ def main() -> None:
         log_level=lark.LogLevel.WARNING,
     )
     state.log.info(
-        "Starting GravBox (owner_backend=%s guest_backend=%s plugins=%d guest_user=%s spaces=%s)...",
+        "Starting GravBox v%s (owner_backend=%s guest_backend=%s bot_handle=@%s plugins=%d guest_user=%s spaces=%s)...",
+        "2.0.0",
         owner_backend.name,
         guest_backend.name,
+        group_bus.get_bot_handle(),
         len(plugin_manager.list_plugins()),
         state.GUEST_USER,
         state.SPACES_DIR,

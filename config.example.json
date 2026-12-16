@@ -15,6 +15,15 @@
     "max_group_chars": 1000,
     "max_groups_in_dm": 3
   },
+  "group_bus": {
+    "enabled": true,
+    "db_path": "",
+    "bot_handle": "",
+    "max_hops": 3,
+    "poll_interval_secs": 1.0,
+    "context_messages": 12,
+    "context_chars": 2200
+  },
   "plugins": {
     "disabled": [],
     "config": {}
