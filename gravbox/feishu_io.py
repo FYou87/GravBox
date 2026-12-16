@@ -694,7 +694,19 @@ def is_group_message_for_bot(msg, text: str, post_at_ids: list[str], extra_group
 
     stripped = (text or "").strip()
     first = stripped.split()[0].lower() if stripped else ""
-    direct_cmds = {"/new", "/reset", "/help", "/model", "/models", "/task", "/bg", "/tasks", "/cancel"}
+    direct_cmds = {
+        "/new",
+        "/reset",
+        "/help",
+        "/model",
+        "/models",
+        "/task",
+        "/bg",
+        "/tasks",
+        "/cancel",
+        "/sharememory",
+        "/profile",
+    }
     if extra_group_cmds:
         direct_cmds |= extra_group_cmds
     return first in direct_cmds

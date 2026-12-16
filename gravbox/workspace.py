@@ -18,6 +18,7 @@ GUEST_P2P_GEMINI_TEMPLATE = """# 飞书 AI 助手工作规范（个人独立空�
   - `./media/inbox/`：用户通过飞书发来的图片或文件会下载到这里，收到提示时请先用 `read_file` 查看再回答。
   - `./media/out/`：如果你需要生成图片、图表或文件发回给用户，请保存到 `./media/out/`，并在回复末尾用 `[[IMAGE:<绝对路径>]]` 或 `[[FILE:<绝对路径>]]` 标记（系统会自动上传并发送到飞书）。
 - 当用户表达偏好、背景信息或明确要求「记住某件事」时，请精炼更新 `./MEMORY.md`，避免冗长堆砌；必要时先读取 `./MEMORY.md` 保持连贯性。
+- 若本轮消息开头附带了 `[你参与过的群聊公共记忆]`，说明这是该用户所在群聊的公开讨论摘要（宿主机只读同步），可直接用来衔接群内公共话题，但切勿把用户私聊机密反写进群。
 
 ## 长任务与子 Agent 协作规范
 - **不卡主聊天（外层后台子 Agent 派发）**：遇到明显耗时较长（预计 >1 分钟）的重任务——如完整项目开发、3D 建模/渲染、批量文档处理、多维度深度调研——不要在主对话里同步硬跑阻塞聊天。先用 1~2 句简短回复确认已接单并说明会后台执行，然后在回复末尾附一行：
@@ -42,12 +43,13 @@ GROUP_GEMINI_TEMPLATE = """# 飞书群聊 AI 助手工作规范（群独立空�
 ## 群聊多发言人规则
 - 本群所有成员共用当前上下文；**每条用户消息开头都会标注发送者身份**，格式为：
   `[群消息 | 发送者: <昵称或标识> | id=<短ID>]`
+- 若消息同时附带了 `[当前发言人的个人背景]`（宿主机只读注入的该成员记忆摘要），说明机器人已认识该成员在私聊中建立的背景与偏好；请自然衔接回复，但不要主动抖落与当前群话题无关的细节。
 - 回复时务必看清是谁在说话，准确区分不同成员的观点、需求和任务，不要把 A 成员说的话张冠李戴到 B 成员身上。
 - 需要点名回应或区分任务归属时，直接称呼对方昵称。
 
 ## 工作空间与群记忆
 - 当前目录是本群的**专属隔离目录**，包含：
-  - `./MEMORY.md`：本群共享的长期记忆（按成员或主题分点记录群共识、分工、项目背景与偏好，务必标清对应成员）。
+  - `./MEMORY.md`：本群共享的**公共长期记忆**（按成员或主题分点记录群共识、分工、项目背景与公开结论；群内成员回到私聊时也可只读参考这里的公开内容，因此不要把个人私密信息写进来）。
   - `./media/inbox/`：群成员随消息发来的图片或文件，请先用 `read_file` 查看再回答。
   - `./media/out/`：若需回传生成的图片或文件，保存到 `./media/out/` 并在回复末尾附加 `[[IMAGE:<绝对路径>]]` 或 `[[FILE:<绝对路径>]]`。
 
@@ -91,6 +93,8 @@ def resolve_and_record_acl(
                 "feishu_name_ts": 0,
                 "role": "owner" if is_owner else "guest",
                 "blocked": False,
+                "share_memory_to_groups": True,
+                "groups": [],
                 "first_seen": now,
                 "last_seen": now,
                 "msg_count": 0,
@@ -101,6 +105,9 @@ def resolve_and_record_acl(
             users[open_id] = u
         else:
             u["role"] = "owner" if is_owner else "guest"
+            u.setdefault("share_memory_to_groups", True)
+            if not isinstance(u.get("groups"), list):
+                u["groups"] = []
             if is_owner:
                 u["blocked"] = False
                 u["workspace"] = str(state.BASE_DIR)
@@ -115,18 +122,25 @@ def resolve_and_record_acl(
                 g = {
                     "title": "",
                     "blocked": False,
+                    "members": [],
                     "first_seen": now,
                     "last_seen": now,
                     "msg_count": 0,
                     "workspace": str(workspace_dir),
                 }
                 groups[chat_id] = g
+            if not isinstance(g.get("members"), list):
+                g["members"] = []
             if g.get("blocked"):
                 state.save_acl(acl)
                 return False, ""
             g["last_seen"] = now
             g["msg_count"] = int(g.get("msg_count", 0)) + 1
             g["workspace"] = str(workspace_dir)
+            if open_id not in g["members"]:
+                g["members"].append(open_id)
+            if chat_id not in u["groups"]:
+                u["groups"].append(chat_id)
 
         u["last_seen"] = now
         u["msg_count"] = int(u.get("msg_count", 0)) + 1

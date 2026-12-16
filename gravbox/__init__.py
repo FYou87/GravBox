@@ -1,3 +1,3 @@
-"""GravBox — Multi-user kernel-sandboxed Feishu (Lark) CLI AI Agent daemon."""
+"""GravBox — Multi-User Sandboxed Agent Gateway for Feishu/Lark."""
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"

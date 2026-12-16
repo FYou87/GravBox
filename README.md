@@ -16,10 +16,10 @@
 - **模块化包架构（`gravbox/`）**：清晰拆分状态、飞书 I/O、媒体校验、工作区路由、Linux 沙箱、后端抽象层、插件管理器、模型管理、子 Agent 与指令路由，告别单文件维护负担。
 - **可插拔 CLI Agent 后端层（`gravbox/backends/`）**：内置 Google Antigravity (`agy`) 与 **OpenCode (`opencode`)** 两大后端，通过 `AgentBackend` 基类统一复用同一套 `systemd-run` 内核沙箱、并发限流、孤儿回收与后台子 Agent 机制，在 `config.json` 中切 `"backend": "agy" | "opencode"` 即可无缝切换；后续扩展 `codex` / `dsh` / `claude` 仅需实现单文件适配器。
 - **即插即用插件系统（`plugins/`）**：将自定义 `*.py` 放入 `plugins/` 即可自动发现加载，支持斜杠指令、`on_before_prompt` / `on_after_reply` 中间件 Hook、`scope="owner"`（默认强 RBAC 隔离）与 `scope="all"`（全员/群聊可用）作用域，以及 `/plugins` 实时状态查询与 `config.json` 按名开关。
-- **三路路由 + 自动纳管**：
-  - **管理员私聊（Owner `p2p`）**：运行在 `BASE_DIR`，享有个人记忆、管理员指令与 Owner 级插件。
-  - **普通用户私聊（Guest `p2p`）**：新用户首次私聊自动分配物理隔离空间 `<SPACES_DIR>/users/<open_id>/`（独立 `GEMINI.md`、`MEMORY.md`、附件与会话上下文）。
-  - **群聊（Group）**：按群分配隔离空间 `<SPACES_DIR>/groups/<chat_id>/`，群内共享上下文并自动注入发言人身份 `[群消息 | 发送者: <昵称> | id=<短ID>]`（支持飞书通讯录自动解析与 `/alias`），**即使管理员在群内发言也强制降权至低权限沙箱**。
+- **三路路由 + 自动纳管 + 双向跨群记忆桥接（`memory_bridge.py`）**：
+  - **管理员私聊（Owner `p2p`）**：运行在 `BASE_DIR`，享有个人记忆、管理员指令与 Owner 级插件；管理员私密 `MEMORY.md` **永不进群**，仅可通过 `/profile`（`PROFILE.md`）选择性共享公开画像到群聊。
+  - **普通用户私聊（Guest `p2p`）**：新用户首次私聊自动分配物理隔离空间 `<SPACES_DIR>/users/<open_id>/`（独立 `GEMINI.md` / `AGENTS.md`、`MEMORY.md`、附件与会话上下文）；私聊之间 100% 物理隔离。
+  - **群聊（Group）**：按群分配隔离空间 `<SPACES_DIR>/groups/<chat_id>/`，群内共享公共上下文并自动注入发言人身份与**宿主机只读提取的当前发言人个人背景**（访客默认带入个人 `MEMORY.md`，可发 `/sharememory off` 关闭或用 `/profile` 单独指定公开画像）；同时，**你参与过的群聊公共记忆会自动只读同步回你的私聊**，实现“群聊是公共空间、私聊严格隔离”的自然多用户体验，且**即使管理员在群内发言也强制降权至低权限沙箱**。
 - **Linux 内核级沙箱隔离（Fail-Closed）**：
   - 每次访客/群聊调用均通过 `systemd-run` 以无 sudo、`/usr/sbin/nologin` 的低权限用户 `agy-guest` 启动瞬时 unit。
   - `ProtectSystem=strict` + `PrivateTmp=yes` + `NoNewPrivileges=yes` + `CapabilityBoundingSet=` + `InaccessiblePaths` 隐藏宿主机敏感目录。
@@ -48,6 +48,7 @@ GravBox/
 │   ├── feishu_io.py              # 飞书 API、卡片/图片/文件收发、反应与群 @ 解析
 │   ├── media.py                  # 出站 [[IMAGE]]/[[FILE]] 防越权校验与入站附件管理
 │   ├── workspace.py              # 三路身份路由、ACL 记账、隔离工作区初始化
+│   ├── memory_bridge.py          # 双向跨群只读记忆桥接（私聊→群聊 / 公共群→私聊）
 │   ├── sandbox.py                # 后端无关的 Linux systemd-run 内核沙箱封装
 │   ├── backends/                 # 可插拔 CLI Agent 引擎层
 │   │   ├── base.py               # AgentBackend 抽象基类（复用沙箱与限流）
@@ -208,6 +209,8 @@ sudo systemctl restart feishu-agy.service
 | 指令 | 说明 |
 | :--- | :--- |
 | `/model [编号\|模型ID\|关键词\|default]`（别名 `/models`） | 查看模型列表或为当前会话独立切换模型（私聊与群聊互不干扰） |
+| `/sharememory [on\|off]` | 控制在群里发言时是否只读带入个人记忆（访客默认开启，管理员仅带入 `PROFILE.md`） |
+| `/profile [内容\|clear]` | 在私聊中查看、设置或清空你的跨群公开画像（`PROFILE.md`） |
 | `/task <任务内容>`（别名 `/bg`） | 派发后台异步子 Agent 执行长任务，不阻塞主聊天 |
 | `/tasks` | 查看当前会话后台任务进度（无锁即时响应） |
 | `/cancel <任务ID>` | 立即中止指定运行中的后台任务并清理其 systemd unit |
@@ -257,7 +260,8 @@ sudo systemctl restart feishu-agy.service
 ## Roadmap（演进计划）
 
 - [x] **v1.0**：飞书 WebSocket 底座 + Antigravity CLI (`agy`) + 三路身份路由 + Linux `systemd-run` 内核级沙箱 + 全员 `/model` + 双层异步子 Agent + 18 项安全单测
-- [x] **v1.1**：模块化包重构（`gravbox/`）+ 可插拔 `backends/` 抽象层 + Drop-In `plugins/` 插件系统（含作用域 RBAC、Hook 中间件、`/plugins` 管理指令）
+- [x] **v1.1**：模块化包重构（`gravbox/`）+ 可插拔 `backends/` 抽象层（`agy` + `opencode`）+ Drop-In `plugins/` 插件系统（含作用域 RBAC、Hook 中间件、`/plugins` 管理指令）
+- [x] **v1.2**：双向跨群只读记忆桥接（`memory_bridge.py`：发言人记忆带入群聊 + 公共群记忆反哺群成员私聊 + 管理员 `MEMORY.md` 防泄密硬隔离 + `/sharememory` & `/profile`）
 - [ ] **v1.5（官方多 Agent 适配器）**：内置 OpenAI `codex`、DeepSeek `dsh`、Claude Code `claude` 后端适配器与 `systemd` 多实例模板服务
 - [ ] **v2.0（多机器人同群协作总线 · Group Bus）**：引入轻量本地群总线（SQLite 共享群时间线 + Unix Socket 内部接棒路由 + `MAX_HOPS` 死循环熔断 + `/stop` 急停 + 群共享沙箱工作区），支持把 GPT / DeepSeek / Antigravity 多个机器人拉进同一个飞书群直接接力协作
 

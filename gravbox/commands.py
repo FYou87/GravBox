@@ -7,7 +7,7 @@ import subprocess
 import time
 from typing import Any
 
-from . import backends, feishu_io, models, state, subagents
+from . import backends, feishu_io, memory_bridge, models, state, subagents
 from .plugins import PluginAPI, plugin_manager
 
 
@@ -332,6 +332,52 @@ def handle_builtin_command(
         ok_c, msg_c = subagents.cancel_background_subagent(ctx, parts[1])
         return True, msg_c, "任务已中止" if ok_c else "中止失败"
 
+    if cmd == "/sharememory":
+        is_owner = state.is_owner_user(ctx.sender_open_id, chat_type=ctx.chat_type)
+        if len(parts) < 2:
+            cur = memory_bridge.get_user_share_memory_flag(ctx.sender_open_id)
+            st_txt = "✅ 已开启" if cur else "🔒 已关闭"
+            if is_owner:
+                rule_txt = "（管理员安全策略：私密 `MEMORY.md` **永不进群**，开启时仅只读带入你的公开画像 `PROFILE.md`，可用 `/profile` 管理）"
+            else:
+                rule_txt = "（开启时，你在群里发言会自动只读带入你的 `PROFILE.md` 或私聊 `MEMORY.md`；关闭后群聊完全不读取你的私聊记忆；私聊间始终严格隔离）"
+            return (
+                True,
+                f"你的「跨群个人记忆只读带入」当前状态：**{st_txt}**\n{rule_txt}\n\n切换方式：`/sharememory on` 或 `/sharememory off`。",
+                "跨群记忆设置",
+            )
+        arg = parts[1].strip().lower()
+        if arg in ("on", "true", "1", "open", "开", "开启"):
+            memory_bridge.set_user_share_memory_flag(ctx.sender_open_id, True)
+            extra = "（管理员仅只读带入 `PROFILE.md`，私密 `MEMORY.md` 绝不进群）" if is_owner else "（之后你在群里发言时，机器人将只读参考你的个人记忆）"
+            return True, f"✅ 已开启跨群个人记忆带入{extra}。", "跨群记忆已开启"
+        if arg in ("off", "false", "0", "close", "关", "关闭"):
+            memory_bridge.set_user_share_memory_flag(ctx.sender_open_id, False)
+            return True, "🔒 已关闭跨群个人记忆带入（后续你在群里发言时，机器人不会读取你的私聊记忆或画像）。", "跨群记忆已关闭"
+        return True, "用法：`/sharememory [on|off]`。", "参数提示"
+
+    if cmd == "/profile":
+        if ctx.chat_type != "p2p":
+            return True, "请私聊机器人使用 `/profile` 查看或修改你的跨群公开画像（群内不直接读写个人画像）。", "公开画像"
+        split2 = low.split(None, 1)
+        if len(split2) < 2 or not split2[1].strip():
+            cur_prof = memory_bridge.read_user_profile(ctx)
+            is_owner = ctx.is_owner_p2p
+            tip = (
+                "管理员的私密 `MEMORY.md` 永不进群，只有 `PROFILE.md` 会在你于群里发言时只读带入。"
+                if is_owner
+                else "若设置了 `PROFILE.md`，你在群里发言时会优先只读带入它（代替整个私聊 `MEMORY.md`）。"
+            )
+            if cur_prof:
+                return True, f"**当前公开画像 (`PROFILE.md`)**\n\n{cur_prof}\n\n---\n更新：`/profile <内容>` · 清空：`/profile clear`", "公开画像"
+            return True, f"当前尚未设置 `PROFILE.md`。\n{tip}\n\n设置方式：`/profile 我是张三，负责前端与 Python，回答尽量简洁`", "公开画像"
+        body = split2[1].strip()
+        if body.lower() in ("clear", "reset", "清空", "删除"):
+            ok_p, msg_p = memory_bridge.write_user_profile(ctx, "")
+        else:
+            ok_p, msg_p = memory_bridge.write_user_profile(ctx, body)
+        return True, msg_p, "公开画像已更新" if ok_p else "操作失败"
+
     if cmd in ("/help", "帮助"):
         plugin_help_lines = plugin_manager.get_help_lines(ctx)
         plugin_help = ("\n".join(plugin_help_lines) + "\n") if plugin_help_lines else ""
@@ -341,7 +387,8 @@ def handle_builtin_command(
                 msg = (
                     "**Antigravity 飞书群聊助手 · 使用说明**\n"
                     "- **群内对话**：`@机器人` 后直接发文字、图片、图文或文件即可对话\n"
-                    "- **群共享记忆**：本群共用上下文并自动识别发言人，可让我记住群内约定或背景\n"
+                    "- **跨群认识与公共记忆**：群内共享公共记忆并自动识别发言人（可只读衔接你的个人背景；回到私聊也能同步查阅本群公共记忆）\n"
+                    "- **`/sharememory [on|off]`**：控制你在群里发言时是否只读带入你的私聊记忆（私聊间始终严格隔离）\n"
                     "- **`/model [编号|模型|default]`**：查看或自由切换本群模型（独立生效，不影响私聊）\n"
                     "- **`/task <长任务>`**（别名 `/bg`）：派发后台异步子 Agent 执行耗时任务，不卡群聊\n"
                     "- **`/tasks` · `/cancel <ID>`**：查看本群后台任务进度或中止任务\n"
@@ -353,7 +400,8 @@ def handle_builtin_command(
                 msg = (
                     "**Antigravity 飞书 AI 助手 · 使用说明**\n"
                     "- **直接发消息**：支持自然语言问答、图片、图文混排与文件分析\n"
-                    "- **专属独立记忆**：你的对话记录、长期记忆与附件与其他用户完全物理隔离\n"
+                    "- **专属隔离记忆 + 公共群同步**：你的私聊记忆与附件和其他用户完全物理隔离；你参与过的群聊公共记忆可只读同步到你的私聊\n"
+                    "- **`/sharememory [on|off]`** · **`/profile [内容|clear]`**：控制群聊是否带入你的私聊记忆，或单独设置跨群公开画像\n"
                     "- **`/model [编号|模型|default]`**：查看或自由切换你的个人模型（不影响其他用户）\n"
                     "- **`/task <长任务>`**（别名 `/bg`）：派发后台异步子 Agent 跑长任务（如写项目/建模/深度调研），期间可继续聊天，完成后自动推送\n"
                     "- **`/tasks` · `/cancel <ID>`**：查看后台任务进度或中止任务\n"
@@ -365,7 +413,8 @@ def handle_builtin_command(
 
         msg = (
             "**Antigravity 飞书助手（管理员模式）· 可用方式**\n"
-            "- **直接发自然语言 / 图片 / 图文 / 文件**：支持连续上下文、图片识别、附件分析与回传\n"
+            "- **直接发自然语言 / 图片 / 图文 / 文件**：支持连续上下文、图片识别、附件分析与回传（自动只读同步你所在群的公共记忆）\n"
+            "- **`/profile [内容|clear]`** · **`/sharememory [on|off]`**：设置管理员跨群公开画像（私密 `MEMORY.md` 永不进群）\n"
             "- **`/model [编号|模型|default]`**：查看或自由切换当前模型（`/setmodel` 可给他人设置）\n"
             "- **`/task <长任务>`**（`/bg`）· **`/tasks [all]`** · **`/cancel <ID>`**：派发/管理后台异步子 Agent\n"
             f"{plugin_help}"

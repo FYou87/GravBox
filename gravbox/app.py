@@ -11,7 +11,7 @@ import time
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
 
-from . import backends, commands, feishu_io, models, sandbox, state, subagents, workspace
+from . import backends, commands, feishu_io, memory_bridge, models, sandbox, state, subagents, workspace
 from .plugins import plugin_manager
 
 
@@ -196,12 +196,13 @@ def _process_message_locked(
             )
             return True
 
-    # Inject sender identity for group chats so shared conversation distinguishes participants
-    agent_prompt = prompt_text
+    # Bidirectional scoped memory bridge (host-side read-only injection):
+    # - Group chat: inject sender identity + read-only personal memory (Owner strictly PROFILE.md only)
+    # - Private chat: inject read-only public MEMORY.md of non-blocked groups this user belongs to
     if ctx.chat_type == "group":
-        agent_prompt = (
-            f"[群消息 | 发送者: {ctx.sender_label} | id={state.short_id(ctx.sender_open_id)}]\n{prompt_text}"
-        )
+        agent_prompt = memory_bridge.build_group_prompt_with_speaker_memory(ctx, prompt_text)
+    else:
+        agent_prompt = memory_bridge.build_dm_prompt_with_group_memories(ctx, prompt_text)
 
     # Plugin pre-prompt middleware (strictly scoped by plugin.scope)
     agent_prompt = plugin_manager.run_before_prompt(ctx, agent_prompt, eff_api)

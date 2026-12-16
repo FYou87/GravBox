@@ -36,6 +36,8 @@ CORE_RESERVED_COMMANDS: frozenset[str] = frozenset(
         "/resetuser",
         "/setmodel",
         "/plugins",
+        "/sharememory",
+        "/profile",
     }
 )
 

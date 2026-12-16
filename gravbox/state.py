@@ -104,7 +104,21 @@ OWNER_ONLY_CMDS: set[str] = {
 
 READ_REACTION_CANDIDATES = ("Typing", "OnIt", "Get", "OK", "THUMBSUP")
 DONE_REACTION_CANDIDATES = ("DONE", "OK", "THUMBSUP")
-LOCK_FREE_CMDS = {"/model", "/models", "/task", "/bg", "/tasks", "/cancel", "/help", "帮助", "/status", "/users", "/plugins"}
+LOCK_FREE_CMDS = {
+    "/model",
+    "/models",
+    "/task",
+    "/bg",
+    "/tasks",
+    "/cancel",
+    "/help",
+    "帮助",
+    "/status",
+    "/users",
+    "/plugins",
+    "/sharememory",
+    "/profile",
+}
 
 logging.basicConfig(
     level=logging.INFO,

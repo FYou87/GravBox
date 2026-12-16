@@ -7,6 +7,13 @@
   "owner_image_roots": [],
   "owner_file_roots": [],
   "status_services": [],
+  "memory_bridge": {
+    "dm_to_group": true,
+    "group_to_dm": true,
+    "max_dm_chars": 1500,
+    "max_group_chars": 1000,
+    "max_groups_in_dm": 3
+  },
   "plugins": {
     "disabled": [],
     "config": {}

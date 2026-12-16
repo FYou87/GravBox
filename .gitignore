@@ -6,7 +6,9 @@ sessions.json
 users_acl.json
 custom_commands.py
 GEMINI.md
+AGENTS.md
 MEMORY.md
+PROFILE.md
 
 # User drop-in plugins (keep *.example.py tracked)
 plugins/*.py
