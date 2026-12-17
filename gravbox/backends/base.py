@@ -128,6 +128,21 @@ class AgentBackend(ABC):
         low = (reply or "").lower()
         return any(k in low for k in INVALID_CONV_PHRASES)
 
+    @staticmethod
+    def _restore_group_guest_ownership(workspace_dir: Path) -> None:
+        """Best-effort keep shared group MEMORY.md & media writable by GUEST_USER after an unsandboxed owner turn."""
+        try:
+            uid, gid = state.get_guest_uid_gid()
+        except Exception:
+            return
+        targets = [workspace_dir / "MEMORY.md", workspace_dir / "media", workspace_dir / "media" / "out"]
+        for t in targets:
+            try:
+                if t.exists() and not t.is_symlink():
+                    os.chown(t, uid, gid)
+            except Exception:
+                pass
+
     def run_interactive(
         self,
         prompt: str,
@@ -136,15 +151,17 @@ class AgentBackend(ABC):
         model: str | None = None,
         timeout_secs: int | None = None,
     ) -> tuple[bool, str, str | None]:
-        """Run one synchronous conversational turn for Owner or sandboxed Guest/Group."""
+        """Run one synchronous conversational turn for Owner (DM or opted-in unsandboxed group) or sandboxed Guest/Group."""
         eff_timeout = timeout_secs or state.AGY_TIMEOUT_SECS
-        if ctx.is_owner_p2p:
+        run_unsandboxed = ctx.is_owner_p2p or ctx.unsandboxed
+        if run_unsandboxed:
             cmd = self.build_owner_cmd(prompt, conv_id, model, eff_timeout)
             env = self.build_owner_env(model=model)
+            run_cwd = str(state.BASE_DIR if ctx.is_owner_p2p else ctx.workspace_dir)
             try:
                 p = subprocess.run(
                     cmd,
-                    cwd=str(state.BASE_DIR),
+                    cwd=run_cwd,
                     env=env,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
@@ -159,6 +176,9 @@ class AgentBackend(ABC):
                 )
             except Exception as exc:
                 return False, f"调用 {self.name} 失败：{exc}", conv_id
+            finally:
+                if not ctx.is_owner_p2p and ctx.chat_type == "group":
+                    self._restore_group_guest_ownership(ctx.workspace_dir)
             return self.parse_output(p.returncode, p.stdout, p.stderr, conv_id, is_owner_p2p=True)
 
         ready, reason = self.check_sandbox_ready()

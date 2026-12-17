@@ -3,6 +3,8 @@
   "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
   "backend": "agy",
   "owner_open_ids": [],
+  "owner_group_unsandboxed": false,
+  "owner_unsandboxed_groups": [],
   "sandbox_inaccessible_paths": [],
   "owner_image_roots": [],
   "owner_file_roots": [],

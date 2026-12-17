@@ -142,7 +142,8 @@ def process_message(
                 if ok:
                     feishu_io.add_reaction(msg_id, "DONE", fallbacks=state.DONE_REACTION_CANDIDATES[1:])
 
-    lock = state.get_session_lock(ctx.session_key)
+    lock_key = f"group:{ctx.chat_id}" if ctx.chat_type == "group" else ctx.session_key
+    lock = state.get_session_lock(lock_key)
     ok = False
     try:
         with lock:
@@ -285,6 +286,10 @@ def _process_message_locked(
     quoted_block = _resolve_quoted_block(ctx, parent_id) if parent_id else ""
     body_with_quote = f"{quoted_block}\n{prompt_text}" if quoted_block else prompt_text
 
+    is_banter = bool(handoff_meta and str(handoff_meta.get("mode") or "").lower() == "banter")
+    if is_banter:
+        smart_passive = True
+
     # Bidirectional scoped memory bridge + Safe True Group Presence + Group Shared Timeline
     if ctx.chat_type == "group":
         shared_ctx_block = memory_bridge.build_group_shared_context_block(ctx.chat_id)
@@ -318,12 +323,19 @@ def _process_message_locked(
             )
         if handoff_meta:
             hop = int(handoff_meta.get("hop_count") or 1)
-            max_hops = group_bus.get_max_hops()
             from_bot = str(handoff_meta.get("from_bot") or "协作机器人")
-            handoff_hdr = (
-                f"[多机器人群总线接棒 | 来自: @{from_bot} | 原始发起人: {ctx.sender_label} | 第 {hop}/{max_hops} 棒]\n"
-                f"（请基于上方本群近期上下文完成接棒任务；如已完成全部工作直接输出最终答复，不要无故继续接棒。）"
-            )
+            if is_banter:
+                max_r = int(handoff_meta.get("max_hops_cap") or group_bus.get_max_hops())
+                handoff_hdr = (
+                    f"[同群伙伴自然互聊 | 上一位发言伙伴: @{from_bot} | 第 {hop}/{max_r} 轮]\n"
+                    f"（你正在群里和同群其他 AI 伙伴及群友自然聊天。顺着上方最新上下文，结合你的公开人设用自然口语接一句简短、有梗、有观点或接地气的话，1~3 句即可，别写公文或 1-2-3 列表，也不要输出 [[HANDOFF:...]]；若觉得话题已聊完无需硬接，请仅输出 [[NO_REPLY]] 自然收尾。）"
+                )
+            else:
+                max_hops = int(handoff_meta.get("max_hops_cap") or group_bus.get_max_hops())
+                handoff_hdr = (
+                    f"[多机器人群总线接棒 | 来自: @{from_bot} | 原始发起人: {ctx.sender_label} | 第 {hop}/{max_hops} 棒]\n"
+                    f"（请基于上方本群近期上下文完成接棒任务；如已完成全部工作直接输出最终答复，不要无故继续接棒。）"
+                )
             core_prompt = f"{handoff_hdr}\n{body_with_quote}"
         else:
             core_prompt = memory_bridge.build_group_prompt_with_speaker_memory(ctx, body_with_quote)
@@ -434,9 +446,9 @@ def _process_message_locked(
                     else f"⚠️ 未能自动派发后台任务：{sp_err}"
                 )
 
-        # 2. Check for multi-bot group handoff directive [[HANDOFF:@bot:task]] (group chats only)
+        # 2. Check for multi-bot group handoff directive [[HANDOFF:@bot:task]] (group chats only, skipped in banter)
         reply, handoffs = extract_handoff_requests(reply)
-        if handoffs and ctx.chat_type == "group":
+        if handoffs and ctx.chat_type == "group" and not is_banter:
             raw_target_bot, h_prompt = handoffs[0]
             target_bot = group_bus.resolve_bot_handle(raw_target_bot)
             next_hop = int((handoff_meta or {}).get("hop_count") or 0) + 1
@@ -478,8 +490,9 @@ def _process_message_locked(
 
     final_reply = f"{reply}\n\n---\n{handoff_footer}" if (handoff_footer and reply) else (handoff_footer or reply)
 
+    run_unsandboxed = ctx.is_owner_p2p or ctx.unsandboxed
     guest_req_uid: int | None = None
-    if not ctx.is_owner_p2p:
+    if not run_unsandboxed:
         try:
             guest_req_uid = state.get_guest_uid_gid()[0]
         except Exception:
@@ -489,9 +502,16 @@ def _process_message_locked(
     card_tpl = "blue" if ok else "orange"
     reply_target = msg_id
     prefer_plain = False
-    if handoff_meta:
+    if is_banter:
+        # Natural bot-to-bot group banter posts as a clean conversational bubble (no robotic handoff box)
+        if not ok:
+            state.log.warning("Banter turn failed chat=%s; suppressing noisy error card", ctx.chat_id[:10])
+            return False
+        prefer_plain = True
+        reply_target = ""
+    elif handoff_meta:
         hop = int(handoff_meta.get("hop_count") or 1)
-        max_hops = group_bus.get_max_hops()
+        max_hops = int(handoff_meta.get("max_hops_cap") or group_bus.get_max_hops())
         from_bot = str(handoff_meta.get("from_bot") or "协作机器人")
         card_title = (
             f"🤖 接棒回复 · @{group_bus.get_bot_handle()} ← @{from_bot} ({hop}/{max_hops})"
@@ -520,7 +540,7 @@ def _process_message_locked(
         template=card_tpl,
         image_allowed_roots=ctx.image_allowed_roots,
         file_allowed_roots=ctx.file_allowed_roots,
-        strict_no_symlink=not ctx.is_owner_p2p,
+        strict_no_symlink=not run_unsandboxed,
         require_uid=guest_req_uid,
         base_dir=ctx.workspace_dir,
         prefer_plain_text=prefer_plain,
@@ -529,6 +549,19 @@ def _process_message_locked(
         if bot_msg_id and sent_msg_id:
             group_bus.update_message_id(ctx.chat_id, bot_msg_id, sent_msg_id)
         feishu_io.invalidate_chat_history_cache(ctx.chat_id)
+        if ok and reply:
+            plugin_manager.run_group_reply_sent(
+                ctx,
+                reply,
+                {
+                    "msg_id": msg_id,
+                    "sent_msg_id": sent_msg_id,
+                    "handoff_meta": handoff_meta,
+                    "is_explicit_mention": is_explicit_mention,
+                    "smart_passive": smart_passive,
+                },
+                eff_api,
+            )
     return ok
 
 
@@ -539,7 +572,8 @@ def _execute_bus_handoff(handoff: dict[str, Any]) -> None:
     prompt = str(handoff.get("prompt") or "")
     ok = False
     try:
-        allowed, ctx = workspace.build_request_context(chat_id, "group", origin_sender_id)
+        # CRITICAL: Bot-to-bot handoffs and autochat ALWAYS execute inside low-privilege sandbox!
+        allowed, ctx = workspace.build_request_context(chat_id, "group", origin_sender_id, force_sandboxed=True)
         if not allowed or not ctx:
             state.log.warning("Group Bus handoff #%s skipped: blocked chat/sender", hid)
             return
@@ -556,8 +590,26 @@ def _execute_bus_handoff(handoff: dict[str, Any]) -> None:
         group_bus.finish_handoff(hid, ok=ok)
 
 
+def _sync_own_bot_groups() -> None:
+    """Publish this bot's Feishu group memberships onto group_bus (live chat.list + local ACL)."""
+    if not group_bus.is_enabled():
+        return
+    try:
+        ok_c, chats, _ = feishu_io.list_bot_chats(page_size=100, max_items=100)
+        if ok_c:
+            group_bus.sync_bot_groups([c["chat_id"] for c in chats if c.get("chat_id")], replace=True)
+            return
+        with state.acl_lock:
+            cids = list((state.load_acl().get("groups") or {}).keys())
+        if cids:
+            group_bus.sync_bot_groups(cids, replace=False)
+    except Exception:
+        pass
+
+
 def _group_bus_loop() -> None:
     last_hb = 0.0
+    last_grp_sync = 0.0
     while not _bus_stop_ev.is_set():
         try:
             if group_bus.is_enabled():
@@ -573,6 +625,9 @@ def _group_bus_loop() -> None:
                         bot_app_id=self_aid,
                     )
                     last_hb = now
+                if (now - last_grp_sync) >= 300.0:
+                    _sync_own_bot_groups()
+                    last_grp_sync = now
                 handoff = group_bus.claim_next_handoff()
                 if handoff:
                     t = threading.Thread(target=_execute_bus_handoff, args=(handoff,), daemon=True)
@@ -863,6 +918,7 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
         smart_passive = False
         is_explicit_mention = True
         if chat_type == "group":
+            group_bus.record_bot_group(chat_id)
             explicitly_for_bot = feishu_io.is_group_message_for_bot(
                 msg,
                 text,
@@ -871,12 +927,16 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
             )
             has_mentions = feishu_io.has_any_mention(msg, post_at_ids)
             if explicitly_for_bot and not has_mentions:
-                # Bare slash command in a multi-bot group: deduplicate /groupmode so bots don't double-reply
+                # Bare slash command in a multi-bot group: deduplicate /groupmode & public plugin cmds
                 toks = (text or "").strip().split()
-                if toks and toks[0].lower() == "/groupmode":
+                first_bare = toks[0].lower() if toks else ""
+                if first_bare == "/groupmode":
                     if len(toks) >= 2 and toks[1].strip().lower() in ("at", "mention", "off", "close", "关"):
                         state.set_group_reply_mode(chat_id, "at")
                     if not group_bus.claim_group_message(chat_id, f"cmd_gm_{msg_id}"):
+                        return
+                elif first_bare and first_bare in plugin_manager.get_group_direct_commands():
+                    if not group_bus.claim_group_message(chat_id, f"cmd_pub_{msg_id}"):
                         return
             elif not explicitly_for_bot:
                 free_mode = (
@@ -983,6 +1043,7 @@ def main() -> None:
             state.bot_open_id,
             bot_app_id=app_id,
         )
+        _sync_own_bot_groups()
         bus_t = threading.Thread(target=_group_bus_loop, daemon=True)
         bus_t.start()
 

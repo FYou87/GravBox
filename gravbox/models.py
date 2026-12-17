@@ -117,11 +117,14 @@ def get_session_model(ctx: state.RequestContext) -> str | None:
     """Resolve effective model for this session_key: per-session override > config default > CLI default."""
     with state.acl_lock:
         acl = state.load_acl()
-        override = str((acl.get("models") or {}).get(ctx.session_key) or "").strip()
+        models_map = acl.get("models") or {}
+        override = str(models_map.get(ctx.session_key) or "").strip()
+        if not override and ctx.chat_type == "group":
+            override = str(models_map.get(f"group:{ctx.chat_id}") or "").strip()
     if override:
         return override
     with state.cfg_lock:
-        if ctx.is_owner_p2p:
+        if ctx.is_owner_p2p or ctx.unsandboxed:
             m = state.cfg.get("model")
         else:
             m = state.cfg.get("guest_model") or state.cfg.get("model")

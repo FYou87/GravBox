@@ -282,6 +282,12 @@ def execute_invite_report(chat_query: str, raw_targets: list[str]) -> tuple[bool
         pending = res.get("pending_approval_id_list") or []
         if invited:
             lines.append("- ✅ 已拉入：" + "、".join(lbl_map.get(x, f"`{x}`") for x in invited))
+            if id_type == "app_id":
+                bots_by_aid = group_bus.list_known_bots_by_app_id()
+                for x in invited:
+                    rec = bots_by_aid.get(x)
+                    if rec and rec.get("bot_handle"):
+                        group_bus.record_bot_group(cid, bot_handle=rec["bot_handle"])
         if pending:
             lines.append("- ⏳ 等待群主审批：" + "、".join(lbl_map.get(x, f"`{x}`") for x in pending))
         if invalid:

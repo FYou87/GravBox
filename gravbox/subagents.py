@@ -64,6 +64,15 @@ def _build_subagent_prompt(
             f"3. 完成后直接输出清晰的结果总结与交付物说明，不要在回复里再输出 `[[SUBAGENT:...]]`。\n\n"
             f"【任务内容】\n{task.prompt}"
         )
+    if ctx.unsandboxed:
+        return (
+            f"你正在作为宿主机非沙箱后台异步子 Agent 执行管理员/老大在群里派发的长任务 `#{task.task_id}`{sender_note}。\n"
+            f"规则：\n"
+            f"1. {inner_rule}\n"
+            f"2. 若产出图片或交付文件，优先保存到当前群工作区 `./media/out/`（或 `/tmp/`），并在最终回复末尾附 `[[FILE:<路径>]]` 或 `[[IMAGE:<路径>]]`。\n"
+            f"3. 回复将公开发到群聊，切勿输出凭据、密钥或未要求的私密持仓信息，不要再输出 `[[SUBAGENT:...]]`。\n\n"
+            f"【任务内容】\n{task.prompt}"
+        )
     return (
         f"你正在作为后台异步子 Agent 执行长任务 `#{task.task_id}`{sender_note}。\n"
         f"规则：\n"
@@ -125,8 +134,9 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
                 pass
             raise
 
+    run_unsandboxed = ctx.is_owner_p2p or ctx.unsandboxed
     try:
-        if ctx.is_owner_p2p:
+        if run_unsandboxed:
             with state.bg_tasks_lock:
                 if task.cancelled:
                     task.status = "cancelled"
@@ -141,7 +151,8 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
                 timeout_secs=state.BG_TASK_TIMEOUT_SECS,
             )
             env = backend.build_owner_env(model=eff_model or None)
-            rc, out, err = _exec_proc(cmd, str(state.BASE_DIR), env, use_pg=True)
+            run_cwd = str(state.BASE_DIR if ctx.is_owner_p2p else ctx.workspace_dir)
+            rc, out, err = _exec_proc(cmd, run_cwd, env, use_pg=True)
             ok, reply, _ = backend.parse_output(rc, out, err, None, is_owner_p2p=True)
         else:
             ready, reason = backend.check_sandbox_ready()
@@ -245,7 +256,7 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
     body = f"{header_meta}\n\n{reply}"
 
     guest_req_uid: int | None = None
-    if not ctx.is_owner_p2p:
+    if not run_unsandboxed:
         try:
             guest_req_uid = state.get_guest_uid_gid()[0]
         except Exception:
@@ -259,7 +270,7 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
         template="green" if ok else "orange",
         image_allowed_roots=ctx.image_allowed_roots,
         file_allowed_roots=ctx.file_allowed_roots,
-        strict_no_symlink=not ctx.is_owner_p2p,
+        strict_no_symlink=not run_unsandboxed,
         require_uid=guest_req_uid,
         base_dir=ctx.workspace_dir,
     )
@@ -303,7 +314,7 @@ def spawn_background_subagent(
             sender_open_id=ctx.sender_open_id,
             sender_label=ctx.sender_label,
             reply_to_msg_id=reply_to_msg_id,
-            is_owner_p2p=ctx.is_owner_p2p,
+            is_owner_p2p=ctx.is_owner_p2p or ctx.unsandboxed,
             prompt=clean_prompt,
             summary=summary,
             model=eff_model,

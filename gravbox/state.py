@@ -205,6 +205,8 @@ class RequestContext:
     out_dir: Path
     image_allowed_roots: tuple[str, ...]
     file_allowed_roots: tuple[str, ...]
+    is_owner_sender: bool = False
+    unsandboxed: bool = False
 
 
 @dataclass
@@ -407,6 +409,22 @@ def get_owner_open_ids() -> set[str]:
     with cfg_lock:
         owners = cfg.get("owner_open_ids") or cfg.get("allowed_open_ids") or []
         return {str(x).strip() for x in owners if str(x).strip()}
+
+
+def is_owner_group_unsandboxed_enabled(chat_id: str = "") -> bool:
+    """
+    Return True if Owner-sent messages in `chat_id` are explicitly opted-in to run
+    unsandboxed on the host (`owner_group_unsandboxed: true`, fail-closed False by default).
+    Non-owner group members ALWAYS remain inside the Linux kernel sandbox regardless of this flag.
+    """
+    with cfg_lock:
+        enabled = bool(cfg.get("owner_group_unsandboxed", False))
+        allow_groups = [str(x).strip() for x in (cfg.get("owner_unsandboxed_groups") or []) if str(x).strip()]
+    if not enabled:
+        return False
+    if allow_groups and chat_id:
+        return chat_id in allow_groups
+    return True
 
 
 def is_owner_user(open_id: str, chat_type: str = "p2p") -> bool:

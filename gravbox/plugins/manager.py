@@ -36,6 +36,11 @@ CORE_RESERVED_COMMANDS: frozenset[str] = frozenset(
         "/resetuser",
         "/setmodel",
         "/plugins",
+        "/groups",
+        "/members",
+        "/invite",
+        "/history",
+        "/persona",
         "/sharememory",
         "/profile",
         "/bots",
@@ -44,6 +49,7 @@ CORE_RESERVED_COMMANDS: frozenset[str] = frozenset(
         "/resume",
         "/groupinfo",
         "/groupname",
+        "/groupmode",
     }
 )
 
@@ -416,6 +422,25 @@ class PluginManager:
             except Exception as exc:
                 state.log.exception("Plugin %s on_after_reply error: %s", p.name, exc)
         return cur
+
+    def run_group_reply_sent(
+        self,
+        ctx: state.RequestContext,
+        reply: str,
+        meta: dict[str, Any],
+        api: PluginAPI,
+    ) -> None:
+        if ctx.chat_type != "group":
+            return
+        with self._lock:
+            plugins = list(self._plugins)
+        for p in plugins:
+            if p.scope == "owner" and not ctx.is_owner_p2p:
+                continue
+            try:
+                p.on_group_reply_sent(ctx, reply, meta, api)
+            except Exception as exc:
+                state.log.exception("Plugin %s on_group_reply_sent error: %s", p.name, exc)
 
 
 plugin_manager = PluginManager()

@@ -191,9 +191,10 @@ class MultiUserBotTests(unittest.TestCase):
             app._process_message_locked(ctx_a2, "om_g2", "我补充方案B")
 
         self.assertEqual(len(prompts), 2)
+        self.assertIn("身份: 👑管理员/老大（飞书 open_id 已验证）", prompts[0])
         self.assertIn("id=111111]", prompts[0])
         self.assertIn("我先说方案A", prompts[0])
-        self.assertIn("发送者: Alice | id=aaaaaa]", prompts[1])
+        self.assertIn("发送者: Alice | 身份: 普通群成员（非管理员） | id=aaaaaa]", prompts[1])
         self.assertIn("我补充方案B", prompts[1])
 
     def test_group_mentions_and_stripping(self) -> None:

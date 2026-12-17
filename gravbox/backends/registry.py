@@ -67,4 +67,4 @@ def get_guest_backend() -> AgentBackend:
 
 def get_backend_for_context(ctx: state.RequestContext) -> AgentBackend:
     """Return the active backend for this RequestContext (supports split Owner vs Guest backends)."""
-    return get_owner_backend() if ctx.is_owner_p2p else get_guest_backend()
+    return get_owner_backend() if (ctx.is_owner_p2p or ctx.unsandboxed) else get_guest_backend()

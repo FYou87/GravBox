@@ -18,9 +18,10 @@ class PluginAPI:
     logger: logging.Logger
     run_tool_script: Callable[..., str]
     get_session_model: Callable[[state.RequestContext], str | None]
-    send_reply: Callable[..., None]
+    send_reply: Callable[..., Any]
     spawn_subagent: Callable[..., tuple[bool, str, str]]
     get_plugin_config: Callable[[str], dict[str, Any]]
+    group_bus: Any = None
 
 
 class GravBoxPlugin:
@@ -84,3 +85,12 @@ class GravBoxPlugin:
     ) -> str:
         """Optional middleware to post-process the backend reply before sending to Feishu."""
         return reply
+
+    def on_group_reply_sent(
+        self,
+        ctx: state.RequestContext,
+        reply: str,
+        meta: dict[str, Any],
+        api: PluginAPI,
+    ) -> None:
+        """Optional hook called after this bot sends a reply in a group chat."""

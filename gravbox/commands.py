@@ -33,6 +33,7 @@ def build_plugin_api() -> PluginAPI:
         send_reply=feishu_io.send_reply,
         spawn_subagent=subagents.spawn_background_subagent,
         get_plugin_config=_get_plugin_config,
+        group_bus=group_bus,
     )
 
 
@@ -302,6 +303,9 @@ def handle_builtin_command(
         with state.sessions_lock:
             s = state.load_sessions()
             s.pop(ctx.session_key, None)
+            if ctx.chat_type == "group":
+                s.pop(f"group:{ctx.chat_id}", None)
+                s.pop(f"group_owner:{ctx.chat_id}", None)
             if ctx.legacy_session_key:
                 s.pop(ctx.legacy_session_key, None)
             state.save_sessions(s)
@@ -325,7 +329,8 @@ def handle_builtin_command(
         mid, mlabel, merr = models.resolve_model_choice(model_q, catalog)
         if merr or mid is None:
             return True, merr or "无效模型。", "模型切换"
-        models.set_session_model(ctx.session_key, mid)
+        model_key = f"group:{ctx.chat_id}" if ctx.chat_type == "group" else ctx.session_key
+        models.set_session_model(model_key, mid)
         if mid:
             return True, f"已切换当前会话模型为 **`{mid}`**（{mlabel}），下一条消息及后台子 Agent 立即生效（不影响其他用户）。", "模型已切换"
         return True, "已恢复当前会话为 **系统默认模型**，下一条消息立即生效。", "模型已重置"
@@ -525,9 +530,14 @@ def handle_builtin_command(
         eff_mode = bus_mode if (bus_owner == group_bus.get_bot_handle()) else ("at" if bus_owner else local_mode)
         mode_labels = {"at": "仅 `@` 触发 (`at`)", "free": "免 `@` 直接聊 (`free`)", "smart": "免 `@` 智能插话 (`smart`)"}
         owner_note = f" · 本群免 `@` 响应：`@{bus_owner}`" if bus_owner else ""
+        owner_unsandbox_tag = (
+            " · 老大发言：宿主机非沙箱（普通群友仍走沙箱）"
+            if state.is_owner_group_unsandboxed_enabled(ctx.chat_id)
+            else " · 全员沙箱隔离"
+        )
         msg = (
             f"**群聊档案：{title}** (`...{state.short_id(ctx.chat_id)}`)\n"
-            f"- 当前后端：`{active_b.display_name}` | 群模型：`{cur_m}`\n"
+            f"- 当前后端：`{active_b.display_name}` | 群模型：`{cur_m}`{owner_unsandbox_tag}\n"
             f"- 群触发模式：{mode_labels.get(eff_mode, eff_mode)}{owner_note}\n"
             f"- 已互动成员：**{len(members)}** 人 | 群近期上下文记录：**{tl_cnt}** 条\n"
             f"- 你的个人记忆进群状态：{share_me}（`/sharememory on|off`）\n"
