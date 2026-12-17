@@ -368,6 +368,144 @@ def format_persona_command(
     return ok_p, msg_p, "人设已更新" if ok_p else "操作失败"
 
 
+def format_botnames_command(raw_args: str) -> tuple[bool, str, str]:
+    """View or update this bot's multi-alias group wake names (`bot_aliases` + trigger toggle/mode)."""
+    from . import backends
+
+    def _persist_and_sync() -> None:
+        with state.cfg_lock:
+            if state.CONFIG_PATH.is_file():
+                state.save_config(state.cfg)
+            self_aid = str(state.cfg.get("app_id") or "")
+        if group_bus.is_enabled():
+            try:
+                guest_b = backends.get_guest_backend()
+                bname = guest_b.name
+            except Exception:
+                bname = "agy"
+            group_bus.heartbeat(
+                state.bot_name or group_bus.get_bot_handle(),
+                bname,
+                state.bot_open_id,
+                bot_app_id=self_aid,
+                bot_aliases=state.get_bot_wake_names(),
+            )
+
+    def _split_aliases(s: str) -> list[str]:
+        import re as _re
+
+        items = [x.strip() for x in _re.split(r"[\s,，;；/]+", s or "") if x.strip()]
+        out: list[str] = []
+        seen: set[str] = set()
+        for x in items:
+            if len(x) < 2 or len(x) > 32:
+                continue
+            low = x.lower()
+            if low not in seen:
+                seen.add(low)
+                out.append(x)
+        return out
+
+    cleaned = (raw_args or "").strip()
+    if not cleaned:
+        enabled = state.is_bot_name_trigger_enabled()
+        mode = state.get_bot_name_trigger_mode()
+        aliases = state.get_bot_aliases()
+        all_names = state.get_bot_wake_names()
+        st_badge = "✅ 已开启" if enabled else "🔒 已关闭"
+        mode_lbl = "提到名字必回 (`always`)" if mode == "always" else "提到名字智能判断 (`smart`)"
+        aliases_txt = "、".join(f"`{a}`" for a in aliases) if aliases else "（尚未自定义，仅使用飞书机器人名）"
+        all_txt = "、".join(f"`{a}`" for a in all_names) if all_names else "（空）"
+        return (
+            True,
+            f"**群聊叫名触发配置（免 `@` 喊名字即回）**\n"
+            f"- 开关：{st_badge} | 响应模式：{mode_lbl}\n"
+            f"- 自定义别名：{aliases_txt}\n"
+            f"- 实际生效唤醒词：{all_txt}\n\n"
+            f"用法：\n"
+            f"- `/botnames set 名字1 名字2 ...`（覆盖设置多个名字，至少 2 个字）\n"
+            f"- `/botnames add 新别名` / `/botnames del 旧别名` / `/botnames clear`\n"
+            f"- `/botnames on` / `/botnames off`（开关叫名触发）\n"
+            f"- `/botnames always` / `/botnames smart`（必回 / 智能判断是否插话）",
+            "机器人唤醒名设置",
+        )
+
+    parts = cleaned.split(None, 1)
+    action = parts[0].strip().lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if action in ("on", "open", "enable", "开", "开启"):
+        with state.cfg_lock:
+            state.cfg["bot_name_trigger_enabled"] = True
+        _persist_and_sync()
+        return True, "✅ 已开启群聊「提到名字自动回复」（无需 `@`）。", "唤醒名已开启"
+
+    if action in ("off", "close", "disable", "关", "关闭"):
+        with state.cfg_lock:
+            state.cfg["bot_name_trigger_enabled"] = False
+        _persist_and_sync()
+        return True, "🔒 已关闭群聊「提到名字自动回复」（恢复按 `/groupmode` 规则触发）。", "唤醒名已关闭"
+
+    if action in ("always", "smart"):
+        with state.cfg_lock:
+            state.cfg["bot_name_trigger_mode"] = action
+        _persist_and_sync()
+        desc = "提到名字必回 (`always`)" if action == "always" else "提到名字智能判断是否需要插话 (`smart`)"
+        return True, f"✅ 已将群聊叫名响应模式切换为：**{desc}**。", "唤醒模式已更新"
+
+    if action in ("clear", "reset", "清空"):
+        with state.cfg_lock:
+            state.cfg["bot_aliases"] = []
+        _persist_and_sync()
+        return True, "已清空自定义别名（仅保留飞书机器人显示名，发 `/botnames off` 可彻底关闭）。", "别名已清空"
+
+    if action == "set":
+        new_list = _split_aliases(rest)
+        if not new_list:
+            return True, "请提供至少一个 2~32 字符的别名，如：`/botnames set 小助手 助手君`。", "参数提示"
+        with state.cfg_lock:
+            state.cfg["bot_aliases"] = new_list
+            state.cfg["bot_name_trigger_enabled"] = True
+        _persist_and_sync()
+        shown = "、".join(f"`{a}`" for a in new_list)
+        return True, f"✅ 已设置唤醒别名：{shown}（群里免 `@` 提到以上任意名字即刻触发，已同步到同群总线防抢答）。", "别名已更新"
+
+    if action == "add":
+        add_list = _split_aliases(rest)
+        if not add_list:
+            return True, "请提供至少一个 2~32 字符的新别名，如：`/botnames add 新昵称`。", "参数提示"
+        cur = state.get_bot_aliases()
+        seen = {x.lower() for x in cur}
+        for a in add_list:
+            if a.lower() not in seen:
+                cur.append(a)
+                seen.add(a.lower())
+        with state.cfg_lock:
+            state.cfg["bot_aliases"] = cur
+            state.cfg["bot_name_trigger_enabled"] = True
+        _persist_and_sync()
+        shown = "、".join(f"`{a}`" for a in cur)
+        return True, f"✅ 已追加别名，当前全部自定义别名：{shown}。", "别名已更新"
+
+    if action in ("del", "rm", "remove", "delete", "删除"):
+        rem_set = {x.lower() for x in _split_aliases(rest)}
+        if not rem_set:
+            return True, "请指定要删除的别名，如：`/botnames del 旧昵称`。", "参数提示"
+        cur = state.get_bot_aliases()
+        kept = [x for x in cur if x.lower() not in rem_set]
+        with state.cfg_lock:
+            state.cfg["bot_aliases"] = kept
+        _persist_and_sync()
+        shown = "、".join(f"`{a}`" for a in kept) if kept else "（空）"
+        return True, f"✅ 已更新自定义别名：{shown}。", "别名已更新"
+
+    return (
+        True,
+        "用法：`/botnames` · `/botnames set 名字1 名字2` · `/botnames add 名字` · `/botnames del 名字` · `/botnames on|off` · `/botnames always|smart`。",
+        "参数提示",
+    )
+
+
 def _init_host_client() -> None:
     state.cfg = state.load_config()
     state.api_client = (
@@ -403,7 +541,16 @@ def main(argv: list[str] | None = None) -> int:
     p_per.add_argument("mode", nargs="?", default="get", choices=("get", "set", "clear"))
     p_per.add_argument("content", nargs="*", help="New persona content (for mode=set)")
 
+    p_bn = sub.add_parser("botnames", help="View or update bot group wake names (aliases)")
+    p_bn.add_argument("args", nargs="*", help="[set|add|del|clear|on|off|always|smart] [names...]")
+
     args = parser.parse_args(argv)
+    if args.action == "botnames":
+        state.cfg = state.load_config()
+        ok, txt, _ = format_botnames_command(" ".join(args.args).strip())
+        print(txt)
+        return 0 if ok else 1
+
     if args.action == "persona":
         if args.mode == "get":
             _, txt, _ = format_persona_command(None, "", allow_host_cli=True)

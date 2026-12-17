@@ -105,6 +105,12 @@ def handle_admin_command(
         _, reply_txt, title_txt = feishu_ctl.format_persona_command(ctx, body)
         return True, reply_txt, title_txt
 
+    if cmd == "/botnames":
+        split2 = raw_text.split(None, 1)
+        body = split2[1].strip() if len(split2) >= 2 else ""
+        _, reply_txt, title_txt = feishu_ctl.format_botnames_command(body)
+        return True, reply_txt, title_txt
+
     if cmd == "/plugins":
         loaded = plugin_manager.list_plugins()
         errors = plugin_manager.get_load_errors()
@@ -690,7 +696,7 @@ def handle_builtin_command(
         msg = (
             f"**GravBox（{active_backend.display_name}）管理员模式 · 可用方式**\n"
             "- **直接发自然语言 / 图片 / 图文 / 文件**：支持连续上下文、图片识别、附件分析与回传（自动只读同步你所在群的公共记忆）\n"
-            "- **`/persona [内容|clear]`**：查看/更新机器人共享公开人设（`PERSONA.md`，群聊下一秒实时同步，私密 `MEMORY.md` 永不进群）\n"
+            "- **`/persona [内容|clear]`** · **`/botnames [set|add|del|on|off]`**：管理共享公开人设 `PERSONA.md` 与群聊免 `@` 叫名触发别名\n"
             "- **`/profile [内容|clear]`** · **`/sharememory [on|off]`**：设置管理员跨群公开画像（私密 `MEMORY.md` 永不进群）\n"
             "- **`/groups` · `/members <群>` · `/invite <群> <人或机器人>` · `/history <群> [条数]`**：内置飞书群管（查群、查成员、拉人/拉机器人进群、读含外部机器人的真实群历史）\n"
             "- **`/model [编号|模型|default]`**：查看或自由切换当前模型（`/setmodel` 可给他人设置）\n"

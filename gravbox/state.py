@@ -119,6 +119,7 @@ OWNER_ONLY_CMDS: set[str] = {
     "/invite",
     "/history",
     "/persona",
+    "/botnames",
 }
 
 READ_REACTION_CANDIDATES = ("Typing", "OnIt", "Get", "OK", "THUMBSUP")
@@ -140,6 +141,7 @@ LOCK_FREE_CMDS = {
     "/invite",
     "/history",
     "/persona",
+    "/botnames",
     "/sharememory",
     "/profile",
     "/bots",
@@ -425,6 +427,74 @@ def is_owner_group_unsandboxed_enabled(chat_id: str = "") -> bool:
     if allow_groups and chat_id:
         return chat_id in allow_groups
     return True
+
+
+_ASCII_WORD_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
+
+
+def is_bot_name_trigger_enabled() -> bool:
+    """Return True if unmentioned group messages containing this bot's name/alias should wake it."""
+    with cfg_lock:
+        return bool(cfg.get("bot_name_trigger_enabled", True))
+
+
+def get_bot_name_trigger_mode() -> str:
+    """Return 'always' (default) or 'smart' (LLM may emit [[NO_REPLY]]) for name-triggered group messages."""
+    with cfg_lock:
+        raw = str(cfg.get("bot_name_trigger_mode") or "always").strip().lower()
+    return "smart" if raw == "smart" else "always"
+
+
+def get_bot_aliases() -> list[str]:
+    """Return configured custom wake aliases (`bot_aliases`) with length >= 2, deduplicated."""
+    with cfg_lock:
+        raw = cfg.get("bot_aliases") or []
+    if isinstance(raw, str):
+        raw = re.split(r"[,，\s]+", raw)
+    out: list[str] = []
+    seen_low: set[str] = set()
+    for item in raw:
+        s = str(item or "").strip()
+        if len(s) < 2 or len(s) > 32:
+            continue
+        low = s.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            out.append(s)
+    return out
+
+
+def get_bot_wake_names() -> list[str]:
+    """Return all active wake names for this bot: configured `bot_aliases` + Feishu `bot_name`."""
+    names = get_bot_aliases()
+    seen_low = {n.lower() for n in names}
+    bn = (bot_name or "").strip()
+    if len(bn) >= 2 and bn.lower() not in seen_low:
+        names.append(bn)
+    return names
+
+
+def match_wake_name(text: str, names: list[str]) -> str | None:
+    """
+    Match any bot wake name/alias in `text` (case-insensitive).
+    Enforces ASCII word boundaries on leading/trailing ASCII identifier edges so e.g. `agy`
+    never false-triggers inside `strategy`, while matching `找agy聊聊` and CJK names naturally.
+    """
+    s = (text or "").strip()
+    if not s or not names or s.startswith("/"):
+        return None
+    candidates = sorted(
+        {str(n or "").strip() for n in names if len(str(n or "").strip()) >= 2},
+        key=len,
+        reverse=True,
+    )
+    for alias in candidates:
+        esc = re.escape(alias)
+        prefix = r"(?<![A-Za-z0-9_])" if _ASCII_WORD_CHAR_RE.match(alias[0]) else ""
+        suffix = r"(?![A-Za-z0-9_])" if _ASCII_WORD_CHAR_RE.match(alias[-1]) else ""
+        if re.search(f"{prefix}{esc}{suffix}", s, flags=re.IGNORECASE):
+            return alias
+    return None
 
 
 def is_owner_user(open_id: str, chat_type: str = "p2p") -> bool:

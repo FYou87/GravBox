@@ -41,6 +41,7 @@ CORE_RESERVED_COMMANDS: frozenset[str] = frozenset(
         "/invite",
         "/history",
         "/persona",
+        "/botnames",
         "/sharememory",
         "/profile",
         "/bots",

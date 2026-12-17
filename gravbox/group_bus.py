@@ -20,6 +20,7 @@ Capabilities:
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -151,6 +152,7 @@ class GroupBus:
                 backend TEXT NOT NULL,
                 bot_open_id TEXT NOT NULL DEFAULT '',
                 bot_app_id TEXT NOT NULL DEFAULT '',
+                bot_aliases TEXT NOT NULL DEFAULT '[]',
                 last_seen REAL NOT NULL
             );
 
@@ -217,6 +219,8 @@ class GroupBus:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(bus_bots)").fetchall()}
         if "bot_app_id" not in cols:
             conn.execute("ALTER TABLE bus_bots ADD COLUMN bot_app_id TEXT NOT NULL DEFAULT ''")
+        if "bot_aliases" not in cols:
+            conn.execute("ALTER TABLE bus_bots ADD COLUMN bot_aliases TEXT NOT NULL DEFAULT '[]'")
         hcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(bus_handoffs)").fetchall()}
         if "mode" not in hcols:
             conn.execute("ALTER TABLE bus_handoffs ADD COLUMN mode TEXT NOT NULL DEFAULT 'handoff'")
@@ -231,27 +235,30 @@ class GroupBus:
         backend_name: str,
         bot_open_id: str = "",
         bot_app_id: str = "",
+        bot_aliases: list[str] | None = None,
     ) -> None:
         if not self.is_enabled():
             return
         handle = self.get_bot_handle()
         now = time.time()
+        aliases_json = json.dumps(bot_aliases, ensure_ascii=False) if bot_aliases is not None else ""
         with self._lock:
             try:
                 conn = self._connect()
                 try:
                     conn.execute(
                         """
-                        INSERT INTO bus_bots(bot_handle, bot_name, backend, bot_open_id, bot_app_id, last_seen)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        INSERT INTO bus_bots(bot_handle, bot_name, backend, bot_open_id, bot_app_id, bot_aliases, last_seen)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(bot_handle) DO UPDATE SET
                             bot_name=excluded.bot_name,
                             backend=excluded.backend,
                             bot_open_id=CASE WHEN excluded.bot_open_id != '' THEN excluded.bot_open_id ELSE bus_bots.bot_open_id END,
                             bot_app_id=CASE WHEN excluded.bot_app_id != '' THEN excluded.bot_app_id ELSE bus_bots.bot_app_id END,
+                            bot_aliases=CASE WHEN excluded.bot_aliases != '' THEN excluded.bot_aliases ELSE bus_bots.bot_aliases END,
                             last_seen=excluded.last_seen
                         """,
-                        (handle, bot_name or handle, backend_name, bot_open_id or "", bot_app_id or "", now),
+                        (handle, bot_name or handle, backend_name, bot_open_id or "", bot_app_id or "", aliases_json or "[]", now),
                     )
                 finally:
                     conn.close()
@@ -267,7 +274,7 @@ class GroupBus:
                 conn = self._connect()
                 try:
                     rows = conn.execute(
-                        "SELECT bot_handle, bot_name, backend, bot_open_id, bot_app_id, last_seen "
+                        "SELECT bot_handle, bot_name, backend, bot_open_id, bot_app_id, bot_aliases, last_seen "
                         "FROM bus_bots WHERE last_seen >= ? ORDER BY bot_handle ASC",
                         (cutoff,),
                     ).fetchall()
@@ -276,6 +283,40 @@ class GroupBus:
                     conn.close()
             except Exception:
                 return []
+
+    def matches_other_bot_name_in_chat(
+        self,
+        chat_id: str,
+        text: str,
+        exclude_handle: str = "",
+    ) -> str | None:
+        """
+        Return the handle of another online sibling bot in `chat_id` if `text` explicitly calls
+        one of that peer bot's display names or configured wake aliases (prevents free/smart hijack).
+        """
+        if not text or not chat_id or not self.is_enabled():
+            return None
+        self_h = (exclude_handle or self.get_bot_handle()).strip().lower()
+        peers = self.list_online_bots_in_chat(chat_id)
+        for p in peers:
+            ph = str(p.get("bot_handle") or "").strip().lower()
+            if not ph or ph == self_h:
+                continue
+            names: list[str] = []
+            raw_aliases = p.get("bot_aliases")
+            if isinstance(raw_aliases, str) and raw_aliases.strip():
+                try:
+                    parsed = json.loads(raw_aliases)
+                    if isinstance(parsed, list):
+                        names.extend(str(x).strip() for x in parsed if str(x).strip())
+                except Exception:
+                    pass
+            p_name = str(p.get("bot_name") or "").strip()
+            if p_name:
+                names.append(p_name)
+            if state.match_wake_name(text, names):
+                return ph
+        return None
 
     def sync_bot_groups(self, chat_ids: list[str], bot_handle: str | None = None, replace: bool = False) -> None:
         """Record which Feishu group `chat_id`s this bot belongs to on the shared bus."""

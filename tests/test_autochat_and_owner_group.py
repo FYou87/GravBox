@@ -351,6 +351,104 @@ class AutochatAndOwnerGroupTests(unittest.TestCase):
         self.assertIsNone(group_bus.claim_next_handoff("zcode"))
         self.assertEqual(group_bus.cancel_group_banter("oc_grp_party"), 1)
 
+    def test_group_wake_name_multi_aliases_word_boundary_anti_hijack_and_botnames_cmd(self) -> None:
+        # 1. Pure matching rules: CJK + ASCII word boundary + mixed script + slash immunity
+        names = ["小星", "Star娘", "agy", "StarBot"]
+        self.assertEqual(state.match_wake_name("小星在干嘛呢", names), "小星")
+        self.assertEqual(state.match_wake_name("叫一下agy来看看", names), "agy")
+        self.assertEqual(state.match_wake_name("hello STARBOT!", names), "StarBot")
+        self.assertEqual(state.match_wake_name("呼唤Star娘出来", names), "Star娘")
+        # Must NOT false-trigger inside English words or slash commands
+        self.assertIsNone(state.match_wake_name("our strategy is solid", names))
+        self.assertIsNone(state.match_wake_name("abcStar娘测试", names))
+        self.assertIsNone(state.match_wake_name("/agy status", names))
+
+        # 2. /botnames Owner-only RBAC + set/add/del/mode/off + bus sync
+        _, ctx_boss_dm = workspace.build_request_context("oc_p2p_boss", "p2p", "ou_boss_111111")
+        _, ctx_guest_dm = workspace.build_request_context("oc_p2p_g", "p2p", "ou_guest_1")
+        _, ctx_grp = workspace.build_request_context("oc_grp_wake", "group", "ou_boss_111111")
+        assert ctx_boss_dm and ctx_guest_dm and ctx_grp
+
+        for blocked_ctx in (ctx_guest_dm, ctx_grp):
+            hb, rb, _ = commands.handle_builtin_command(blocked_ctx, "/botnames set 黑客")
+            self.assertTrue(hb)
+            self.assertIn("未知指令", rb)
+
+        h_set, r_set, _ = commands.handle_builtin_command(ctx_boss_dm, "/botnames set 小星 星宝")
+        self.assertTrue(h_set)
+        self.assertIn("小星", r_set)
+        self.assertEqual(state.get_bot_aliases(), ["小星", "星宝"])
+
+        commands.handle_builtin_command(ctx_boss_dm, "/botnames add 星星")
+        self.assertEqual(state.get_bot_aliases(), ["小星", "星宝", "星星"])
+        commands.handle_builtin_command(ctx_boss_dm, "/botnames del 星宝")
+        self.assertEqual(state.get_bot_aliases(), ["小星", "星星"])
+
+        # Register sibling bot @zcode in the SAME group with alias "小蓝"
+        state.cfg["group_bus"]["bot_handle"] = "zcode"
+        group_bus.heartbeat("BlueBot", "zcode", "ou_z", bot_app_id="cli_z", bot_aliases=["小蓝", "BlueBot"])
+        group_bus.sync_bot_groups(["oc_grp_wake"], bot_handle="zcode", replace=True)
+        state.cfg["group_bus"]["bot_handle"] = "agy"
+        group_bus.heartbeat("AdminBot", "agy", "ou_bot_agy_000", bot_app_id="cli_agy_001", bot_aliases=state.get_bot_wake_names())
+        group_bus.sync_bot_groups(["oc_grp_wake"], bot_handle="agy", replace=True)
+
+        # Helper to construct a fake Feishu group text event
+        def _fake_ev(mid: str, text: str, mentions=None):
+            return types.SimpleNamespace(
+                event=types.SimpleNamespace(
+                    sender=types.SimpleNamespace(sender_id=types.SimpleNamespace(open_id="ou_boss_111111")),
+                    message=types.SimpleNamespace(
+                        message_id=mid,
+                        chat_id="oc_grp_wake",
+                        chat_type="group",
+                        message_type="text",
+                        content=json.dumps({"text": text}, ensure_ascii=False),
+                        parent_id="",
+                        mentions=mentions or [],
+                    ),
+                )
+            )
+
+        submitted: list = []
+        state.cfg["message_coalesce"] = {"enabled": True}
+
+        with mock.patch.object(app.message_coalescer, "submit", side_effect=lambda qm, **kw: submitted.append(qm)), mock.patch.object(
+            app, "_record_passive_group_msg"
+        ):
+            # A. Group is in default `at` mode; calling alias "星星" without @ triggers @agy!
+            app.on_message_receive(_fake_ev("om_w1", "星星帮我看下这段话"))
+            self.assertEqual(len(submitted), 1)
+            self.assertTrue(submitted[0].is_explicit_mention)
+            self.assertFalse(submitted[0].smart_passive)
+
+            # B. Explicit @mention of someone ELSE containing our alias MUST NOT hijack!
+            other_m = types.SimpleNamespace(key="@_user_1", id=types.SimpleNamespace(open_id="ou_someone_else"), name="张三")
+            app.on_message_receive(_fake_ev("om_w2", "@_user_1 你去问问星星", mentions=[other_m]))
+            self.assertEqual(len(submitted), 1)
+
+            # C. Even if @agy owns `/groupmode free`, calling sibling bot alias "小蓝" MUST NOT be hijacked by @agy!
+            state.set_group_reply_mode("oc_grp_wake", "free")
+            group_bus.set_group_free_owner("oc_grp_wake", "agy", "free")
+            app.on_message_receive(_fake_ev("om_w3", "小蓝你来写个单测"))
+            self.assertEqual(len(submitted), 1)
+
+            # D. Calling BOTH "小星" and "小蓝" triggers @agy (and would also trigger @zcode on its own process!)
+            app.on_message_receive(_fake_ev("om_w4", "小星和小蓝你们俩怎么看"))
+            self.assertEqual(len(submitted), 2)
+
+            # E. Switching to `/botnames smart` sets smart_passive=True on name-triggered turns
+            commands.handle_builtin_command(ctx_boss_dm, "/botnames smart")
+            app.on_message_receive(_fake_ev("om_w5", "刚才小星说得有道理"))
+            self.assertEqual(len(submitted), 3)
+            self.assertTrue(submitted[2].smart_passive)
+
+            # F. Turning `/botnames off` stops name triggering (with group back in `at` mode)
+            state.set_group_reply_mode("oc_grp_wake", "at")
+            group_bus.set_group_free_owner("oc_grp_wake", "", "at")
+            commands.handle_builtin_command(ctx_boss_dm, "/botnames off")
+            app.on_message_receive(_fake_ev("om_w6", "小星在吗"))
+            self.assertEqual(len(submitted), 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

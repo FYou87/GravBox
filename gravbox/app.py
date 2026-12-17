@@ -623,6 +623,7 @@ def _group_bus_loop() -> None:
                         guest_b.name,
                         state.bot_open_id,
                         bot_app_id=self_aid,
+                        bot_aliases=state.get_bot_wake_names(),
                     )
                     last_hb = now
                 if (now - last_grp_sync) >= 300.0:
@@ -939,26 +940,47 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
                     if not group_bus.claim_group_message(chat_id, f"cmd_pub_{msg_id}"):
                         return
             elif not explicitly_for_bot:
-                free_mode = (
-                    _resolve_non_mention_group_mode(chat_id)
-                    if (not has_mentions and (text or image_keys or file_items))
-                    else ""
+                matched_wake_name = (
+                    state.match_wake_name(text, state.get_bot_wake_names())
+                    if (not has_mentions and text and state.is_bot_name_trigger_enabled())
+                    else None
                 )
-                if free_mode in ("free", "smart") and group_bus.claim_group_message(chat_id, msg_id):
-                    smart_passive = free_mode == "smart"
-                    is_explicit_mention = False
+                if matched_wake_name:
+                    smart_passive = state.get_bot_name_trigger_mode() == "smart"
+                    is_explicit_mention = True
+                    state.log.info(
+                        "Name-triggered group msg chat=%s matched=%r msg=%s",
+                        chat_id[:10],
+                        matched_wake_name,
+                        msg_id[:12],
+                    )
                 else:
-                    # Passively record human discussion into local Group Bus timeline for future @mentions
-                    passive_txt = feishu_io.strip_bot_mentions(text, msg.mentions) if (text and msg.mentions) else text
-                    if passive_txt:
-                        t_rec = threading.Thread(
-                            target=_record_passive_group_msg,
-                            args=(chat_id, sender_open_id, msg_id, passive_txt, parent_id),
-                            daemon=True,
-                        )
-                        t_rec.start()
-                    state.log.debug("Recorded passive group msg chat=%s msg=%s", chat_id[:10], msg_id[:12])
-                    return
+                    # Do NOT hijack via free/smart mode if the message calls another sibling bot by name!
+                    other_named_bot = (
+                        group_bus.matches_other_bot_name_in_chat(chat_id, text, exclude_handle=group_bus.get_bot_handle())
+                        if (not has_mentions and text)
+                        else None
+                    )
+                    free_mode = (
+                        _resolve_non_mention_group_mode(chat_id)
+                        if (not has_mentions and not other_named_bot and (text or image_keys or file_items))
+                        else ""
+                    )
+                    if free_mode in ("free", "smart") and group_bus.claim_group_message(chat_id, msg_id):
+                        smart_passive = free_mode == "smart"
+                        is_explicit_mention = False
+                    else:
+                        # Passively record human discussion into local Group Bus timeline for future @mentions
+                        passive_txt = feishu_io.strip_bot_mentions(text, msg.mentions) if (text and msg.mentions) else text
+                        if passive_txt:
+                            t_rec = threading.Thread(
+                                target=_record_passive_group_msg,
+                                args=(chat_id, sender_open_id, msg_id, passive_txt, parent_id),
+                                daemon=True,
+                            )
+                            t_rec.start()
+                        state.log.debug("Recorded passive group msg chat=%s msg=%s", chat_id[:10], msg_id[:12])
+                        return
 
         if text and msg.mentions:
             text = feishu_io.strip_bot_mentions(text, msg.mentions)
@@ -1042,6 +1064,7 @@ def main() -> None:
             guest_backend.name,
             state.bot_open_id,
             bot_app_id=app_id,
+            bot_aliases=state.get_bot_wake_names(),
         )
         _sync_own_bot_groups()
         bus_t = threading.Thread(target=_group_bus_loop, daemon=True)
