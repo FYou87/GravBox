@@ -13,6 +13,7 @@ import lark_oapi as lark
 from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
 
 from . import backends, commands, feishu_io, memory_bridge, models, sandbox, state, subagents, workspace
+from .coalescer import MAX_MERGED_FILES, MAX_MERGED_IMAGES, MergedBatch, QueuedMessage, message_coalescer
 from .group_bus import extract_handoff_requests, group_bus
 from .plugins import plugin_manager
 
@@ -185,24 +186,30 @@ def _process_message_locked(
     parent_id: str = "",
     handoff_meta: dict[str, Any] | None = None,
     smart_passive: bool = False,
+    image_sources: list[tuple[str, str]] | None = None,
+    file_sources: list[tuple[str, str, str]] | None = None,
 ) -> bool:
     eff_api = api or commands.build_plugin_api()
     plugin_manager.ensure_loaded(api=eff_api)
 
     chown_guest = not ctx.is_owner_p2p
+    eff_img_sources = image_sources if image_sources is not None else [(msg_id, ik) for ik in (image_keys or [])]
     img_paths: list[str] = []
     img_errs: list[str] = []
-    for ik in (image_keys or [])[:4]:
-        path, err = feishu_io.download_message_image(msg_id, ik, ctx.inbox_dir, chown_guest=chown_guest)
+    for src_mid, ik in eff_img_sources[:MAX_MERGED_IMAGES]:
+        path, err = feishu_io.download_message_image(src_mid or msg_id, ik, ctx.inbox_dir, chown_guest=chown_guest)
         if path:
             img_paths.append(path)
         else:
             img_errs.append(f"图片({ik[-8:]}): {err}")
 
+    eff_file_sources = (
+        file_sources if file_sources is not None else [(msg_id, fk, fn) for fk, fn in (file_items or [])]
+    )
     rx_file_paths: list[str] = []
     file_errs: list[str] = []
-    for fk, fname in (file_items or [])[:2]:
-        path, err = feishu_io.download_message_file(msg_id, fk, ctx.inbox_dir, fname, chown_guest=chown_guest)
+    for src_mid, fk, fname in eff_file_sources[:MAX_MERGED_FILES]:
+        path, err = feishu_io.download_message_file(src_mid or msg_id, fk, ctx.inbox_dir, fname, chown_guest=chown_guest)
         if path:
             rx_file_paths.append(path)
         else:
@@ -210,7 +217,7 @@ def _process_message_locked(
             file_errs.append(f"文件({label}): {err}")
 
     media_errs = img_errs + file_errs
-    has_requested_media = bool(image_keys or file_items)
+    has_requested_media = bool(eff_img_sources or eff_file_sources)
     has_downloaded_media = bool(img_paths or rx_file_paths)
 
     if has_requested_media and not has_downloaded_media and not text:
@@ -569,6 +576,127 @@ def _record_passive_group_msg(
         pass
 
 
+_COALESCE_BYPASS_WORDS = {"帮助", "新对话", "重置对话"}
+
+
+def _should_bypass_coalesce(text: str, image_keys: list[str], file_items: list[tuple[str, str]]) -> bool:
+    """Slash commands and built-in control phrases execute immediately (0ms debounce)."""
+    if image_keys or file_items:
+        return False
+    s = (text or "").strip()
+    if not s:
+        return False
+    first = s.split()[0].lower()
+    return first.startswith("/") or first in _COALESCE_BYPASS_WORDS
+
+
+def _clear_reactions_quiet(reactions: list[tuple[str, str]]) -> None:
+    for mid, rid in reactions:
+        if mid and rid:
+            feishu_io.delete_reaction(mid, rid)
+
+
+def _attach_early_typing(chat_id: str, chat_type: str, sender_open_id: str, msg_id: str) -> str | None:
+    """Attach an immediate Typing reaction during debounce ONLY if the user/group is not blocked."""
+    try:
+        with state.acl_lock:
+            acl = state.load_acl()
+            u = (acl.get("users") or {}).get(sender_open_id)
+            g = (acl.get("groups") or {}).get(chat_id)
+            if (
+                isinstance(u, dict)
+                and u.get("blocked")
+                and not state.is_owner_user(sender_open_id, chat_type=chat_type)
+            ):
+                return None
+            if chat_type == "group" and isinstance(g, dict) and g.get("blocked"):
+                return None
+        return feishu_io.add_reaction(msg_id, "Typing", fallbacks=state.READ_REACTION_CANDIDATES[1:])
+    except Exception:
+        return None
+
+
+def _run_coalesced_batch(
+    chat_id: str,
+    chat_type: str,
+    sender_open_id: str,
+    pop_batch,
+) -> None:
+    """
+    Acquire `session_lock`, then atomically drain all buffered consecutive messages from this
+    `(chat_id, sender_open_id)` bucket (capturing both debounce bursts and busy-queue arrivals)
+    and process them as ONE unified agent turn.
+    """
+    batch: MergedBatch | None = None
+    reactions: list[tuple[str, str]] = []
+    ok = False
+    try:
+        allowed, ctx = workspace.build_request_context(chat_id, chat_type, sender_open_id)
+        if not allowed or not ctx:
+            dropped = pop_batch()
+            if dropped:
+                _clear_reactions_quiet(dropped.reactions)
+            state.log.warning(
+                "Blocked coalesced batch sender=%s chat=%s type=%s",
+                sender_open_id[:10],
+                chat_id[:10],
+                chat_type,
+            )
+            return
+
+        lock = state.get_session_lock(ctx.session_key)
+        with lock:
+            batch = pop_batch()
+            if batch is None:
+                return
+            reactions = list(batch.reactions)
+            # If early Typing wasn't attached (e.g. upgraded from smart_passive -> explicit @), attach now
+            if not batch.smart_passive and not reactions:
+                rid = feishu_io.add_reaction(batch.msg_id, "Typing", fallbacks=state.READ_REACTION_CANDIDATES[1:])
+                if rid:
+                    reactions.append((batch.msg_id, rid))
+            if batch.count > 1:
+                state.log.info(
+                    "Coalesced %d consecutive msgs chat=%s sender=%s text_len=%d imgs=%d files=%d",
+                    batch.count,
+                    chat_id[:10],
+                    state.short_id(sender_open_id),
+                    len(batch.text),
+                    len(batch.image_sources),
+                    len(batch.file_sources),
+                )
+            api = commands.build_plugin_api()
+            ok = _process_message_locked(
+                ctx,
+                batch.msg_id,
+                batch.text,
+                batch.image_keys,
+                batch.file_items,
+                api=api,
+                parent_id=batch.parent_id,
+                smart_passive=batch.smart_passive,
+                image_sources=batch.image_sources,
+                file_sources=batch.file_sources,
+            )
+    except Exception as exc:
+        state.log.exception(
+            "run_coalesced_batch error chat=%s sender=%s",
+            chat_id[:10],
+            sender_open_id[:10],
+        )
+        if batch is not None:
+            is_owner_p2p = (chat_type == "p2p") and state.is_owner_user(sender_open_id, chat_type="p2p")
+            err_txt = f"⚠️ 处理消息时发生异常：`{exc}`" if is_owner_p2p else "⚠️ 处理消息时发生异常，请稍后重试。"
+            try:
+                feishu_io.send_reply(chat_id, batch.msg_id, err_txt, title="执行异常", template="orange")
+            except Exception:
+                state.log.exception("failed to send coalesced error notice")
+    finally:
+        _clear_reactions_quiet(reactions)
+        if ok and batch is not None and not batch.smart_passive:
+            feishu_io.add_reaction(batch.msg_id, "DONE", fallbacks=state.DONE_REACTION_CANDIDATES[1:])
+
+
 def _dispatch_worker(
     chat_id: str,
     chat_type: str,
@@ -727,6 +855,35 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
         if not text and not image_keys and not file_items:
             return
 
+        if message_coalescer.is_enabled() and not _should_bypass_coalesce(text, image_keys, file_items):
+            message_coalescer.submit(
+                QueuedMessage(
+                    chat_id=chat_id,
+                    chat_type=chat_type,
+                    sender_open_id=sender_open_id,
+                    msg_id=msg_id,
+                    text=text,
+                    image_keys=image_keys,
+                    file_items=file_items,
+                    parent_id=parent_id,
+                    smart_passive=smart_passive,
+                ),
+                run_batch=_run_coalesced_batch,
+                on_attach_typing=_attach_early_typing,
+                on_clear_reaction=feishu_io.delete_reaction,
+            )
+            return
+
+        # Instant 0ms path for slash commands (and clean discard of stale fragments on /new or /stop)
+        first_cmd = (text or "").strip().split()[0].lower() if (text or "").strip() else ""
+        discarded_rx: list[tuple[str, str]] = []
+        if first_cmd in ("/new", "/reset", "新对话", "重置对话"):
+            discarded_rx = message_coalescer.discard(chat_id, sender_open_id)
+        elif chat_type == "group" and first_cmd == "/stop":
+            discarded_rx = message_coalescer.discard_chat(chat_id)
+        if discarded_rx:
+            threading.Thread(target=_clear_reactions_quiet, args=(discarded_rx,), daemon=True).start()
+
         t = threading.Thread(
             target=_dispatch_worker,
             args=(chat_id, chat_type, sender_open_id, msg_id, text, image_keys, file_items, "", parent_id, smart_passive),
@@ -740,6 +897,7 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
 def _handle_shutdown(signum, _frame) -> None:
     state.log.info("Received signal %s, stopping active guest sandbox units...", signum)
     _bus_stop_ev.set()
+    _clear_reactions_quiet(message_coalescer.stop())
     sandbox.stop_all_active_guest_units()
     plugin_manager.reset()
     sys.exit(0)

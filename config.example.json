@@ -24,6 +24,13 @@
     "context_messages": 12,
     "context_chars": 2200
   },
+  "message_coalesce": {
+    "enabled": true,
+    "debounce_secs": 1.8,
+    "media_debounce_secs": 2.5,
+    "max_wait_secs": 6.0,
+    "max_messages": 8
+  },
   "plugins": {
     "disabled": [],
     "config": {}

@@ -162,7 +162,7 @@ GravBox/
 - [x] **v1.2**：双向跨群只读记忆桥接（`memory_bridge.py`：发言人记忆带入群聊 + 公共群记忆反哺私聊 + 管理员 `MEMORY.md` 硬隔离 + `/sharememory` & `/profile`）
 - [x] **v1.5**：完整五大官方 CLI 后端（`agy` / `opencode` / `codex` / `claude` / `dsh`）+ 首次部署自由选型向导（`init_deploy.py`）+ Owner/Guest 分离后端 + 单机多实例 `gravbox@.service` + 完整 `docs/DEPLOYMENT.md`
 - [x] **v1.6**：Owner 专属图形化有头浏览器与虚拟桌面控制（Computer Use：`Xvfb` + Chrome CDP + Playwright + `xdotool`/`scrot --grid` + `noVNC` 人工接管，详见 [docs/DESKTOP_BROWSER.md](docs/DESKTOP_BROWSER.md)）
-- [x] **v2.0**：群聊全面增强与多机器人同群协作总线（SQLite WAL 共享群时间线 + 未 `@` 前情捕获 + 引用回复 `parent_id` 还原 + 自动群名 `/groupinfo` `/groupname` + `[[HANDOFF:@bot:...]]` / `/relay` 接棒 + `max_hops` 死循环硬熔断 + `/stop` 急停）
+- [x] **v2.0**：群聊全面增强与多机器人同群协作总线（SQLite WAL 共享群时间线 + 未 `@` 前情捕获 + 引用回复 `parent_id` 还原 + 自动群名 `/groupinfo` `/groupname` + 按群 `/groupmode [at|free|smart]` 免 `@` 模式与防抢答 + `[[HANDOFF:@bot:...]]` / `/relay` 接棒 + `max_hops` 死循环硬熔断 + `/stop` 急停 + 连续消息防抖/排队合并 `message_coalesce`）
 
 ---
 
