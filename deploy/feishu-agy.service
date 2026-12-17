@@ -16,6 +16,8 @@ Environment=GUEST_HOME=/home/agy-guest
 Environment=GUEST_MEMORY_MAX=2048M
 Environment=GUEST_CPU_QUOTA=150%
 Environment=GUEST_TASKS_MAX=256
+# Hide headless root/user D-Bus sockets so CLI backends (e.g. agy) consistently use file-based OAuth storage
+InaccessiblePaths=-/run/user
 # Optional: load extra overrides from /opt/feishu-agy/.env if present
 EnvironmentFile=-/opt/feishu-agy/.env
 ExecStart=/opt/feishu-agy/venv/bin/python /opt/feishu-agy/bot.py

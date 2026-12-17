@@ -15,6 +15,8 @@ Environment=GUEST_MEMORY_MAX=2048M
 Environment=GUEST_CPU_QUOTA=150%
 Environment=GUEST_TASKS_MAX=256
 Environment=PYTHONUNBUFFERED=1
+# Hide headless root/user D-Bus sockets so CLI backends (e.g. agy) consistently use file-based OAuth storage
+InaccessiblePaths=-/run/user
 # Optional per-instance overrides (e.g. GRAVBOX_BACKEND=codex, OPENAI_API_KEY=..., etc.)
 EnvironmentFile=-/opt/gravbox-%i/.env
 ExecStart=/opt/gravbox-%i/venv/bin/python /opt/gravbox-%i/bot.py
