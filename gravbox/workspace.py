@@ -245,6 +245,8 @@ def build_request_context(
     chat_type: str,
     open_id: str,
     force_sandboxed: bool = False,
+    skip_user_acl: bool = False,
+    override_sender_label: str = "",
 ) -> tuple[bool, state.RequestContext | None]:
     """
     Build routing & security context for an incoming Feishu message.
@@ -263,7 +265,7 @@ def build_request_context(
         state.log.warning("Ignored unsupported chat_type=%r chat=%s", chat_type, chat_id[:10])
         return False, None
 
-    owner_flag = state.is_owner_user(open_id, chat_type=ctype)
+    owner_flag = False if skip_user_acl else state.is_owner_user(open_id, chat_type=ctype)
     is_owner_p2p = (ctype == "p2p") and owner_flag
     group_unsandboxed = (
         ctype == "group"
@@ -314,15 +316,25 @@ def build_request_context(
             img_roots = (ws_root,)
             file_roots = (ws_root,)
 
-    allowed, sender_label = resolve_and_record_acl(
-        open_id=open_id,
-        chat_id=chat_id,
-        chat_type=ctype,
-        is_owner=owner_flag,
-        workspace_dir=workspace_dir,
-    )
-    if not allowed:
-        return False, None
+    if skip_user_acl and ctype == "group":
+        # Cross-bot handoff/banter: check group blocklist ONLY without polluting users_acl.json
+        # with another Feishu app's app-scoped open_id!
+        with state.acl_lock:
+            acl = state.load_acl()
+            g = (acl.get("groups") or {}).get(chat_id)
+            if isinstance(g, dict) and g.get("blocked"):
+                return False, None
+        sender_label = (override_sender_label or "").strip() or f"用户_{state.short_id(open_id)}"
+    else:
+        allowed, sender_label = resolve_and_record_acl(
+            open_id=open_id,
+            chat_id=chat_id,
+            chat_type=ctype,
+            is_owner=owner_flag,
+            workspace_dir=workspace_dir,
+        )
+        if not allowed:
+            return False, None
 
     if not is_owner_p2p:
         ensure_isolated_workspace(workspace_dir, is_group=(ctype == "group"))

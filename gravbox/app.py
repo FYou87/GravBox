@@ -569,11 +569,20 @@ def _execute_bus_handoff(handoff: dict[str, Any]) -> None:
     hid = str(handoff.get("handoff_id") or "")
     chat_id = str(handoff.get("chat_id") or "")
     origin_sender_id = str(handoff.get("origin_sender_id") or "ou_bus_relay")
+    origin_sender_name = str(handoff.get("origin_sender_name") or "群成员")
     prompt = str(handoff.get("prompt") or "")
     ok = False
     try:
-        # CRITICAL: Bot-to-bot handoffs and autochat ALWAYS execute inside low-privilege sandbox!
-        allowed, ctx = workspace.build_request_context(chat_id, "group", origin_sender_id, force_sandboxed=True)
+        # CRITICAL: Bot-to-bot handoffs and autochat ALWAYS execute inside low-privilege sandbox,
+        # and skip_user_acl=True prevents foreign Feishu app open_ids from polluting users_acl.json!
+        allowed, ctx = workspace.build_request_context(
+            chat_id,
+            "group",
+            origin_sender_id,
+            force_sandboxed=True,
+            skip_user_acl=True,
+            override_sender_label=origin_sender_name,
+        )
         if not allowed or not ctx:
             state.log.warning("Group Bus handoff #%s skipped: blocked chat/sender", hid)
             return
@@ -863,15 +872,29 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
             return
 
         sender_open_id = ""
-        if ev.sender and ev.sender.sender_id:
-            sender_open_id = ev.sender.sender_id.open_id or ""
+        sender_type = ""
+        if ev.sender:
+            sender_type = str(getattr(ev.sender, "sender_type", "") or "").strip().lower()
+            if ev.sender.sender_id:
+                sender_open_id = ev.sender.sender_id.open_id or ""
+        # CRITICAL ANTI-LOOP GUARD: Ignore bot/app/system messages delivered via Feishu WS!
+        # Sibling bots collaborate strictly via `group_bus` (with round caps & /stop circuit breaker),
+        # and external bots are already read safely via `im.v1.message.list` timeline backfill.
+        if sender_type and sender_type != "user":
+            state.log.debug("Ignored non-user Feishu WS event sender_type=%r msg=%s", sender_type, msg_id[:12])
+            return
         if not sender_open_id:
+            return
+        if state.bot_open_id and sender_open_id == state.bot_open_id:
             return
 
         chat_id = msg.chat_id or ""
         chat_type = (getattr(msg, "chat_type", None) or "").strip().lower()
         if not chat_id or chat_type not in ("p2p", "group"):
             state.log.warning("Ignored message with invalid chat_id/chat_type=%r", chat_type)
+            return
+        if chat_type == "group" and group_bus.is_recorded_bot_message(chat_id, msg_id):
+            state.log.debug("Ignored already-recorded bot msg on group_bus chat=%s msg=%s", chat_id[:10], msg_id[:12])
             return
 
         parent_id = str(getattr(msg, "parent_id", "") or "").strip()
@@ -1070,12 +1093,20 @@ def main() -> None:
         bus_t = threading.Thread(target=_group_bus_loop, daemon=True)
         bus_t.start()
 
-    event_handler = (
+    ev_builder = (
         lark.EventDispatcherHandler.builder("", "")
         .register_p2_im_message_receive_v1(on_message_receive)
         .register_p2_im_message_message_read_v1(lambda _d: None)
-        .build()
     )
+    if hasattr(ev_builder, "register_p2_im_chat_member_bot_added_v1"):
+        ev_builder = ev_builder.register_p2_im_chat_member_bot_added_v1(
+            lambda _d: threading.Thread(target=_sync_own_bot_groups, daemon=True).start()
+        )
+    if hasattr(ev_builder, "register_p2_im_chat_member_bot_deleted_v1"):
+        ev_builder = ev_builder.register_p2_im_chat_member_bot_deleted_v1(
+            lambda _d: threading.Thread(target=_sync_own_bot_groups, daemon=True).start()
+        )
+    event_handler = ev_builder.build()
 
     ws_client = lark.ws.Client(
         app_id,

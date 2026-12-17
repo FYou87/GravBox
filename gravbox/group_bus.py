@@ -570,6 +570,11 @@ class GroupBus:
             except Exception:
                 return None
 
+    def is_recorded_bot_message(self, chat_id: str, msg_id: str) -> bool:
+        """Return True if `msg_id` was already written into `group_bus` as a bot message."""
+        row = self.get_message_by_id(chat_id, msg_id)
+        return bool(row and str(row.get("sender_kind") or "").lower() == "bot")
+
     def get_recent_messages(
         self,
         chat_id: str,

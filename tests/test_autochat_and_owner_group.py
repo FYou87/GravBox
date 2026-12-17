@@ -449,6 +449,44 @@ class AutochatAndOwnerGroupTests(unittest.TestCase):
             app.on_message_receive(_fake_ev("om_w6", "小星在吗"))
             self.assertEqual(len(submitted), 3)
 
+            # G. Anti-loop regression: bot-sent Feishu WS events (`sender_type='app'` OR recorded in group_bus as bot)
+            # MUST NEVER trigger wake-name replies (prevents double replies during /discuss & /autochat)!
+            commands.handle_builtin_command(ctx_boss_dm, "/botnames on")
+            ev_app_bot = _fake_ev("om_w_app_1", "小星你刚说的不对")
+            ev_app_bot.event.sender.sender_type = "app"
+            ev_app_bot.event.sender.sender_id.open_id = "ou_other_bot_08fb7f"
+            app.on_message_receive(ev_app_bot)
+            self.assertEqual(len(submitted), 3)
+
+            group_bus.record_message(
+                "oc_grp_wake", "om_w_bus_bot_2", "ou_z", "BlueBot", "小星你怎么看", sender_kind="bot", bot_handle="zcode"
+            )
+            ev_bus_bot = _fake_ev("om_w_bus_bot_2", "小星你怎么看")
+            ev_bus_bot.event.sender.sender_id.open_id = "ou_other_bot_58e89c"
+            app.on_message_receive(ev_bus_bot)
+            self.assertEqual(len(submitted), 3)
+
+        # H. Cross-bot handoff MUST NOT pollute this bot's users_acl.json with foreign app open_ids!
+        foreign_handoff = {
+            "handoff_id": "hf_foreign_1",
+            "chat_id": "oc_grp_wake",
+            "from_bot": "opencode",
+            "to_bot": "agy",
+            "origin_sender_id": "ou_foreign_app_1dde75",
+            "origin_sender_name": "BossLabel",
+            "root_msg_id": "om_root_f",
+            "hop_count": 1,
+            "max_hops_cap": 3,
+            "mode": "banter",
+            "prompt": "顺着聊两句",
+        }
+        with mock.patch.object(app, "run_agent", return_value=(True, "好呀", "c_f")), mock.patch.object(
+            feishu_io, "send_reply", return_value="om_f_sent"
+        ):
+            app._execute_bus_handoff(foreign_handoff)
+        acl_after = state.load_acl()
+        self.assertNotIn("ou_foreign_app_1dde75", acl_after.get("users") or {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
