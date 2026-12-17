@@ -443,5 +443,45 @@ class PluginManager:
             except Exception as exc:
                 state.log.exception("Plugin %s on_group_reply_sent error: %s", p.name, exc)
 
+    def has_group_text_match(
+        self,
+        chat_id: str,
+        text: str,
+        api: PluginAPI,
+    ) -> bool:
+        """Return True if any loaded public (`scope="all"`) plugin matches this group text."""
+        if not chat_id or not text:
+            return False
+        with self._lock:
+            plugins = [p for p in self._plugins if p.scope == "all"]
+        for p in plugins:
+            try:
+                if p.matches_group_text(chat_id, text, api):
+                    return True
+            except Exception as exc:
+                state.log.exception("Plugin %s matches_group_text error: %s", p.name, exc)
+        return False
+
+    def dispatch_group_text(
+        self,
+        ctx: state.RequestContext,
+        text: str,
+        meta: dict[str, Any],
+        api: PluginAPI,
+    ) -> tuple[bool, str, str | None]:
+        """Dispatch a matched natural-language group trigger to public (`scope="all"`) plugins."""
+        if ctx.chat_type != "group" or not text:
+            return False, "", None
+        with self._lock:
+            plugins = [p for p in self._plugins if p.scope == "all"]
+        for p in plugins:
+            try:
+                handled, reply, title = p.on_group_text_command(ctx, text, meta, api)
+                if handled:
+                    return True, reply, title
+            except Exception as exc:
+                state.log.exception("Plugin %s on_group_text_command error: %s", p.name, exc)
+        return False, "", None
+
 
 plugin_manager = PluginManager()

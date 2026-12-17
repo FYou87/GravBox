@@ -94,3 +94,29 @@ class GravBoxPlugin:
         api: PluginAPI,
     ) -> None:
         """Optional hook called after this bot sends a reply in a group chat."""
+
+    def matches_group_text(
+        self,
+        chat_id: str,
+        text: str,
+        api: PluginAPI,
+    ) -> bool:
+        """
+        Lightweight pre-check for public (`scope="all"`) plugins that want to intercept
+        natural-language group triggers (without `/` prefix). Only called for non-slash
+        group text messages; returning True allows atomic multi-bot claim before dispatch.
+        """
+        return False
+
+    def on_group_text_command(
+        self,
+        ctx: state.RequestContext,
+        text: str,
+        meta: dict[str, Any],
+        api: PluginAPI,
+    ) -> tuple[bool, str, str | None]:
+        """
+        Handle a natural-language group trigger matched by `matches_group_text`.
+        Return `(handled, reply, title)` (use `title=None` for a clean plain-text bubble).
+        """
+        return False, "", None

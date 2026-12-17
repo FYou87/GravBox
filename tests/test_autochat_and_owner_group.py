@@ -487,6 +487,137 @@ class AutochatAndOwnerGroupTests(unittest.TestCase):
         acl_after = state.load_acl()
         self.assertNotIn("ou_foreign_app_1dde75", acl_after.get("users") or {})
 
+    def test_natural_text_meeting_trigger_stop_guards_and_anticollision(self) -> None:
+        shutil.copy2(REPO_ROOT / "plugins" / "autochat.example.py", self.base_dir / "plugins" / "autochat.py")
+        plugin_manager.load_all(api=commands.build_plugin_api(), force=True)
+
+        # Register 3 online bots in `oc_grp_meet` with aliases
+        for handle, name, aliases in (
+            ("agy", "StarBot", ["小星", "StarBot"]),
+            ("opencode", "WhaleBot", ["大鲸", "opencode"]),
+            ("zcode", "FoxBot", ["小狐", "zcode"]),
+        ):
+            state.cfg["group_bus"]["bot_handle"] = handle
+            group_bus.heartbeat(name, handle, f"ou_bot_{handle}", bot_aliases=aliases)
+            group_bus.sync_bot_groups(["oc_grp_meet"], bot_handle=handle, replace=True)
+        state.cfg["group_bus"]["bot_handle"] = "agy"
+        state.cfg["bot_aliases"] = ["小星"]
+        state.cfg["bot_name_trigger_enabled"] = True
+
+        api = commands.build_plugin_api()
+        plg = next(p for p in plugin_manager._plugins if p.name == "autochat")
+
+        # 1. Positive natural-language meeting / discussion phrases (with & without spaces, with Chinese/Arabic rounds)
+        positives = [
+            ("开会讨论一下原创机甲外观", "原创机甲外观", None, ""),
+            ("开会讨论一下 RG 第二版怎么改", "RG 第二版怎么改", None, ""),
+            ("开个会聊聊今晚吃什么", "今晚吃什么", None, ""),
+            ("你们几个讨论一下这个方案靠谱不", "这个方案靠谱不", None, ""),
+            ("你们自己聊一下：怎么去掉高达味，聊5轮", "怎么去掉高达味", 5, ""),
+            ("圆桌讨论一下架构拆分，三轮", "架构拆分", 3, ""),
+            ("头脑风暴一下新功能点子 6轮", "新功能点子", 6, ""),
+            ("来开个会吧，讨论下新需求", "新需求", None, ""),
+            ("讨论一下怎么优化聊天记录", "怎么优化聊天记录", None, ""),
+            ("开会", "", None, ""),
+            ("小星，你们几个开会讨论一下原创机甲", "原创机甲", None, "agy"),
+        ]
+        for txt, exp_topic, exp_rounds, exp_pref in positives:
+            parsed = plg.parse_natural_intent(group_bus, "oc_grp_meet", txt, 4, 10)
+            self.assertIsNotNone(parsed, f"should match natural trigger: {txt!r}")
+            assert parsed is not None
+            self.assertEqual(parsed["action"], "discuss", txt)
+            self.assertEqual(parsed["topic"], exp_topic, txt)
+            self.assertEqual(parsed["rounds"], exp_rounds, txt)
+            self.assertEqual(parsed["preferred_bot"], exp_pref, txt)
+
+        # 2. Negative casual sentences MUST NOT false-trigger
+        negatives = [
+            "我下午三点要去开会，晚点回你们",
+            "刚才开会太累了",
+            "开会太累了",
+            "开会时间是几点",
+            "明天开会讨论吗？",
+            "昨天开会讨论的方案发我一下",
+            "我在开会，先别找我",
+            "你们聊完了吗",
+            "散会后记得吃饭",
+            "散会",  # idle group -> must NOT trigger stop when no meeting active
+            "小星你帮我写个代码",
+            "/discuss 显式指令",
+        ]
+        for txt in negatives:
+            parsed = plg.parse_natural_intent(group_bus, "oc_grp_meet", txt, 4, 10)
+            self.assertIsNone(parsed, f"MUST NOT trigger on casual text: {txt!r}")
+
+        # 3. End-to-end WS dispatch: preferred bot ("小星" -> agy) speaks round 1, sibling bot does NOT double-reply!
+        def _mk_ev(mid: str, content_txt: str):
+            return types.SimpleNamespace(
+                event=types.SimpleNamespace(
+                    sender=types.SimpleNamespace(
+                        sender_type="user",
+                        sender_id=types.SimpleNamespace(open_id="ou_boss_111111"),
+                    ),
+                    message=types.SimpleNamespace(
+                        message_id=mid,
+                        chat_id="oc_grp_meet",
+                        chat_type="group",
+                        message_type="text",
+                        content=json.dumps({"text": content_txt}, ensure_ascii=False),
+                        mentions=[],
+                        parent_id="",
+                    ),
+                )
+            )
+
+        sent_msgs: list[tuple[str, str | None]] = []
+        dispatched_threads: list = []
+
+        class _InlineThread:
+            def __init__(self, target=None, args=(), kwargs=None, daemon=True):
+                self._target = target
+                self._args = args
+                self._kwargs = kwargs or {}
+
+            def start(self):
+                dispatched_threads.append(self._target.__name__)
+                self._target(*self._args, **self._kwargs)
+
+        with mock.patch.object(app.threading, "Thread", _InlineThread), mock.patch.object(
+            feishu_io, "send_reply", side_effect=lambda cid, mid, txt, **kw: (sent_msgs.append((txt, kw.get("title"))) or "om_ack")
+        ), mock.patch.object(app.message_coalescer, "submit") as mock_coal:
+            # Bot 1 (@agy) receives "小星，你们几个开会讨论一下原创方案 4轮" -> wins claim & kicks off meeting
+            app.on_message_receive(_mk_ev("om_meet_1", "小星，你们几个开会讨论一下原创方案 4轮"))
+            # Bot 2 (@zcode) receives the EXACT SAME msg_id -> loses claim and MUST NOT fall through to wake/coalescer!
+            state.cfg["group_bus"]["bot_handle"] = "zcode"
+            state._seen_msg_set.discard("om_meet_1")
+            app.on_message_receive(_mk_ev("om_meet_1", "小星，你们几个开会讨论一下原创方案 4轮"))
+            state.cfg["group_bus"]["bot_handle"] = "agy"
+
+        self.assertEqual(mock_coal.call_count, 0)
+        self.assertEqual(len(sent_msgs), 1)
+        self.assertIsNone(sent_msgs[0][1])  # clean plain-text kickoff bubble
+        self.assertIn("开会讨论「原创方案」", sent_msgs[0][0])
+        self.assertIn("@agy", sent_msgs[0][0])
+
+        # Round 1 is targeted directly to preferred speaker `@agy`!
+        claimed1 = group_bus.claim_next_handoff("agy")
+        self.assertIsNotNone(claimed1)
+        assert claimed1 is not None
+        self.assertEqual(claimed1["mode"], "banter")
+        self.assertEqual(claimed1["max_hops_cap"], 4)
+        self.assertIn("原创方案", claimed1["prompt"])
+
+        # 4. While meeting is active, saying "散会" naturally cancels & pauses it!
+        self.assertTrue(plugin_manager.has_group_text_match("oc_grp_meet", "散会", api))
+        _, ctx_boss_g = workspace.build_request_context("oc_grp_meet", "group", "ou_boss_111111")
+        assert ctx_boss_g
+        h_stop, r_stop, t_stop = plugin_manager.dispatch_group_text(ctx_boss_g, "散会", {"msg_id": "om_stop_1"}, api)
+        self.assertTrue(h_stop)
+        self.assertIsNone(t_stop)
+        self.assertIn("散会", r_stop)
+        paused, _ = group_bus.is_group_paused("oc_grp_meet")
+        self.assertTrue(paused)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

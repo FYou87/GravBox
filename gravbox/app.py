@@ -349,7 +349,7 @@ def _process_message_locked(
                 max_r = int(handoff_meta.get("max_hops_cap") or group_bus.get_max_hops())
                 handoff_hdr = (
                     f"[同群伙伴自然互聊 | 上一位发言伙伴: @{from_bot} | 第 {hop}/{max_r} 轮]\n"
-                    f"（你正在群里和同群其他 AI 伙伴及群友自然聊天。顺着上方最新上下文，结合你的公开人设用自然口语接一句简短、有梗、有观点或接地气的话，1~3 句即可，别写公文或 1-2-3 列表，也不要输出 [[HANDOFF:...]]；若觉得话题已聊完无需硬接，请仅输出 [[NO_REPLY]] 自然收尾。）"
+                    f"（你正在群里和同群其他 AI 伙伴及群友自然交流或开会讨论。顺着上方最新上下文与议题，结合你的公开人设和专长用自然口语直接表达观点、建议或互动，2~4 句简洁有干货，别写长篇公文，也不要输出 [[HANDOFF:...]]；若觉得话题已聊透无需硬接，请仅输出 [[NO_REPLY]] 自然收尾。）"
                 )
             else:
                 max_hops = int(handoff_meta.get("max_hops_cap") or group_bus.get_max_hops())
@@ -896,6 +896,39 @@ def _run_coalesced_batch(
             feishu_io.add_reaction(batch.msg_id, "DONE", fallbacks=state.DONE_REACTION_CANDIDATES[1:])
 
 
+def _dispatch_group_text_plugin_worker(
+    chat_id: str,
+    sender_open_id: str,
+    msg_id: str,
+    clean_text: str,
+    parent_id: str = "",
+) -> None:
+    """Lock-free worker for natural-language public plugin triggers (e.g. meeting/discussion phrases)."""
+    try:
+        allowed, ctx = workspace.build_request_context(chat_id, "group", sender_open_id)
+        if not allowed or not ctx:
+            return
+        api = commands.build_plugin_api()
+        plugin_manager.ensure_loaded(api=api)
+        handled, reply, title = plugin_manager.dispatch_group_text(
+            ctx,
+            clean_text,
+            {"msg_id": msg_id, "parent_id": parent_id},
+            api,
+        )
+        if handled and reply:
+            feishu_io.send_reply(
+                ctx.chat_id,
+                msg_id if title else "",
+                reply,
+                title=title,
+                template="turquoise",
+                prefer_plain_text=(title is None),
+            )
+    except Exception:
+        state.log.exception("group text plugin worker error chat=%s msg=%s", chat_id[:10], msg_id[:12])
+
+
 def _dispatch_worker(
     chat_id: str,
     chat_type: str,
@@ -1024,7 +1057,8 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
                 t.start()
             return
 
-        plugin_manager.ensure_loaded(api=commands.build_plugin_api())
+        plugin_api = commands.build_plugin_api()
+        plugin_manager.ensure_loaded(api=plugin_api)
         smart_passive = False
         is_explicit_mention = True
         if chat_type == "group":
@@ -1036,6 +1070,24 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
                 extra_group_cmds=plugin_manager.get_group_direct_commands(),
             )
             has_mentions = feishu_io.has_any_mention(msg, post_at_ids)
+            clean_group_text = feishu_io.strip_bot_mentions(text, msg.mentions) if (text and msg.mentions) else text
+            # Natural-language group plugin triggers (e.g. "开会讨论一下...", "散会") without `/` prefix
+            if (
+                clean_group_text
+                and not image_keys
+                and not file_items
+                and not clean_group_text.startswith("/")
+                and (not has_mentions or explicitly_for_bot)
+                and plugin_manager.has_group_text_match(chat_id, clean_group_text, plugin_api)
+            ):
+                if group_bus.claim_group_message(chat_id, f"plg_txt_{msg_id}"):
+                    t_plg = threading.Thread(
+                        target=_dispatch_group_text_plugin_worker,
+                        args=(chat_id, sender_open_id, msg_id, clean_group_text, parent_id),
+                        daemon=True,
+                    )
+                    t_plg.start()
+                return
             if explicitly_for_bot and not has_mentions:
                 # Bare slash command in a multi-bot group: deduplicate /groupmode & public plugin cmds
                 toks = (text or "").strip().split()

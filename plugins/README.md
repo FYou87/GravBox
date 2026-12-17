@@ -61,7 +61,8 @@ PLUGIN = GreeterPlugin()
 | `"all"` | Allowed | Allowed | Allowed (even without `@mention`) | Yes |
 
 - Core built-in commands (`/new`, `/model`, `/task`, `/status`, `/users`, `/plugins`, etc.) are reserved and cannot be overridden by plugins.
-- Middleware hooks (`on_before_prompt`, `on_after_reply`) follow the same `scope` boundary: an `"owner"` plugin's hooks never execute on Guest or Group messages.
+- Middleware hooks (`on_before_prompt`, `on_after_reply`, `on_group_reply_sent`) follow the same `scope` boundary: an `"owner"` plugin's hooks never execute on Guest or Group messages.
+- Public (`scope="all"`) plugins may also implement `matches_group_text()` + `on_group_text_command()` to handle natural-language group triggers (without `/` prefix or `@mention`) with automatic multi-bot atomic claim deduplication (see [`autochat.example.py`](autochat.example.py)).
 
 ## Disabling / Configuring Plugins in `config.json`
 
