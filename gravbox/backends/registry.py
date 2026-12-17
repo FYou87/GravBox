@@ -1,4 +1,4 @@
-"""Backend registry mapping backend names (`agy`, `opencode`, `codex`, `claude`, `dsh`) to implementations."""
+"""Backend registry mapping backend names (`agy`, `opencode`, `codex`, `claude`, `dsh`, `zcode`) to implementations."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from .claude import ClaudeBackend
 from .codex import CodexBackend
 from .dsh import DshBackend
 from .opencode import OpenCodeBackend
+from .zcode import ZCodeBackend
 
 _BACKENDS: dict[str, AgentBackend] = {
     "agy": AgyBackend(),
@@ -16,6 +17,7 @@ _BACKENDS: dict[str, AgentBackend] = {
     "codex": CodexBackend(),
     "claude": ClaudeBackend(),
     "dsh": DshBackend(),
+    "zcode": ZCodeBackend(),
 }
 
 

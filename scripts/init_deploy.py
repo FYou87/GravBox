@@ -3,7 +3,7 @@
 GravBox Interactive First-Time Deployment Wizard.
 
 Allows choosing ANY supported CLI agent backend (`agy`, `opencode`, `codex`,
-`claude`, `dsh`) as the default/Admin agent (and optionally a different backend
+`claude`, `dsh`, `zcode`) as the default/Admin agent (and optionally a different backend
 for Guests/Groups), generates `config.json` (0600), seeds workspace templates
 (`GEMINI.md`, `AGENTS.md`, `CLAUDE.md`, `MEMORY.md`, `PROFILE.md`), and prints
 exact next commands for your chosen engine.
@@ -53,6 +53,12 @@ BACKENDS: list[tuple[str, str, str, str]] = [
         "DeepSeek Harness CLI (dsh)",
         "配置 DEEPSEEK_API_KEY（或 dsh 配置）",
         "将 DEEPSEEK_API_KEY=... 写入 /home/agy-guest/.gravbox_guest.env (chmod 0600, chown agy-guest)",
+    ),
+    (
+        "zcode",
+        "Z.ai / Zhipu ZCode CLI (zcode) [GLM-5.4 编程引擎]",
+        "配置 ~/.zcode/v2/provider_config.json（或 ZCODE_API_KEY / ZAI_API_KEY）",
+        "复制 ~/.zcode 凭据给 agy-guest 或将 ZCODE_API_KEY=... 写入 /home/agy-guest/.gravbox_guest.env (chmod 0600)",
     ),
 ]
 BACKEND_MAP = {item[0]: item for item in BACKENDS}

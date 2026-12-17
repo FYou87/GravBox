@@ -1,6 +1,6 @@
 # GravBox 完整部署与运维指南
 
-> 本文档面向从零开始在 Linux 服务器部署 **GravBox v1.5** 的管理员。支持在**首次部署时自由选择任意 CLI Agent 作为默认/管理员后端**（默认 Google Antigravity `agy`，也可直接选择 `opencode`、`codex`、`claude` 或 `dsh`），甚至允许「管理员私聊」与「访客/群聊沙箱」分别运行不同 Agent，或在同一台服务器上并行部署多个独立机器人实例。
+> 本文档面向从零开始在 Linux 服务器部署 **GravBox v2.0** 的管理员。支持在**首次部署时自由选择任意 CLI Agent 作为默认/管理员后端**（默认 Google Antigravity `agy`，也可直接选择 `opencode`、`codex`、`claude`、`dsh` 或 `zcode`），甚至允许「管理员私聊」与「访客/群聊沙箱」分别运行不同 Agent，或在同一台服务器上并行部署多个独立机器人实例。
 
 ---
 
@@ -27,7 +27,7 @@
 | 权限 | `root`（用于创建低权限系统用户 `agy-guest` 与拉起隔离瞬时 `systemd-run` unit） |
 | Python | Python 3.10+ 与 `venv` 模块 |
 | 网络 | 仅需服务器能访问飞书开放平台与所选大模型 API；**无需公网域名、无需备案、无需开放任何入站端口** |
-| CLI 引擎 | 至少安装以下任一 CLI：`agy` / `opencode` / `codex` / `claude` / `dsh` |
+| CLI 引擎 | 至少安装以下任一 CLI：`agy` / `opencode` / `codex` / `claude` / `dsh` / `zcode` |
 
 验证 `systemd-run` 可用：
 
@@ -77,7 +77,7 @@ python3 -m venv venv
 
 ## 4. 安装你选择的 CLI Agent 引擎（5 选 1 或多选）
 
-GravBox 内置 **5 套官方 CLI 适配器**，统一复用同一套 `systemd-run` 内核沙箱与后台子 Agent 体系：
+GravBox 内置 **6 套官方 CLI 适配器**，统一复用同一套 `systemd-run` 内核沙箱与后台子 Agent 体系：
 
 | 后端名 (`backend`) | 引擎 | 典型安装命令 | 会话/模式 | 工作区规范文件 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -86,6 +86,7 @@ GravBox 内置 **5 套官方 CLI 适配器**，统一复用同一套 `systemd-ru
 | **`codex`** | OpenAI Codex CLI | `npm install -g @openai/codex` | `exec --json` / `exec resume` | `AGENTS.md` |
 | **`claude`** | Anthropic Claude Code CLI | `npm install -g @anthropic-ai/claude-code` | `-p --output-format json --resume` | `CLAUDE.md` |
 | **`dsh`** | DeepSeek Harness CLI | 参考 `deepseek-ai/deepseek-harness` | `--profile headless --json --session-id` | `AGENTS.md` |
+| **`zcode`** | Z.ai / Zhipu ZCode CLI | 参考 `zai-org/ZCode`（`zcode-cli`） | `--prompt ... --mode yolo --json --resume` | `AGENTS.md` |
 
 > **多引擎工作区自动适配**：GravBox 为每个隔离访客/群聊空间自动同时写入 `GEMINI.md`、`AGENTS.md` 与 `CLAUDE.md`（均为 `0600`），无论你切到哪个后端，AI 都能自动读取工作区边界、跨群记忆与附件回传规范。
 

@@ -6,7 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Feishu WebSocket](https://img.shields.io/badge/Feishu-WebSocket%20Long%20Conn-00D6B9.svg)](https://open.feishu.cn/)
 
-> **English Summary**: **GravBox** (*Anti*gravity + Kernel Sand*box*) is a modular, production-ready, zero-domain Feishu (Lark) WebSocket gateway supporting **5 built-in CLI agent backends** — **Google Antigravity (`agy`)**, **OpenCode (`opencode`)**, **OpenAI Codex (`codex`)**, **Claude Code (`claude`)**, and **DeepSeek Harness (`dsh`)** — with an interactive first-time deployment wizard allowing you to pick **any agent** as the Admin default (or split Owner vs. Guest backends). Every guest user and group runs inside its own **Linux kernel-level `systemd-run` namespace/cgroup sandbox**, featuring **bidirectional scoped cross-chat memory bridging**, **drop-in RBAC plugins**, **per-session `/model` switching**, **two-layer async background subagents**, and **anti-exfiltration media guards**.
+> **English Summary**: **GravBox** (*Anti*gravity + Kernel Sand*box*) is a modular, production-ready, zero-domain Feishu (Lark) WebSocket gateway supporting **6 built-in CLI agent backends** — **Google Antigravity (`agy`)**, **OpenCode (`opencode`)**, **OpenAI Codex (`codex`)**, **Claude Code (`claude`)**, **DeepSeek Harness (`dsh`)**, and **Z.ai / Zhipu ZCode (`zcode`)** — with an interactive first-time deployment wizard allowing you to pick **any agent** as the Admin default (or split Owner vs. Guest backends). Every guest user and group runs inside its own **Linux kernel-level `systemd-run` namespace/cgroup sandbox**, featuring **bidirectional scoped cross-chat memory bridging**, **drop-in RBAC plugins**, **per-session `/model` switching**, **two-layer async background subagents**, and **anti-exfiltration media guards**.
 
 ![GravBox 全链路架构流程图](docs/architecture.png)
 
@@ -15,8 +15,8 @@
 ## 核心特性
 
 - **零域名 / 零公网 Webhook**：基于飞书官方 `lark-oapi` WebSocket 长连接，内网或无备案服务器均可 24/7 稳定运行。
-- **五大内置 CLI Agent 后端 + 首次部署自由选型**：
-  - 内置 **`agy`**（默认）、**`opencode`**、**`codex`**、**`claude`**、**`dsh`**（DeepSeek Harness）五套适配器，全部自动复用同一套 Linux `systemd-run` 内核沙箱、并发限流、孤儿清理与后台子 Agent 调度。
+- **六大内置 CLI Agent 后端 + 首次部署自由选型**：
+  - 内置 **`agy`**（默认）、**`opencode`**、**`codex`**、**`claude`**、**`dsh`**（DeepSeek Harness）、**`zcode`**（Z.ai / 智谱 ZCode）六套适配器，全部自动复用同一套 Linux `systemd-run` 内核沙箱、并发限流、孤儿清理与后台子 Agent 调度。
   - 运行 `python3 scripts/init_deploy.py` 即可在首次部署时自由指定**任意 Agent 作为管理员默认引擎**，还支持 `owner_backend` / `guest_backend` 拆分配置，以及 `deploy/gravbox@.service` 单机多实例并行部署。
 - **三路路由 + 双向跨群只读记忆桥接（`memory_bridge.py`）**：
   - **管理员私聊（Owner `p2p`）**：运行在 `BASE_DIR`，享有个人记忆、管理员指令与 Owner 级插件；管理员私密 `MEMORY.md` **硬编码永不进群**，仅可通过 `/profile`（`PROFILE.md`）选择性共享公开画像到群聊。
@@ -47,7 +47,7 @@ cd /opt/feishu-agy
 python3 -m venv venv
 ./venv/bin/pip install -r requirements.txt
 
-# 2. 运行交互式首次部署向导（自选 agy / opencode / codex / claude / dsh 作为管理员引擎）
+# 2. 运行交互式首次部署向导（自选 agy / opencode / codex / claude / dsh / zcode 作为管理员引擎）
 ./venv/bin/python scripts/init_deploy.py
 
 # 3. 初始化低权限沙箱账号与所选 CLI 二进制
@@ -71,10 +71,11 @@ sudo systemctl enable --now feishu-agy.service
 GravBox/
 ├── bot.py                        # 兼容入口（支持 python bot.py 或 python -m gravbox）
 ├── gravbox/
-│   ├── __init__.py               # 版本号 (1.5.0)
+│   ├── __init__.py               # 版本号 (2.0.0)
 │   ├── __main__.py               # python -m gravbox 入口
 │   ├── state.py                  # 配置、路径、锁、数据结构与原子 JSON 持久化
-│   ├── feishu_io.py              # 飞书 API、卡片/图片/文件收发、反应与群 @ 解析
+│   ├── feishu_io.py              # 飞书 API、卡片/纯文本/图片/文件收发、反应与群 @ 解析
+│   ├── coalescer.py              # 连续消息防抖合并、排队合并与群聊非 @ 顶替
 │   ├── media.py                  # 出站 [[IMAGE]]/[[FILE]] 防越权校验与入站附件管理
 │   ├── workspace.py              # 三路身份路由、ACL 记账与隔离工作区初始化
 │   ├── memory_bridge.py          # 双向跨群只读记忆桥接（私聊→群聊 / 公共群→私聊）
@@ -87,6 +88,7 @@ GravBox/
 │   │   ├── codex.py              # OpenAI Codex CLI (codex)
 │   │   ├── claude.py             # Anthropic Claude Code CLI (claude)
 │   │   ├── dsh.py                # DeepSeek Harness CLI (dsh)
+│   │   ├── zcode.py              # Z.ai / Zhipu ZCode CLI (zcode)
 │   │   └── registry.py           # 后端注册表（支持 Owner/Guest 独立选型）
 │   ├── plugins/                  # Drop-In 插件框架
 │   │   ├── base.py               # GravBoxPlugin 基类与 PluginAPI

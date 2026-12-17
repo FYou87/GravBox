@@ -60,6 +60,8 @@ OWNER_CLAUDE_BIN = os.environ.get("CLAUDE_BIN", "/usr/local/bin/claude")
 GUEST_CLAUDE_BIN = os.environ.get("GUEST_CLAUDE_BIN", "/usr/local/bin/claude")
 OWNER_DSH_BIN = os.environ.get("DSH_BIN", "/usr/local/bin/dsh")
 GUEST_DSH_BIN = os.environ.get("GUEST_DSH_BIN", "/usr/local/bin/dsh")
+OWNER_ZCODE_BIN = os.environ.get("ZCODE_BIN", "/usr/local/bin/zcode")
+GUEST_ZCODE_BIN = os.environ.get("GUEST_ZCODE_BIN", "/usr/local/bin/zcode")
 SYSTEMD_RUN_BIN = os.environ.get("SYSTEMD_RUN_BIN", "/usr/bin/systemd-run")
 
 GUEST_USER = os.environ.get("GUEST_USER", "agy-guest")

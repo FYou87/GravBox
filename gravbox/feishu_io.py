@@ -451,6 +451,21 @@ def send_file(chat_id: str, file_key: str, reply_to_msg_id: str = "") -> tuple[b
         return False, str(exc)
 
 
+_RICH_MD_RE = re.compile(r"(```|\*\*|^#{1,6}\s|^\|.+\||^[-*+]\s|^\d+\.\s)", re.MULTILINE)
+
+
+def _should_send_plain_text(cleaned_text: str, max_chars: int = 280) -> bool:
+    """Use natural Feishu plain-text bubbles for short conversational replies without rich Markdown."""
+    if max_chars <= 0:
+        return False
+    s = (cleaned_text or "").strip()
+    if not s or len(s) > max_chars:
+        return False
+    if _RICH_MD_RE.search(s):
+        return False
+    return True
+
+
 def send_reply(
     chat_id: str,
     reply_to_msg_id: str,
@@ -462,6 +477,7 @@ def send_reply(
     strict_no_symlink: bool = True,
     require_uid: int | None = None,
     base_dir: Path | None = None,
+    prefer_plain_text: bool = False,
 ) -> None:
     if not state.api_client:
         return
@@ -487,30 +503,35 @@ def send_reply(
     else:
         file_paths = []
 
+    with state.cfg_lock:
+        plain_limit = int(state.cfg.get("group_plain_text_max_chars", 280))
+    use_plain = (
+        prefer_plain_text
+        and not title
+        and not image_paths
+        and not file_paths
+        and _should_send_plain_text(cleaned_text, max_chars=plain_limit)
+    )
+
     sent_text = False
     if cleaned_text or (not image_paths and not file_paths):
-        chunks = split_chunks(cleaned_text)
-        for idx, chunk in enumerate(chunks):
-            c_title = title if idx == 0 else None
-            card_content = build_card_json(chunk, title=c_title, template=template)
-            ok = False
+        if use_plain:
+            plain_payload = json.dumps({"text": cleaned_text.strip()}, ensure_ascii=False)
+            ok_p = False
             try:
-                if idx == 0 and reply_to_msg_id:
+                if reply_to_msg_id:
                     req = (
                         ReplyMessageRequest.builder()
                         .message_id(reply_to_msg_id)
                         .request_body(
                             ReplyMessageRequestBody.builder()
-                            .msg_type("interactive")
-                            .content(card_content)
+                            .msg_type("text")
+                            .content(plain_payload)
                             .build()
                         )
                         .build()
                     )
                     resp = state.api_client.im.v1.message.reply(req)
-                    ok = resp.success()
-                    if not ok:
-                        state.log.warning("card reply failed code=%s msg=%s", resp.code, resp.msg)
                 else:
                     req = (
                         CreateMessageRequest.builder()
@@ -518,37 +539,82 @@ def send_reply(
                         .request_body(
                             CreateMessageRequestBody.builder()
                             .receive_id(chat_id)
-                            .msg_type("interactive")
-                            .content(card_content)
+                            .msg_type("text")
+                            .content(plain_payload)
                             .build()
                         )
                         .build()
                     )
                     resp = state.api_client.im.v1.message.create(req)
-                    ok = resp.success()
-                    if not ok:
-                        state.log.warning("card create failed code=%s msg=%s", resp.code, resp.msg)
+                ok_p = resp.success()
+                if not ok_p:
+                    state.log.warning("plain text send failed code=%s msg=%s", resp.code, resp.msg)
             except Exception as exc:
-                state.log.warning("card send error: %s", exc)
+                state.log.warning("plain text send error: %s", exc)
+            if ok_p:
+                sent_text = True
 
-            if not ok:
+        if not sent_text:
+            chunks = split_chunks(cleaned_text)
+            for idx, chunk in enumerate(chunks):
+                c_title = title if idx == 0 else None
+                card_content = build_card_json(chunk, title=c_title, template=template)
+                ok = False
                 try:
-                    req = (
-                        CreateMessageRequest.builder()
-                        .receive_id_type("chat_id")
-                        .request_body(
-                            CreateMessageRequestBody.builder()
-                            .receive_id(chat_id)
-                            .msg_type("text")
-                            .content(json.dumps({"text": chunk}, ensure_ascii=False))
+                    if idx == 0 and reply_to_msg_id:
+                        req = (
+                            ReplyMessageRequest.builder()
+                            .message_id(reply_to_msg_id)
+                            .request_body(
+                                ReplyMessageRequestBody.builder()
+                                .msg_type("interactive")
+                                .content(card_content)
+                                .build()
+                            )
                             .build()
                         )
-                        .build()
-                    )
-                    state.api_client.im.v1.message.create(req)
-                except Exception as exc2:
-                    state.log.error("plain text fallback failed: %s", exc2)
-        sent_text = True
+                        resp = state.api_client.im.v1.message.reply(req)
+                        ok = resp.success()
+                        if not ok:
+                            state.log.warning("card reply failed code=%s msg=%s", resp.code, resp.msg)
+                    else:
+                        req = (
+                            CreateMessageRequest.builder()
+                            .receive_id_type("chat_id")
+                            .request_body(
+                                CreateMessageRequestBody.builder()
+                                .receive_id(chat_id)
+                                .msg_type("interactive")
+                                .content(card_content)
+                                .build()
+                            )
+                            .build()
+                        )
+                        resp = state.api_client.im.v1.message.create(req)
+                        ok = resp.success()
+                        if not ok:
+                            state.log.warning("card create failed code=%s msg=%s", resp.code, resp.msg)
+                except Exception as exc:
+                    state.log.warning("card send error: %s", exc)
+
+                if not ok:
+                    try:
+                        req = (
+                            CreateMessageRequest.builder()
+                            .receive_id_type("chat_id")
+                            .request_body(
+                                CreateMessageRequestBody.builder()
+                                .receive_id(chat_id)
+                                .msg_type("text")
+                                .content(json.dumps({"text": chunk}, ensure_ascii=False))
+                                .build()
+                            )
+                            .build()
+                        )
+                        state.api_client.im.v1.message.create(req)
+                    except Exception as exc2:
+                        state.log.error("plain text fallback failed: %s", exc2)
+            sent_text = True
 
     if image_paths:
         img_errors: list[str] = []

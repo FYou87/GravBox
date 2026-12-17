@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Provision isolated low-privilege Linux user, sandbox directories, and shared CLI
-# binaries for GravBox (supports agy, opencode, codex, claude, dsh, or all).
+# binaries for GravBox (supports agy, opencode, codex, claude, dsh, zcode, or all).
 # Run as root on Ubuntu/Debian/RHEL Linux with systemd.
 
 set -euo pipefail
@@ -26,7 +26,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --help|-h)
-      echo "Usage: sudo bash scripts/setup_guest.sh [--backend agy|opencode|codex|claude|dsh|all] [--base-dir DIR] [--spaces-dir DIR]"
+      echo "Usage: sudo bash scripts/setup_guest.sh [--backend agy|opencode|codex|claude|dsh|zcode|all] [--base-dir DIR] [--spaces-dir DIR]"
       exit 0
       ;;
     *)
@@ -49,7 +49,8 @@ if [[ -z "${BACKEND}" ]]; then
     echo "  3) codex    — OpenAI Codex CLI"
     echo "  4) claude   — Anthropic Claude Code CLI"
     echo "  5) dsh      — DeepSeek Harness CLI"
-    echo "  6) all      — Detect & expose all installed CLIs"
+    echo "  6) zcode    — Z.ai / Zhipu ZCode CLI"
+    echo "  7) all      — Detect & expose all installed CLIs"
     read -r -p "Choice [1]: " choice
     case "${choice:-1}" in
       1|agy) BACKEND="agy" ;;
@@ -57,7 +58,8 @@ if [[ -z "${BACKEND}" ]]; then
       3|codex) BACKEND="codex" ;;
       4|claude) BACKEND="claude" ;;
       5|dsh) BACKEND="dsh" ;;
-      6|all) BACKEND="all" ;;
+      6|zcode) BACKEND="zcode" ;;
+      7|all) BACKEND="all" ;;
       *) echo "Invalid choice: ${choice}" >&2; exit 1 ;;
     esac
   else
@@ -111,10 +113,12 @@ expose_cli() {
     return 0
   fi
 
-  # Copy native single-file binaries under /root (which is 0700), symlink shared Node/npm CLIs
-  if [[ "${src}" == /root/* ]]; then
-    install -m 0755 -o root -g root "${src}" "${target}"
-    echo "  ✓ ${name}: installed copy ${src} -> ${target} (0755)"
+  # Resolve symlinks; copy native ELF binaries located under /root or /www so InaccessiblePaths never breaks EXEC (rc=203)
+  local real_src
+  real_src="$(readlink -f "${src}" 2>/dev/null || echo "${src}")"
+  if [[ "${src}" == /root/* ]] || ([[ "${real_src}" == /www/* ]] && file -b "${real_src}" 2>/dev/null | grep -qi "ELF"); then
+    install -m 0755 -o root -g root "${real_src}" "${target}"
+    echo "  ✓ ${name}: installed copy ${real_src} -> ${target} (0755)"
   else
     ln -sf "${src}" "${target}"
     echo "  ✓ ${name}: linked ${target} -> ${src}"
@@ -123,7 +127,7 @@ expose_cli() {
 
 echo "[3/5] Exposing CLI binary for backend=${BACKEND}..."
 if [[ "${BACKEND}" == "all" ]]; then
-  for b in agy opencode codex claude dsh; do
+  for b in agy opencode codex claude dsh zcode; do
     expose_cli "${b}"
   done
 else
@@ -158,8 +162,11 @@ case "${BACKEND}" in
     echo "  # Write DEEPSEEK_API_KEY=... into ${GUEST_HOME}/.gravbox_guest.env (chmod 0600, chown ${GUEST_USER})"
     echo "  # Example: printf 'DEEPSEEK_API_KEY=sk-xxx\\n' > ${GUEST_HOME}/.gravbox_guest.env && chown ${GUEST_USER}:${GUEST_USER} ${GUEST_HOME}/.gravbox_guest.env && chmod 0600 ${GUEST_HOME}/.gravbox_guest.env"
     ;;
+  zcode)
+    echo "  # Place ZCode credentials under ${GUEST_HOME}/.zcode/v2/ (chown -R ${GUEST_USER}:${GUEST_USER}) or write ZCODE_API_KEY=... into ${GUEST_HOME}/.gravbox_guest.env"
+    ;;
   all)
-    echo "  See docs/DEPLOYMENT.md for per-backend auth steps (agy / opencode / codex / claude / dsh)."
+    echo "  See docs/DEPLOYMENT.md for per-backend auth steps (agy / opencode / codex / claude / dsh / zcode)."
     ;;
 esac
 echo ""

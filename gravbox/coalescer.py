@@ -44,6 +44,7 @@ class QueuedMessage:
     file_items: list[tuple[str, str]] = field(default_factory=list)
     parent_id: str = ""
     smart_passive: bool = False
+    is_explicit_mention: bool = True
 
 
 @dataclass
@@ -59,6 +60,7 @@ class MergedBatch:
     parent_id: str
     smart_passive: bool
     count: int
+    is_explicit_mention: bool = True
     image_sources: list[tuple[str, str]] = field(default_factory=list)
     file_sources: list[tuple[str, str, str]] = field(default_factory=list)
     reactions: list[tuple[str, str]] = field(default_factory=list)
@@ -110,6 +112,7 @@ def merge_queued_messages(
 
     parent_id = next((m.parent_id for m in items if m.parent_id), "")
     smart_passive = all(m.smart_passive for m in items)
+    is_explicit = any(m.is_explicit_mention for m in items)
     last = items[-1]
 
     return MergedBatch(
@@ -124,6 +127,7 @@ def merge_queued_messages(
         parent_id=parent_id,
         smart_passive=smart_passive,
         count=len(items),
+        is_explicit_mention=is_explicit,
         image_sources=img_sources,
         file_sources=file_sources,
         reactions=list(reactions or []),
@@ -209,18 +213,30 @@ class MessageCoalescer:
         run_batch: Callable[[str, str, str, Callable[[], MergedBatch | None]], None],
         on_attach_typing: Callable[[str, str, str, str], str | None] | None = None,
         on_clear_reaction: Callable[[str, str], None] | None = None,
+        on_supersede: Callable[[list[QueuedMessage]], None] | None = None,
     ) -> None:
         """
-        Enqueue a message into its `(chat_id, sender_open_id)` bucket and start a drainer
-        thread if one is not already active for this bucket. Never blocks the caller thread.
+        Enqueue a message and start a drainer thread if one is not already active for its bucket.
+
+        Bucket policy:
+          - DM (`p2p`) and explicit `@bot` group messages: per-`(chat_id, sender_open_id)` bucket
+            so every user who directly addresses the bot is answered individually and never dropped.
+          - Non-`@` group chatter (`free` / `smart` mode): single live slot `(chat_id, "__group_live__")`.
+            Consecutive messages from the SAME speaker merge naturally; when a DIFFERENT speaker
+            speaks later while earlier casual chatter is still waiting, the superseded messages
+            are handed to `on_supersede` (archived quietly into the shared timeline) so the bot
+            responds naturally to the latest live flow instead of mechanically clearing a stale queue.
         """
         _, debounce, media_debounce, max_wait, max_msgs = self.get_settings()
         is_media_only = not (item.text or "").strip() and bool(item.image_keys or item.file_items)
         delay = media_debounce if is_media_only else debounce
         now = time.monotonic()
-        key = (item.chat_id, item.sender_open_id)
+        is_group_live_slot = item.chat_type == "group" and not item.is_explicit_mention
+        key = (item.chat_id, "__group_live__") if is_group_live_slot else (item.chat_id, item.sender_open_id)
 
         spawn_worker = False
+        superseded_items: list[QueuedMessage] = []
+        superseded_rx: list[tuple[str, str]] = []
         with self._cond:
             if self._stopped:
                 return
@@ -232,9 +248,20 @@ class MessageCoalescer:
                     sender_open_id=item.sender_open_id,
                 )
                 self._buckets[key] = b
+            elif is_group_live_slot and b.items and b.sender_open_id != item.sender_open_id:
+                # Newer live speaker in non-@ group mode supersedes stale casual chatter
+                superseded_items = list(b.items)
+                superseded_rx = list(b.reactions)
+                b.items.clear()
+                b.reactions.clear()
+                b.typing_attached = False
+                b.first_at = 0.0
+                b.sender_open_id = item.sender_open_id
+
             if not b.items:
                 b.first_at = now
                 b.typing_attached = False
+                b.sender_open_id = item.sender_open_id
             b.items.append(item)
             if len(b.items) >= max_msgs:
                 b.deadline = now
@@ -244,6 +271,17 @@ class MessageCoalescer:
                 b.worker_active = True
                 spawn_worker = True
             self._cond.notify_all()
+
+        if superseded_items and on_supersede is not None:
+            threading.Thread(target=on_supersede, args=(superseded_items,), daemon=True).start()
+        if superseded_rx and on_clear_reaction is not None:
+            def _clear_old(rx_list: list[tuple[str, str]]) -> None:
+                for mid, rid in rx_list:
+                    try:
+                        on_clear_reaction(mid, rid)
+                    except Exception:
+                        pass
+            threading.Thread(target=_clear_old, args=(superseded_rx,), daemon=True).start()
 
         if spawn_worker:
             t = threading.Thread(
@@ -277,8 +315,9 @@ class MessageCoalescer:
         try:
             while True:
                 # Phase 1: Atomically inspect bucket or exit (never leaves a race with submit())
-                attach_target: tuple[str, str] | None = None
+                attach_target: tuple[str, str, str] | None = None
                 chat_type = "p2p"
+                cur_sender = sender_open_id
                 with self._cond:
                     b = self._buckets.get(key)
                     if self._stopped or not b or not b.items:
@@ -288,6 +327,7 @@ class MessageCoalescer:
                                 self._buckets.pop(key, None)
                         return
                     chat_type = b.chat_type
+                    cur_sender = b.sender_open_id
                     if (
                         on_attach_typing is not None
                         and not b.typing_attached
@@ -295,15 +335,15 @@ class MessageCoalescer:
                     ):
                         first_non_smart = next(x for x in b.items if not x.smart_passive)
                         b.typing_attached = True
-                        attach_target = (first_non_smart.msg_id, b.chat_type)
+                        attach_target = (first_non_smart.msg_id, b.chat_type, first_non_smart.sender_open_id)
 
                 if attach_target is not None and on_attach_typing is not None:
-                    rid = on_attach_typing(chat_id, attach_target[1], sender_open_id, attach_target[0])
+                    rid = on_attach_typing(chat_id, attach_target[1], attach_target[2], attach_target[0])
                     if rid:
                         orphan = False
                         with self._cond:
                             b = self._buckets.get(key)
-                            if b is not None and b.items and not self._stopped:
+                            if b is not None and b.items and not self._stopped and any(x.msg_id == attach_target[0] for x in b.items):
                                 b.reactions.append((attach_target[0], rid))
                             else:
                                 orphan = True
@@ -331,6 +371,7 @@ class MessageCoalescer:
                             break
                         self._cond.wait(timeout=rem)
                     chat_type = b.chat_type
+                    cur_sender = b.sender_open_id
 
                 # Phase 3: Hand off to caller which acquires `session_lock` and then calls `pop_batch()`
                 # so any extra messages arriving while blocked on `session_lock` are merged too!
@@ -338,7 +379,7 @@ class MessageCoalescer:
                     with self._cond:
                         return self._pop_batch_locked(key)
 
-                run_batch(chat_id, chat_type, sender_open_id, _pop_batch)
+                run_batch(chat_id, chat_type, cur_sender, _pop_batch)
         except Exception:
             state.log.exception("coalescer drain_loop error chat=%s sender=%s", chat_id[:10], sender_open_id[:10])
             with self._cond:

@@ -576,7 +576,7 @@ class PluginsAndBackendsTests(unittest.TestCase):
         self.assertIn("`Agent` / `Task`", p_cl)
         self.assertNotIn("invoke_subagent", p_cl)
 
-        for other in ("codex", "dsh"):
+        for other in ("codex", "dsh", "zcode"):
             p_other = subagents._build_subagent_prompt(task, ctx_g, backends.get_backend(other))
             self.assertNotIn("invoke_subagent", p_other)
             self.assertIn("build full report", p_other)
@@ -590,6 +590,55 @@ class PluginsAndBackendsTests(unittest.TestCase):
         self.assertNotIn("invoke_subagent", claude_md)
         self.assertIn("`task`", agents_md)
         self.assertNotIn("invoke_subagent", agents_md)
+
+    def test_zcode_backend_cmd_json_parsing_errors_and_sandbox(self) -> None:
+        self.assertIn("zcode", backends.list_backends())
+        zc = backends.get_backend("zcode")
+        self.assertEqual(zc.name, "zcode")
+
+        _, ctx_a = workspace.build_request_context("oc_p2p_zc", "p2p", "ou_alice_aaaaaa")
+        assert ctx_a is not None
+
+        owner_cmd = zc.build_owner_cmd("inspect repo", "sess_123", "glm-5.4", 600)
+        self.assertIn("--prompt", owner_cmd)
+        self.assertIn("inspect repo", owner_cmd)
+        self.assertIn("--mode", owner_cmd)
+        self.assertIn("yolo", owner_cmd)
+        self.assertIn("--json", owner_cmd)
+        self.assertIn("--model", owner_cmd)
+        self.assertIn("glm-5.4", owner_cmd)
+        self.assertIn("--resume", owner_cmd)
+        self.assertIn("sess_123", owner_cmd)
+
+        guest_cmd = zc.build_guest_cmd("hi zcode", None, ctx_a.workspace_dir, unit_name="feishu-zc-test", model_override="glm-5.3")
+        self.assertIn("--unit=feishu-zc-test", guest_cmd)
+        self.assertIn("ProtectSystem=strict", " ".join(guest_cmd))
+        self.assertIn("--json", guest_cmd)
+        self.assertIn("glm-5.3", guest_cmd)
+
+        # Full JSON envelope parsing
+        envelope = json.dumps({
+            "sessionId": "sess_abc999",
+            "response": "Found 12 TODO comments.",
+            "usage": {"totalTokens": 1200},
+        })
+        ok, reply, cid = zc.parse_output(0, envelope, "", None, is_owner_p2p=False)
+        self.assertTrue(ok)
+        self.assertEqual(cid, "sess_abc999")
+        self.assertEqual(reply, "Found 12 TODO comments.")
+
+        # Auth error sanitized for guest, detailed for owner
+        err_env = json.dumps({"sessionId": "sess_abc999", "error": {"message": "401 unauthorized invalid api key"}})
+        ok_g, rep_g, _ = zc.parse_output(1, err_env, "", None, is_owner_p2p=False)
+        self.assertFalse(ok_g)
+        self.assertIn("ZCode 账号授权", rep_g)
+        self.assertNotIn("401", rep_g)
+
+        ok_o, rep_o, _ = zc.parse_output(1, err_env, "", None, is_owner_p2p=True)
+        self.assertFalse(ok_o)
+        self.assertIn("401", rep_o)
+
+        self.assertTrue(zc.is_invalid_conversation_error("Session not found: sess_old"))
 
 
 if __name__ == "__main__":

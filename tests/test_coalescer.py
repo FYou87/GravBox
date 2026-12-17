@@ -291,6 +291,54 @@ class MessageCoalescerTests(unittest.TestCase):
         self.assertTrue(any("全新对话" in r for r in replies))
         self.assertIn(("om_frag", "rx_frag"), deleted_rx)
 
+    def test_group_non_mention_supersedes_stale_chatter_and_uses_plain_text_bubble(self) -> None:
+        # Turn on free mode for this group on our bot (@agy)
+        state.set_group_reply_mode("oc_grp_live", "free")
+        group_bus.group_bus.set_group_free_owner("oc_grp_live", "agy", "free")
+
+        seen: list[tuple[str, str]] = []
+        sent_calls: list[dict] = []
+        done_ev = threading.Event()
+
+        def fake_run(prompt, conv_id, ctx):
+            seen.append((ctx.sender_open_id, prompt))
+            return True, "哈哈去海底捞不错呀！", "cid_live"
+
+        def fake_reply(chat_id, reply_to_msg_id, text, **kw):
+            sent_calls.append({"reply_to": reply_to_msg_id, "text": text, "prefer_plain": kw.get("prefer_plain_text")})
+            done_ev.set()
+
+        with mock.patch.object(app, "run_agent", side_effect=fake_run), \
+             mock.patch.object(feishu_io, "send_reply", side_effect=fake_reply), \
+             mock.patch.object(feishu_io, "add_reaction", return_value="rx_live"), \
+             mock.patch.object(feishu_io, "delete_reaction"):
+            # Alice speaks without @, 30ms later Bob speaks twice without @ -> Alice's casual line
+            # should be superseded into passive timeline, and ONLY Bob gets 1 natural reply!
+            app.on_message_receive(_make_feishu_event("oc_grp_live", "group", "ou_alice", "om_l1", "text", {"text": "今天好累啊"}))
+            time.sleep(0.03)
+            app.on_message_receive(_make_feishu_event("oc_grp_live", "group", "ou_bob", "om_l2", "text", {"text": "今晚吃火锅吗"}))
+            time.sleep(0.03)
+            app.on_message_receive(_make_feishu_event("oc_grp_live", "group", "ou_bob", "om_l3", "text", {"text": "去海底捞吧"}))
+
+            self.assertTrue(done_ev.wait(timeout=3.0), "live group turn did not finish")
+            time.sleep(0.25)
+
+        # Must run ONLY ONCE for Bob (NOT twice for Alice + Bob!)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], "ou_bob")
+        self.assertIn("今晚吃火锅吗\n去海底捞吧", seen[0][1])
+        # Alice's superseded remark was archived into shared group timeline for context
+        self.assertIn("今天好累啊", seen[0][1])
+        # Non-@ casual chime prefers plain-text bubble and does not force a quote bar
+        self.assertTrue(sent_calls[0]["prefer_plain"])
+        self.assertEqual(sent_calls[0]["reply_to"], "")
+
+        # Verify plain-text vs rich-markdown classifier directly
+        self.assertTrue(feishu_io._should_send_plain_text("哈哈没问题，待会见！", max_chars=280))
+        self.assertFalse(feishu_io._should_send_plain_text("```python\nprint(1)\n```", max_chars=280))
+        self.assertFalse(feishu_io._should_send_plain_text("**标题**\n- 项目1", max_chars=280))
+        self.assertFalse(feishu_io._should_send_plain_text("x" * 300, max_chars=280))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

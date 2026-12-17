@@ -188,6 +188,7 @@ def _process_message_locked(
     smart_passive: bool = False,
     image_sources: list[tuple[str, str]] | None = None,
     file_sources: list[tuple[str, str, str]] | None = None,
+    is_explicit_mention: bool = True,
 ) -> bool:
     eff_api = api or commands.build_plugin_api()
     plugin_manager.ensure_loaded(api=eff_api)
@@ -311,7 +312,12 @@ def _process_message_locked(
             core_prompt = memory_bridge.build_group_prompt_with_speaker_memory(ctx, body_with_quote)
             if smart_passive:
                 core_prompt = (
-                    "[免 @ 智能插话模式：本条群消息未直接 @ 你。如果只是群友间简短寒暄、附和或无需 AI 介入，请仅输出 [[NO_REPLY]] 保持静默不刷屏；若包含提问、讨论或需要协助，请正常简洁回复。]\n"
+                    "[免 @ 智能插话模式：像群里自然靠谱的群友一样看上下文。如果只是群友间寒暄、简短附和或无需 AI 介入，请仅输出 [[NO_REPLY]] 保持静默不刷屏；需要接话时用自然口语短句顺着最新话题聊，不必写成公文或列表汇报。]\n"
+                    + core_prompt
+                )
+            elif not is_explicit_mention:
+                core_prompt = (
+                    "[群聊自然对话：像群友一样顺着最新话茬简短自然接话；日常闲聊直接用自然口语，不必强行用 Markdown 标题或列表排版。]\n"
                     + core_prompt
                 )
         prefix_parts = [p for p in (roster_block, timeline_block) if p]
@@ -464,6 +470,7 @@ def _process_message_locked(
     card_title: str | None = None
     card_tpl = "blue" if ok else "orange"
     reply_target = msg_id
+    prefer_plain = False
     if handoff_meta:
         hop = int(handoff_meta.get("hop_count") or 1)
         max_hops = group_bus.get_max_hops()
@@ -480,6 +487,12 @@ def _process_message_locked(
             reply_target = ""
     elif not ok:
         card_title = "执行提示"
+    elif ctx.chat_type == "group" and not handoff_footer:
+        # Short casual group replies render as natural plain-text bubbles; non-@ chatter posts
+        # directly into the group flow without a stiff quote bar unless replying to a quote.
+        prefer_plain = True
+        if not is_explicit_mention and not parent_id:
+            reply_target = ""
 
     feishu_io.send_reply(
         ctx.chat_id,
@@ -492,6 +505,7 @@ def _process_message_locked(
         strict_no_symlink=not ctx.is_owner_p2p,
         require_uid=guest_req_uid,
         base_dir=ctx.workspace_dir,
+        prefer_plain_text=prefer_plain,
     )
     return ok
 
@@ -616,6 +630,13 @@ def _attach_early_typing(chat_id: str, chat_type: str, sender_open_id: str, msg_
         return None
 
 
+def _archive_superseded_group_msgs(items: list[QueuedMessage]) -> None:
+    """Silently archive superseded non-@ group chatter into the shared timeline for context."""
+    for m in items:
+        if m.text:
+            _record_passive_group_msg(m.chat_id, m.sender_open_id, m.msg_id, m.text, m.parent_id)
+
+
 def _run_coalesced_batch(
     chat_id: str,
     chat_type: str,
@@ -623,33 +644,30 @@ def _run_coalesced_batch(
     pop_batch,
 ) -> None:
     """
-    Acquire `session_lock`, then atomically drain all buffered consecutive messages from this
-    `(chat_id, sender_open_id)` bucket (capturing both debounce bursts and busy-queue arrivals)
-    and process them as ONE unified agent turn.
+    Acquire `session_lock`, then atomically drain buffered consecutive messages and process
+    them as ONE turn. For group live slots, builds `ctx` using the popped batch's actual
+    `sender_open_id` so superseded speakers never bleed identity or ACL across users.
     """
     batch: MergedBatch | None = None
     reactions: list[tuple[str, str]] = []
     ok = False
     try:
-        allowed, ctx = workspace.build_request_context(chat_id, chat_type, sender_open_id)
-        if not allowed or not ctx:
-            dropped = pop_batch()
-            if dropped:
-                _clear_reactions_quiet(dropped.reactions)
-            state.log.warning(
-                "Blocked coalesced batch sender=%s chat=%s type=%s",
-                sender_open_id[:10],
-                chat_id[:10],
-                chat_type,
-            )
-            return
-
-        lock = state.get_session_lock(ctx.session_key)
+        lock_key = f"group:{chat_id}" if chat_type == "group" else f"p2p:{sender_open_id}:{chat_id}"
+        lock = state.get_session_lock(lock_key)
         with lock:
             batch = pop_batch()
             if batch is None:
                 return
             reactions = list(batch.reactions)
+            allowed, ctx = workspace.build_request_context(chat_id, chat_type, batch.sender_open_id)
+            if not allowed or not ctx:
+                state.log.warning(
+                    "Blocked coalesced batch sender=%s chat=%s type=%s",
+                    batch.sender_open_id[:10],
+                    chat_id[:10],
+                    chat_type,
+                )
+                return
             # If early Typing wasn't attached (e.g. upgraded from smart_passive -> explicit @), attach now
             if not batch.smart_passive and not reactions:
                 rid = feishu_io.add_reaction(batch.msg_id, "Typing", fallbacks=state.READ_REACTION_CANDIDATES[1:])
@@ -660,7 +678,7 @@ def _run_coalesced_batch(
                     "Coalesced %d consecutive msgs chat=%s sender=%s text_len=%d imgs=%d files=%d",
                     batch.count,
                     chat_id[:10],
-                    state.short_id(sender_open_id),
+                    state.short_id(batch.sender_open_id),
                     len(batch.text),
                     len(batch.image_sources),
                     len(batch.file_sources),
@@ -677,15 +695,16 @@ def _run_coalesced_batch(
                 smart_passive=batch.smart_passive,
                 image_sources=batch.image_sources,
                 file_sources=batch.file_sources,
+                is_explicit_mention=batch.is_explicit_mention,
             )
     except Exception as exc:
         state.log.exception(
             "run_coalesced_batch error chat=%s sender=%s",
             chat_id[:10],
-            sender_open_id[:10],
+            (batch.sender_open_id if batch else sender_open_id)[:10],
         )
         if batch is not None:
-            is_owner_p2p = (chat_type == "p2p") and state.is_owner_user(sender_open_id, chat_type="p2p")
+            is_owner_p2p = (chat_type == "p2p") and state.is_owner_user(batch.sender_open_id, chat_type="p2p")
             err_txt = f"⚠️ 处理消息时发生异常：`{exc}`" if is_owner_p2p else "⚠️ 处理消息时发生异常，请稍后重试。"
             try:
                 feishu_io.send_reply(chat_id, batch.msg_id, err_txt, title="执行异常", template="orange")
@@ -813,6 +832,7 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
 
         plugin_manager.ensure_loaded(api=commands.build_plugin_api())
         smart_passive = False
+        is_explicit_mention = True
         if chat_type == "group":
             explicitly_for_bot = feishu_io.is_group_message_for_bot(
                 msg,
@@ -837,6 +857,7 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
                 )
                 if free_mode in ("free", "smart") and group_bus.claim_group_message(chat_id, msg_id):
                     smart_passive = free_mode == "smart"
+                    is_explicit_mention = False
                 else:
                     # Passively record human discussion into local Group Bus timeline for future @mentions
                     passive_txt = feishu_io.strip_bot_mentions(text, msg.mentions) if (text and msg.mentions) else text
@@ -867,10 +888,12 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
                     file_items=file_items,
                     parent_id=parent_id,
                     smart_passive=smart_passive,
+                    is_explicit_mention=is_explicit_mention,
                 ),
                 run_batch=_run_coalesced_batch,
                 on_attach_typing=_attach_early_typing,
                 on_clear_reaction=feishu_io.delete_reaction,
+                on_supersede=_archive_superseded_group_msgs,
             )
             return
 
