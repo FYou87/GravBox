@@ -219,11 +219,30 @@ class GroupAdminAndSafeSyncTests(unittest.TestCase):
         )
 
         # Fake Feishu im.v1.message.list returning newest-first (ByCreateTimeDesc)
+        # Uses real Feishu `raw_card_content` compiled AST (`property.elements`) format!
         raw_card = json.dumps({
             "json_card": json.dumps({
                 "schema": "2.0",
-                "header": {"title": {"tag": "plain_text", "content": "外部巡检告警"}},
-                "body": {"elements": [{"tag": "markdown", "content": "节点 CPU 负载正常，延迟 18ms"}]},
+                "header": {"property": {"title": {"tag": "plain_text", "property": {"content": "外部巡检告警"}}}},
+                "body": {
+                    "tag": "body",
+                    "property": {
+                        "elements": [
+                            {
+                                "tag": "markdown",
+                                "property": {
+                                    "elements": [
+                                        {"tag": "plain_text", "property": {"content": "节点 CPU 负载正常，延迟 "}},
+                                        {"tag": "code", "property": {"content": "18ms"}},
+                                        {"tag": "br", "property": {}},
+                                        {"tag": "plain_text", "property": {"content": "所有服务健康"}},
+                                    ],
+                                    "markdownElements": [],
+                                },
+                            }
+                        ]
+                    },
+                },
             }, ensure_ascii=False)
         }, ensure_ascii=False)
         api_items = [
@@ -307,7 +326,7 @@ class GroupAdminAndSafeSyncTests(unittest.TestCase):
 
         self.assertEqual(len(prompts), 1)
         p = prompts[0]
-        self.assertIn("🤖巡检机器人: 外部巡检告警 节点 CPU 负载正常，延迟 18ms", p)
+        self.assertIn("🤖巡检机器人: 外部巡检告警 节点 CPU 负载正常，延迟 18ms 所有服务健康", p)
         self.assertIn("🤖@zcode: 我这边单测全过了", p)
         self.assertIn("BobReal: 先看看监控状态", p)
         self.assertEqual(p.count("先看看监控状态"), 1)

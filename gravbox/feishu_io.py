@@ -118,9 +118,17 @@ def fetch_feishu_chat_name(chat_id: str) -> str | None:
     return None
 
 
+_INLINE_CARD_TAGS = {"text", "a", "at", "plain_text", "code", "strong", "em", "strike", "del"}
+
+
 def _extract_interactive_text(obj: Any, pieces: list[str], depth: int = 0) -> None:
-    """Recursively extract readable text from Feishu interactive cards (schema 2.0, raw_card_content, or v1)."""
-    if depth > 8 or obj is None or len(pieces) >= 60:
+    """
+    Recursively extract readable text from Feishu interactive cards:
+      - `card_msg_content_type="raw_card_content"` compiled AST (`json_card` with `property.elements` / `markdownElements`)
+      - Schema 2.0 direct JSON (`header.title.content`, `body.elements[].content`)
+      - Schema 1.0 / simplified `message.list` JSON (`title`, `elements` list-of-dicts or list-of-lists)
+    """
+    if depth > 14 or obj is None or len(pieces) >= 200:
         return
     if isinstance(obj, str):
         s = obj.strip()
@@ -129,25 +137,43 @@ def _extract_interactive_text(obj: Any, pieces: list[str], depth: int = 0) -> No
         return
     if isinstance(obj, list):
         inline_buf: list[str] = []
+
+        def _flush_inline() -> None:
+            joined = "".join(inline_buf).strip()
+            inline_buf.clear()
+            if joined:
+                pieces.append(joined)
+
         for item in obj:
-            if isinstance(item, dict) and item.get("tag") in ("text", "a", "at"):
-                t = str(item.get("text") or item.get("user_name") or "").strip()
-                if item.get("tag") == "at" and t and not t.startswith("@"):
-                    t = f"@{t}"
-                if t:
-                    inline_buf.append(t)
-            else:
-                if inline_buf:
-                    pieces.append("".join(inline_buf))
-                    inline_buf = []
-                _extract_interactive_text(item, pieces, depth + 1)
-        if inline_buf:
-            pieces.append("".join(inline_buf))
+            if isinstance(item, dict):
+                tag = str(item.get("tag") or "").strip().lower()
+                if tag in ("br", "hr"):
+                    _flush_inline()
+                    continue
+                if tag in _INLINE_CARD_TAGS:
+                    prop = item.get("property") if isinstance(item.get("property"), dict) else {}
+                    t = str(
+                        item.get("text")
+                        or item.get("content")
+                        or prop.get("content")
+                        or prop.get("text")
+                        or item.get("user_name")
+                        or prop.get("user_name")
+                        or ""
+                    )
+                    if tag == "at" and t.strip() and not t.strip().startswith("@"):
+                        t = f"@{t.strip()}"
+                    if t:
+                        inline_buf.append(t)
+                        continue
+            _flush_inline()
+            _extract_interactive_text(item, pieces, depth + 1)
+        _flush_inline()
         return
     if not isinstance(obj, dict):
         return
 
-    # Feishu `card_msg_content_type="raw_card_content"` wraps schema 2.0 JSON inside `json_card`
+    # Feishu `card_msg_content_type="raw_card_content"` wraps compiled card JSON inside `json_card`
     raw_jc = obj.get("json_card")
     if raw_jc:
         if isinstance(raw_jc, str):
@@ -172,10 +198,14 @@ def _extract_interactive_text(obj: Any, pieces: list[str], depth: int = 0) -> No
                 pieces.append(c)
         elif isinstance(htitle, str) and htitle.strip():
             pieces.append(htitle.strip())
+        if isinstance(header.get("property"), dict):
+            _extract_interactive_text(header["property"], pieces, depth + 1)
 
     plain_title = obj.get("title")
     if isinstance(plain_title, str) and plain_title.strip():
         pieces.append(plain_title.strip())
+    elif isinstance(plain_title, dict):
+        _extract_interactive_text(plain_title, pieces, depth + 1)
 
     # Leaf content fields
     content_val = obj.get("content")
@@ -186,14 +216,16 @@ def _extract_interactive_text(obj: Any, pieces: list[str], depth: int = 0) -> No
         tc = str(text_val.get("content") or text_val.get("text") or "").strip()
         if tc:
             pieces.append(tc)
+        if isinstance(text_val.get("property"), dict):
+            _extract_interactive_text(text_val["property"], pieces, depth + 1)
     elif isinstance(text_val, str) and text_val.strip():
         pieces.append(text_val.strip())
 
-    # Nested containers
+    # Nested containers (both raw schema 1.0/2.0 and compiled `property` AST)
     body = obj.get("body")
     if isinstance(body, dict):
-        _extract_interactive_text(body.get("elements"), pieces, depth + 1)
-    for key in ("elements", "columns", "fields"):
+        _extract_interactive_text(body, pieces, depth + 1)
+    for key in ("property", "elements", "markdownElements", "columns", "fields"):
         sub = obj.get(key)
         if isinstance(sub, (list, dict)):
             _extract_interactive_text(sub, pieces, depth + 1)
