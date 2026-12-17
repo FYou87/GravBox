@@ -114,6 +114,11 @@ OWNER_ONLY_CMDS: set[str] = {
     "/resetuser",
     "/setmodel",
     "/plugins",
+    "/groups",
+    "/members",
+    "/invite",
+    "/history",
+    "/persona",
 }
 
 READ_REACTION_CANDIDATES = ("Typing", "OnIt", "Get", "OK", "THUMBSUP")
@@ -130,6 +135,11 @@ LOCK_FREE_CMDS = {
     "/status",
     "/users",
     "/plugins",
+    "/groups",
+    "/members",
+    "/invite",
+    "/history",
+    "/persona",
     "/sharememory",
     "/profile",
     "/bots",
@@ -176,6 +186,7 @@ bot_open_id: str = ""
 bot_name: str = ""
 contact_api_disabled: bool = False
 chat_api_disabled: bool = False
+chat_history_api_disabled: bool = False
 guest_uid_gid: tuple[int, int] | None = None
 resolved_reactions: dict[str, str] = {}
 

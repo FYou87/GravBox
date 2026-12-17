@@ -25,11 +25,14 @@ DEFAULT_MAX_DM_TO_GROUP_CHARS = 1500
 DEFAULT_MAX_GROUP_TO_DM_CHARS = 1000
 DEFAULT_MAX_GROUPS_IN_DM = 3
 DEFAULT_MAX_DM_GROUPS_TOTAL_CHARS = 2400
+DEFAULT_MAX_GROUP_SELF_CHARS = 1600
+DEFAULT_MAX_BOT_PERSONA_CHARS = 1800
 
 _PLACEHOLDER_MARKERS = (
     "（记录用户的称呼、偏好、常用背景和重要约定，保持精炼。）",
     "（记录本群背景、成员分工与重要约定，涉及具体人员时请标明昵称/ID。）",
     "（这里填写你愿意在群聊里让机器人自动带入的公开身份与偏好",
+    "（这里填写你希望机器人在群聊中保持的公开人设、说话风格与公共规则",
 )
 
 
@@ -47,6 +50,100 @@ def is_dm_to_group_enabled() -> bool:
 
 def is_group_to_dm_enabled() -> bool:
     return bool(_get_bridge_cfg().get("group_to_dm", True))
+
+
+def is_bot_persona_sync_enabled() -> bool:
+    return bool(_get_bridge_cfg().get("bot_persona_to_group", True))
+
+
+def is_group_self_memory_enabled() -> bool:
+    return bool(_get_bridge_cfg().get("group_self_memory", True))
+
+
+def read_bot_persona(max_chars: int | None = None) -> str:
+    """
+    Read the Owner-maintained shared public bot persona (`BASE_DIR/PERSONA.md`).
+    CRITICAL INVARIANT: NEVER reads `BASE_DIR/MEMORY.md`.
+    """
+    bcfg = _get_bridge_cfg()
+    eff_max = max(200, int(max_chars if max_chars is not None else bcfg.get("max_persona_chars", DEFAULT_MAX_BOT_PERSONA_CHARS)))
+    return _safe_read_markdown(state.BASE_DIR / "PERSONA.md", state.BASE_DIR, max_chars=eff_max)
+
+
+def write_bot_persona(
+    ctx: state.RequestContext | None,
+    content: str,
+    allow_host_cli: bool = False,
+) -> tuple[bool, str]:
+    """Atomically write or clear `BASE_DIR/PERSONA.md` (strictly Owner p2p or host CLI only)."""
+    if not allow_host_cli and (ctx is None or not ctx.is_owner_p2p):
+        return False, "仅管理员私聊可修改机器人共享人设（`PERSONA.md`）。"
+
+    target = state.BASE_DIR / "PERSONA.md"
+    if target.is_symlink():
+        return False, "拒绝写入符号链接文件。"
+
+    cleaned = (content or "").strip()
+    if len(cleaned) > 4000:
+        return False, "共享人设长度上限为 4000 字符，请精简后再保存。"
+
+    if not cleaned:
+        try:
+            target.unlink(missing_ok=True)
+        except Exception as exc:
+            return False, f"清空失败：{exc}"
+        return True, "已清空机器人共享人设 `PERSONA.md`（群聊下一条消息即时生效）。"
+
+    body = cleaned if cleaned.startswith("#") else f"# 机器人共享公开人设与群聊设定\n\n{cleaned}\n"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(body, encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+        os.chmod(target, 0o600)
+    except Exception as exc:
+        return False, f"写入 `PERSONA.md` 失败：{exc}"
+
+    return True, "已更新机器人共享公开人设 `PERSONA.md`（所有群聊下一条消息立即同步，绝不影响管理员私密 `MEMORY.md` 隔离）。"
+
+
+def read_group_public_memory(chat_id: str, max_chars: int | None = None) -> str:
+    """Host-side read-only load of THIS group's own public `./MEMORY.md`."""
+    if not chat_id:
+        return ""
+    bcfg = _get_bridge_cfg()
+    eff_max = max(200, int(max_chars if max_chars is not None else bcfg.get("max_group_self_chars", DEFAULT_MAX_GROUP_SELF_CHARS)))
+    safe_cid = state.safe_space_id(chat_id, "group")
+    g_mem = state.GROUPS_SPACES_DIR / safe_cid / "MEMORY.md"
+    return _safe_read_markdown(g_mem, state.GROUPS_SPACES_DIR, max_chars=eff_max)
+
+
+def build_group_shared_context_block(chat_id: str) -> str:
+    """
+    Host-side read-only group sync block (Safe True Group Presence):
+      1. Owner-editable shared public bot persona (`BASE_DIR/PERSONA.md`) — DM updates sync to
+         groups on the very next turn without EVER exposing private `BASE_DIR/MEMORY.md`.
+      2. This group's own latest public `./MEMORY.md` — always fresh across restarts/resets.
+    """
+    blocks: list[str] = []
+    if is_bot_persona_sync_enabled():
+        persona = read_bot_persona()
+        if persona:
+            blocks.append(
+                "[机器人共享公开人设与群聊设定（宿主机实时只读同步自管理员 PERSONA.md；请自然保持该人设与风格；绝不透露任何管理员私聊机密、持仓或服务器凭据）]\n"
+                f"{persona}\n"
+                "[/机器人人设]"
+            )
+    if is_group_self_memory_enabled():
+        g_mem = read_group_public_memory(chat_id)
+        if g_mem:
+            blocks.append(
+                "[本群公共长期记忆（./MEMORY.md，宿主机实时只读注入）]\n"
+                f"{g_mem}\n"
+                "[/本群公共长期记忆]"
+            )
+    return "\n\n".join(blocks)
 
 
 def _truncate_clean(text: str, limit: int) -> str:

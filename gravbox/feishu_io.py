@@ -6,10 +6,15 @@ import datetime
 import json
 from pathlib import Path
 import re
+import threading
+import time
+from typing import Any
 
 import lark_oapi as lark
 from lark_oapi.api.contact.v3 import GetUserRequest
 from lark_oapi.api.im.v1 import (
+    CreateChatMembersRequest,
+    CreateChatMembersRequestBody,
     CreateFileRequest,
     CreateFileRequestBody,
     CreateImageRequest,
@@ -20,14 +25,21 @@ from lark_oapi.api.im.v1 import (
     CreateMessageReactionRequestBody,
     DeleteMessageReactionRequest,
     Emoji,
+    GetChatMembersRequest,
     GetChatRequest,
     GetMessageRequest,
     GetMessageResourceRequest,
+    ListChatRequest,
+    ListMessageRequest,
     ReplyMessageRequest,
     ReplyMessageRequestBody,
 )
 
 from . import media, state
+
+_SCOPE_ERR_CODES = (99991672, 99991663, 99991668, 230027, 40003, 40004)
+_chat_history_lock = threading.Lock()
+_chat_history_cache: dict[tuple[str, int], tuple[float, list[dict[str, Any]]]] = {}
 
 
 def fetch_bot_info() -> None:
@@ -106,38 +118,392 @@ def fetch_feishu_chat_name(chat_id: str) -> str | None:
     return None
 
 
-def _extract_snippet_from_raw_msg(mtype: str, raw_body: str) -> str:
+def _extract_interactive_text(obj: Any, pieces: list[str], depth: int = 0) -> None:
+    """Recursively extract readable text from Feishu interactive cards (schema 2.0, raw_card_content, or v1)."""
+    if depth > 8 or obj is None or len(pieces) >= 60:
+        return
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s:
+            pieces.append(s)
+        return
+    if isinstance(obj, list):
+        inline_buf: list[str] = []
+        for item in obj:
+            if isinstance(item, dict) and item.get("tag") in ("text", "a", "at"):
+                t = str(item.get("text") or item.get("user_name") or "").strip()
+                if item.get("tag") == "at" and t and not t.startswith("@"):
+                    t = f"@{t}"
+                if t:
+                    inline_buf.append(t)
+            else:
+                if inline_buf:
+                    pieces.append("".join(inline_buf))
+                    inline_buf = []
+                _extract_interactive_text(item, pieces, depth + 1)
+        if inline_buf:
+            pieces.append("".join(inline_buf))
+        return
+    if not isinstance(obj, dict):
+        return
+
+    # Feishu `card_msg_content_type="raw_card_content"` wraps schema 2.0 JSON inside `json_card`
+    raw_jc = obj.get("json_card")
+    if raw_jc:
+        if isinstance(raw_jc, str):
+            try:
+                parsed_jc = json.loads(raw_jc)
+            except Exception:
+                parsed_jc = None
+        elif isinstance(raw_jc, dict):
+            parsed_jc = raw_jc
+        else:
+            parsed_jc = None
+        if isinstance(parsed_jc, dict):
+            _extract_interactive_text(parsed_jc, pieces, depth + 1)
+            return
+
+    header = obj.get("header")
+    if isinstance(header, dict):
+        htitle = header.get("title")
+        if isinstance(htitle, dict):
+            c = str(htitle.get("content") or htitle.get("text") or "").strip()
+            if c:
+                pieces.append(c)
+        elif isinstance(htitle, str) and htitle.strip():
+            pieces.append(htitle.strip())
+
+    plain_title = obj.get("title")
+    if isinstance(plain_title, str) and plain_title.strip():
+        pieces.append(plain_title.strip())
+
+    # Leaf content fields
+    content_val = obj.get("content")
+    if isinstance(content_val, str) and content_val.strip():
+        pieces.append(content_val.strip())
+    text_val = obj.get("text")
+    if isinstance(text_val, dict):
+        tc = str(text_val.get("content") or text_val.get("text") or "").strip()
+        if tc:
+            pieces.append(tc)
+    elif isinstance(text_val, str) and text_val.strip():
+        pieces.append(text_val.strip())
+
+    # Nested containers
+    body = obj.get("body")
+    if isinstance(body, dict):
+        _extract_interactive_text(body.get("elements"), pieces, depth + 1)
+    for key in ("elements", "columns", "fields"):
+        sub = obj.get(key)
+        if isinstance(sub, (list, dict)):
+            _extract_interactive_text(sub, pieces, depth + 1)
+
+
+def _apply_mention_names(text: str, mentions) -> str:
+    """Replace Feishu `@_user_1` placeholders with readable `@Name` labels."""
+    if not text or not mentions:
+        return text
+    out = text
+    for m in mentions:
+        key = getattr(m, "key", "") or ""
+        name = str(getattr(m, "name", "") or "").strip()
+        if key and name:
+            out = out.replace(key, f"@{name}")
+    return out
+
+
+def _extract_snippet_from_raw_msg(
+    mtype: str,
+    raw_body: str,
+    mentions=None,
+    max_chars: int = 500,
+) -> str:
     try:
         obj = json.loads(raw_body or "{}")
     except Exception:
         obj = {}
     if not isinstance(obj, dict):
-        return (raw_body or "").strip()[:400]
+        return (raw_body or "").strip()[:max_chars]
     if mtype == "text":
-        return str(obj.get("text") or "").strip()[:500]
+        txt = _apply_mention_names(str(obj.get("text") or "").strip(), mentions)
+        return txt[:max_chars]
     if mtype == "post":
-        txt, _, _ = parse_post_content(obj)
-        return txt[:500]
+        txt, _, _ = parse_post_content(obj, mentions=mentions)
+        return txt[:max_chars]
     if mtype == "interactive":
-        # Extract markdown/text strings from Feishu card JSON (v1 or schema 2.0)
         pieces: list[str] = []
-        title = ((obj.get("header") or {}).get("title") or {}).get("content")
-        if isinstance(title, str) and title.strip():
-            pieces.append(title.strip())
-        elems = ((obj.get("body") or {}).get("elements")) or obj.get("elements") or []
-        if isinstance(elems, list):
-            for el in elems:
-                if isinstance(el, dict):
-                    c = el.get("content") or (el.get("text") or {}).get("content") if isinstance(el.get("text"), dict) else el.get("content")
-                    if isinstance(c, str) and c.strip():
-                        pieces.append(c.strip())
-        return "\n".join(pieces).strip()[:500] or "[交互卡片消息]"
+        _extract_interactive_text(obj, pieces)
+        deduped: list[str] = []
+        for p in pieces:
+            if not deduped or deduped[-1] != p:
+                deduped.append(p)
+        return "\n".join(deduped).strip()[:max_chars] or "[交互卡片消息]"
     if mtype == "image":
         return "[图片消息]"
     if mtype == "file":
         fn = str(obj.get("file_name") or "").strip()
         return f"[文件：{fn}]" if fn else "[文件消息]"
+    if mtype == "audio":
+        return "[语音消息]"
+    if mtype == "media":
+        return "[视频消息]"
+    if mtype == "sticker":
+        return "[表情包]"
+    if mtype == "share_chat":
+        return "[分享群名片]"
+    if mtype == "system":
+        return ""
     return f"[{mtype or '消息'}]"
+
+
+def invalidate_chat_history_cache(chat_id: str = "") -> None:
+    """Clear cached im.v1.message.list entries for one chat or all chats."""
+    with _chat_history_lock:
+        if not chat_id:
+            _chat_history_cache.clear()
+            return
+        for k in [k for k in _chat_history_cache if k[0] == chat_id]:
+            _chat_history_cache.pop(k, None)
+
+
+def list_bot_chats(page_size: int = 50, max_items: int = 100) -> tuple[bool, list[dict[str, Any]], str]:
+    """List Feishu group chats this bot belongs to via `im.v1.chat.list`."""
+    if not state.api_client:
+        return False, [], "Feishu API client 未初始化"
+    eff_ps = max(1, min(int(page_size), 100))
+    eff_max = max(1, min(int(max_items), 200))
+    results: list[dict[str, Any]] = []
+    page_token = ""
+    try:
+        while len(results) < eff_max:
+            rb = ListChatRequest.builder().page_size(min(eff_ps, eff_max - len(results)))
+            if page_token:
+                rb = rb.page_token(page_token)
+            resp = state.api_client.im.v1.chat.list(rb.build())
+            if not resp.success():
+                err = f"code={getattr(resp, 'code', '?')} msg={getattr(resp, 'msg', '?')}"
+                return False, results, err
+            data = getattr(resp, "data", None)
+            items = (getattr(data, "items", None) or []) if data else []
+            for it in items:
+                results.append({
+                    "chat_id": str(getattr(it, "chat_id", "") or "").strip(),
+                    "name": str(getattr(it, "name", "") or "").strip(),
+                    "description": str(getattr(it, "description", "") or "").strip(),
+                    "owner_id": str(getattr(it, "owner_id", "") or "").strip(),
+                    "chat_mode": str(getattr(it, "chat_mode", "") or "").strip(),
+                    "external": bool(getattr(it, "external", False)),
+                })
+            has_more = bool(getattr(data, "has_more", False)) if data else False
+            page_token = str(getattr(data, "page_token", "") or "").strip() if data else ""
+            if not has_more or not page_token:
+                break
+        return True, results[:eff_max], ""
+    except Exception as exc:
+        state.log.warning("im.v1.chat.list error: %s", exc)
+        return False, results, str(exc)
+
+
+def list_chat_members(chat_id: str, page_size: int = 100, max_items: int = 200) -> tuple[bool, list[dict[str, Any]], str]:
+    """List human members of a Feishu group chat via `im.v1.chat_members.get`."""
+    if not state.api_client or not chat_id:
+        return False, [], "缺少 api_client 或 chat_id"
+    eff_ps = max(1, min(int(page_size), 100))
+    eff_max = max(1, min(int(max_items), 300))
+    results: list[dict[str, Any]] = []
+    page_token = ""
+    try:
+        while len(results) < eff_max:
+            rb = (
+                GetChatMembersRequest.builder()
+                .chat_id(chat_id)
+                .member_id_type("open_id")
+                .page_size(min(eff_ps, eff_max - len(results)))
+            )
+            if page_token:
+                rb = rb.page_token(page_token)
+            resp = state.api_client.im.v1.chat_members.get(rb.build())
+            if not resp.success():
+                err = f"code={getattr(resp, 'code', '?')} msg={getattr(resp, 'msg', '?')}"
+                return False, results, err
+            data = getattr(resp, "data", None)
+            items = (getattr(data, "items", None) or []) if data else []
+            for it in items:
+                results.append({
+                    "member_id": str(getattr(it, "member_id", "") or "").strip(),
+                    "member_id_type": str(getattr(it, "member_id_type", "") or "open_id").strip(),
+                    "name": str(getattr(it, "name", "") or "").strip(),
+                })
+            has_more = bool(getattr(data, "has_more", False)) if data else False
+            page_token = str(getattr(data, "page_token", "") or "").strip() if data else ""
+            if not has_more or not page_token:
+                break
+        return True, results[:eff_max], ""
+    except Exception as exc:
+        state.log.warning("im.v1.chat_members.get error (%s): %s", chat_id[:12], exc)
+        return False, results, str(exc)
+
+
+def invite_chat_members(
+    chat_id: str,
+    member_ids: list[str],
+    member_id_type: str = "open_id",
+) -> tuple[bool, dict[str, list[str]], str]:
+    """
+    Invite users (`member_id_type='open_id'`) or bots (`member_id_type='app_id'`) into a Feishu group
+    via `im.v1.chat_members.create`.
+    """
+    if not state.api_client or not chat_id:
+        return False, {}, "缺少 api_client 或 chat_id"
+    id_type = (member_id_type or "open_id").strip().lower()
+    if id_type not in ("open_id", "app_id", "user_id", "union_id"):
+        return False, {}, f"不支持的 member_id_type: {id_type}"
+    clean_ids: list[str] = []
+    for raw in member_ids or []:
+        s = str(raw or "").strip()
+        if s and s not in clean_ids:
+            clean_ids.append(s)
+    if not clean_ids:
+        return False, {}, "缺少待邀请成员 ID"
+    try:
+        req = (
+            CreateChatMembersRequest.builder()
+            .chat_id(chat_id)
+            .member_id_type(id_type)
+            .succeed_type(0)
+            .request_body(CreateChatMembersRequestBody.builder().id_list(clean_ids).build())
+            .build()
+        )
+        resp = state.api_client.im.v1.chat_members.create(req)
+        if not resp.success():
+            err = f"code={getattr(resp, 'code', '?')} msg={getattr(resp, 'msg', '?')}"
+            return False, {}, err
+        data = getattr(resp, "data", None)
+        invalid = [str(x) for x in (getattr(data, "invalid_id_list", None) or [])] if data else []
+        not_existed = [str(x) for x in (getattr(data, "not_existed_id_list", None) or [])] if data else []
+        pending = [str(x) for x in (getattr(data, "pending_approval_id_list", None) or [])] if data else []
+        not_done = set(invalid) | set(not_existed) | set(pending)
+        invited = [x for x in clean_ids if x not in not_done]
+        return (
+            True,
+            {
+                "invited": invited,
+                "invalid_id_list": invalid,
+                "not_existed_id_list": not_existed,
+                "pending_approval_id_list": pending,
+            },
+            "",
+        )
+    except Exception as exc:
+        state.log.warning("im.v1.chat_members.create error (%s): %s", chat_id[:12], exc)
+        return False, {}, str(exc)
+
+
+def fetch_chat_history(
+    chat_id: str,
+    limit: int = 15,
+    use_cache: bool = False,
+    cache_ttl_secs: float = 12.0,
+    include_system: bool = False,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    """
+    Fetch real group chat message history (including external bots' messages) via `im.v1.message.list`.
+    Returns `(ok, messages_oldest_to_newest, error_msg)`.
+    """
+    if not state.api_client or not chat_id:
+        return False, [], "缺少 api_client 或 chat_id"
+    eff_limit = max(1, min(int(limit), 50))
+    if use_cache and state.chat_history_api_disabled:
+        return False, [], "im.v1.message.list scope unavailable"
+
+    now = time.time()
+    cache_key = (chat_id, eff_limit)
+    if use_cache and cache_ttl_secs > 0:
+        with _chat_history_lock:
+            cached = _chat_history_cache.get(cache_key)
+            if cached and (now - cached[0]) <= cache_ttl_secs:
+                return True, [dict(x) for x in cached[1]], ""
+
+    try:
+        fetch_n = min(50, eff_limit + 6)
+        rb = (
+            ListMessageRequest.builder()
+            .container_id_type("chat")
+            .container_id(chat_id)
+            .sort_type("ByCreateTimeDesc")
+            .page_size(fetch_n)
+        )
+        if hasattr(rb, "card_msg_content_type"):
+            rb = rb.card_msg_content_type("raw_card_content")
+        if hasattr(rb, "with_sender_name"):
+            rb = rb.with_sender_name(True)
+        resp = state.api_client.im.v1.message.list(rb.build())
+        if not resp.success():
+            code = getattr(resp, "code", None)
+            err = f"code={code} msg={getattr(resp, 'msg', '?')}"
+            if use_cache and code in _SCOPE_ERR_CODES:
+                state.chat_history_api_disabled = True
+                state.log.info(
+                    "Feishu im.v1.message.list scope unavailable (code=%s); falling back to local group_bus only.",
+                    code,
+                )
+            return False, [], err
+
+        data = getattr(resp, "data", None)
+        raw_items = (getattr(data, "items", None) or []) if data else []
+        parsed: list[dict[str, Any]] = []
+        for it in raw_items:
+            if getattr(it, "deleted", False):
+                continue
+            mtype = str(getattr(it, "msg_type", "") or "").strip()
+            if mtype == "system" and not include_system:
+                continue
+            body = getattr(it, "body", None)
+            raw_content = str(getattr(body, "content", "") or "") if body else ""
+            snippet = _extract_snippet_from_raw_msg(
+                mtype,
+                raw_content,
+                mentions=getattr(it, "mentions", None),
+                max_chars=500,
+            )
+            if not snippet:
+                continue
+            sender = getattr(it, "sender", None)
+            stype = str(getattr(sender, "sender_type", "") or "").strip().lower()
+            sid = str(getattr(sender, "id", "") or "").strip()
+            sid_type = str(getattr(sender, "id_type", "") or "").strip().lower()
+            sname = str(getattr(sender, "sender_name", "") or "").strip()
+            raw_ct = str(getattr(it, "create_time", "") or "").strip()
+            created_at = 0.0
+            try:
+                val = float(raw_ct)
+                created_at = val / 1000.0 if val > 1e11 else val
+            except Exception:
+                created_at = 0.0
+            parsed.append({
+                "msg_id": str(getattr(it, "message_id", "") or "").strip(),
+                "sender_id": sid,
+                "sender_id_type": sid_type,
+                "sender_type": stype,
+                "sender_name": sname,
+                "msg_type": mtype,
+                "content": snippet,
+                "parent_id": str(getattr(it, "parent_id", "") or "").strip(),
+                "created_at": created_at,
+            })
+            if len(parsed) >= eff_limit:
+                break
+
+        parsed.reverse()  # chronological: oldest -> newest
+        if use_cache and cache_ttl_secs > 0:
+            with _chat_history_lock:
+                if len(_chat_history_cache) > 64:
+                    _chat_history_cache.clear()
+                _chat_history_cache[cache_key] = (now, [dict(x) for x in parsed])
+        return True, parsed, ""
+    except Exception as exc:
+        state.log.debug("im.v1.message.list (%s) error: %s", chat_id[:12], exc)
+        return False, [], str(exc)
 
 
 def fetch_message_snippet(message_id: str) -> tuple[str, str] | None:
@@ -148,8 +514,10 @@ def fetch_message_snippet(message_id: str) -> tuple[str, str] | None:
     if not state.api_client or not message_id:
         return None
     try:
-        req = GetMessageRequest.builder().message_id(message_id).build()
-        resp = state.api_client.im.v1.message.get(req)
+        rb = GetMessageRequest.builder().message_id(message_id)
+        if hasattr(rb, "card_msg_content_type"):
+            rb = rb.card_msg_content_type("raw_card_content")
+        resp = state.api_client.im.v1.message.get(rb.build())
         if not resp.success() or not resp.data:
             return None
         items = getattr(resp.data, "items", None) or []
@@ -159,13 +527,21 @@ def fetch_message_snippet(message_id: str) -> tuple[str, str] | None:
         mtype = str(getattr(item, "msg_type", "") or "")
         body = getattr(item, "body", None)
         raw_content = str(getattr(body, "content", "") or "") if body else ""
-        snippet = _extract_snippet_from_raw_msg(mtype, raw_content)
+        snippet = _extract_snippet_from_raw_msg(
+            mtype,
+            raw_content,
+            mentions=getattr(item, "mentions", None),
+        )
         if not snippet:
             return None
         sender = getattr(item, "sender", None)
         stype = str(getattr(sender, "sender_type", "") or "").lower()
         sid = str(getattr(sender, "id", "") or "")
-        sender_lbl = "机器人" if stype == "app" else (f"成员_{state.short_id(sid)}" if sid else "群成员")
+        sname = str(getattr(sender, "sender_name", "") or "").strip()
+        if stype == "app":
+            sender_lbl = f"🤖{sname}" if sname else "机器人"
+        else:
+            sender_lbl = sname or (f"成员_{state.short_id(sid)}" if sid else "群成员")
         return sender_lbl, snippet
     except Exception as exc:
         state.log.debug("im.v1.message.get (%s) ignored: %s", message_id[:12], exc)
@@ -478,9 +854,10 @@ def send_reply(
     require_uid: int | None = None,
     base_dir: Path | None = None,
     prefer_plain_text: bool = False,
-) -> None:
+) -> str:
     if not state.api_client:
-        return
+        return ""
+    sent_msg_id = ""
     if image_allowed_roots:
         cleaned_text, image_paths = media.extract_images(
             text,
@@ -547,6 +924,8 @@ def send_reply(
                     )
                     resp = state.api_client.im.v1.message.create(req)
                 ok_p = resp.success()
+                if ok_p and not sent_msg_id:
+                    sent_msg_id = str(getattr(getattr(resp, "data", None), "message_id", "") or "").strip()
                 if not ok_p:
                     state.log.warning("plain text send failed code=%s msg=%s", resp.code, resp.msg)
             except Exception as exc:
@@ -575,6 +954,8 @@ def send_reply(
                         )
                         resp = state.api_client.im.v1.message.reply(req)
                         ok = resp.success()
+                        if ok and not sent_msg_id:
+                            sent_msg_id = str(getattr(getattr(resp, "data", None), "message_id", "") or "").strip()
                         if not ok:
                             state.log.warning("card reply failed code=%s msg=%s", resp.code, resp.msg)
                     else:
@@ -592,6 +973,8 @@ def send_reply(
                         )
                         resp = state.api_client.im.v1.message.create(req)
                         ok = resp.success()
+                        if ok and not sent_msg_id:
+                            sent_msg_id = str(getattr(getattr(resp, "data", None), "message_id", "") or "").strip()
                         if not ok:
                             state.log.warning("card create failed code=%s msg=%s", resp.code, resp.msg)
                 except Exception as exc:
@@ -611,7 +994,9 @@ def send_reply(
                             )
                             .build()
                         )
-                        state.api_client.im.v1.message.create(req)
+                        fb_resp = state.api_client.im.v1.message.create(req)
+                        if fb_resp.success() and not sent_msg_id:
+                            sent_msg_id = str(getattr(getattr(fb_resp, "data", None), "message_id", "") or "").strip()
                     except Exception as exc2:
                         state.log.error("plain text fallback failed: %s", exc2)
             sent_text = True
@@ -689,6 +1074,7 @@ def send_reply(
                 state.api_client.im.v1.message.create(req)
             except Exception as exc4:
                 state.log.error("file error fallback failed: %s", exc4)
+    return sent_msg_id
 
 
 def download_message_image(

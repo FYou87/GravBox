@@ -92,6 +92,13 @@ class GroupBus:
         max_chars = max(200, min(int(cfg.get("context_chars", _DEFAULT_CONTEXT_CHARS)), 6000))
         return max_msgs, max_chars
 
+    def is_feishu_history_sync_enabled(self) -> bool:
+        return bool(self.get_config().get("feishu_history_sync", True))
+
+    def get_feishu_history_cache_secs(self) -> float:
+        raw = float(self.get_config().get("feishu_history_cache_secs", 12.0))
+        return max(0.0, min(raw, 120.0))
+
     def get_db_path(self) -> Path:
         cfg = self.get_config()
         raw = str(cfg.get("db_path") or os.environ.get("GRAVBOX_GROUP_BUS_DB") or "").strip()
@@ -142,6 +149,7 @@ class GroupBus:
                 bot_name TEXT NOT NULL,
                 backend TEXT NOT NULL,
                 bot_open_id TEXT NOT NULL DEFAULT '',
+                bot_app_id TEXT NOT NULL DEFAULT '',
                 last_seen REAL NOT NULL
             );
 
@@ -185,8 +193,18 @@ class GroupBus:
             CREATE INDEX IF NOT EXISTS idx_bmc_ts ON bus_msg_claims(claimed_at);
             """
         )
+        # Idempotent migration for pre-v2.1 group_bus.db lacking bot_app_id column
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(bus_bots)").fetchall()}
+        if "bot_app_id" not in cols:
+            conn.execute("ALTER TABLE bus_bots ADD COLUMN bot_app_id TEXT NOT NULL DEFAULT ''")
 
-    def heartbeat(self, bot_name: str, backend_name: str, bot_open_id: str = "") -> None:
+    def heartbeat(
+        self,
+        bot_name: str,
+        backend_name: str,
+        bot_open_id: str = "",
+        bot_app_id: str = "",
+    ) -> None:
         if not self.is_enabled():
             return
         handle = self.get_bot_handle()
@@ -197,15 +215,16 @@ class GroupBus:
                 try:
                     conn.execute(
                         """
-                        INSERT INTO bus_bots(bot_handle, bot_name, backend, bot_open_id, last_seen)
-                        VALUES (?, ?, ?, ?, ?)
+                        INSERT INTO bus_bots(bot_handle, bot_name, backend, bot_open_id, bot_app_id, last_seen)
+                        VALUES (?, ?, ?, ?, ?, ?)
                         ON CONFLICT(bot_handle) DO UPDATE SET
                             bot_name=excluded.bot_name,
                             backend=excluded.backend,
-                            bot_open_id=excluded.bot_open_id,
+                            bot_open_id=CASE WHEN excluded.bot_open_id != '' THEN excluded.bot_open_id ELSE bus_bots.bot_open_id END,
+                            bot_app_id=CASE WHEN excluded.bot_app_id != '' THEN excluded.bot_app_id ELSE bus_bots.bot_app_id END,
                             last_seen=excluded.last_seen
                         """,
-                        (handle, bot_name or handle, backend_name, bot_open_id or "", now),
+                        (handle, bot_name or handle, backend_name, bot_open_id or "", bot_app_id or "", now),
                     )
                 finally:
                     conn.close()
@@ -221,7 +240,7 @@ class GroupBus:
                 conn = self._connect()
                 try:
                     rows = conn.execute(
-                        "SELECT bot_handle, bot_name, backend, bot_open_id, last_seen "
+                        "SELECT bot_handle, bot_name, backend, bot_open_id, bot_app_id, last_seen "
                         "FROM bus_bots WHERE last_seen >= ? ORDER BY bot_handle ASC",
                         (cutoff,),
                     ).fetchall()
@@ -230,6 +249,41 @@ class GroupBus:
                     conn.close()
             except Exception:
                 return []
+
+    def list_all_bots(self) -> list[dict[str, Any]]:
+        if not self.is_enabled():
+            return []
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    rows = conn.execute(
+                        "SELECT bot_handle, bot_name, backend, bot_open_id, bot_app_id, last_seen "
+                        "FROM bus_bots ORDER BY last_seen DESC"
+                    ).fetchall()
+                    return [dict(r) for r in rows]
+                finally:
+                    conn.close()
+            except Exception:
+                return []
+
+    def list_known_bots_by_app_id(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for row in self.list_all_bots():
+            aid = str(row.get("bot_app_id") or "").strip()
+            if aid:
+                out[aid] = row
+        return out
+
+    def get_bot_record(self, raw_target: str) -> dict[str, Any] | None:
+        """Resolve a bot handle or display name to its full `bus_bots` record (including `bot_app_id`)."""
+        handle = self.resolve_bot_handle(raw_target)
+        if not handle:
+            return None
+        for row in self.list_all_bots():
+            if str(row.get("bot_handle") or "").strip().lower() == handle:
+                return row
+        return None
 
     def resolve_bot_handle(self, raw_target: str) -> str:
         """Resolve a bot handle OR display name (including Chinese/partial names) to a registered `bot_handle`."""
@@ -352,6 +406,23 @@ class GroupBus:
             except Exception as exc:
                 state.log.debug("group_bus record_message ignored: %s", exc)
 
+    def update_message_id(self, chat_id: str, old_msg_id: str, new_msg_id: str) -> None:
+        """Replace a synthetic bot msg_id with the real Feishu `om_...` message_id for exact API dedup."""
+        if not self.is_enabled() or not chat_id or not old_msg_id or not new_msg_id or old_msg_id == new_msg_id:
+            return
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        "UPDATE OR IGNORE group_messages SET msg_id = ? WHERE chat_id = ? AND msg_id = ?",
+                        (new_msg_id, chat_id, old_msg_id),
+                    )
+                finally:
+                    conn.close()
+            except Exception as exc:
+                state.log.debug("group_bus update_message_id ignored: %s", exc)
+
     def get_message_by_id(self, chat_id: str, msg_id: str) -> dict[str, Any] | None:
         if not self.is_enabled() or not chat_id or not msg_id:
             return None
@@ -421,23 +492,132 @@ class GroupBus:
             except Exception:
                 return 0
 
-    def format_recent_timeline_block(self, chat_id: str, exclude_msg_id: str = "") -> str:
-        """Build a compact recent group timeline snippet (including other bots' replies)."""
+    def resolve_feishu_sender_label(
+        self,
+        msg: dict[str, Any],
+        users_map: dict[str, Any] | None = None,
+        bots_by_app_id: dict[str, dict[str, Any]] | None = None,
+    ) -> str:
+        """Resolve a human/bot display tag for an `im.v1.message.list` record."""
+        stype = str(msg.get("sender_type") or "").strip().lower()
+        sid = str(msg.get("sender_id") or "").strip()
+        sname = str(msg.get("sender_name") or "").strip()
+        if stype == "app":
+            with state.cfg_lock:
+                self_app_id = str(state.cfg.get("app_id") or "").strip()
+            if self_app_id and sid == self_app_id:
+                return f"🤖@{self.get_bot_handle()}"
+            bmap = bots_by_app_id if bots_by_app_id is not None else self.list_known_bots_by_app_id()
+            if sid and sid in bmap:
+                return f"🤖@{bmap[sid]['bot_handle']}"
+            if sname:
+                return f"🤖{sname}"
+            return f"🤖外部机器人_{state.short_id(sid)}" if sid else "🤖机器人"
+        if users_map and sid:
+            u = users_map.get(sid)
+            if isinstance(u, dict):
+                lbl = str(u.get("alias") or u.get("feishu_name") or "").strip()
+                if lbl:
+                    return lbl
+        if sname:
+            return sname
+        return f"用户_{state.short_id(sid)}" if sid else "群成员"
+
+    def format_recent_timeline_block(
+        self,
+        chat_id: str,
+        exclude_msg_id: str = "",
+        feishu_messages: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """
+        Build a compact recent group timeline snippet merging local `group_bus` records
+        with optional live Feishu `im.v1.message.list` messages (including external bots!).
+        """
         max_msgs, max_chars = self.get_context_limits()
         if max_msgs == 0:
             return ""
-        msgs = self.get_recent_messages(chat_id, limit=max_msgs, exclude_msg_id=exclude_msg_id)
-        if not msgs:
+        local_msgs = self.get_recent_messages(chat_id, limit=max_msgs, exclude_msg_id=exclude_msg_id)
+        entries: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for idx, m in enumerate(local_msgs):
+            mid = str(m.get("msg_id") or "").strip()
+            if exclude_msg_id and mid == exclude_msg_id:
+                continue
+            tag = f"🤖@{m['bot_handle']}" if m["sender_kind"] == "bot" and m["bot_handle"] else str(m["sender_name"])
+            entries.append({
+                "msg_id": mid,
+                "tag": tag,
+                "content": str(m.get("content") or ""),
+                "created_at": float(m.get("created_at") or 0.0),
+                "seq": idx,
+                "source": "bus",
+            })
+            if mid:
+                seen_ids.add(mid)
+
+        if feishu_messages:
+            with state.acl_lock:
+                users_map = (state.load_acl().get("users") or {})
+            bots_by_app_id = self.list_known_bots_by_app_id()
+            base_seq = len(entries)
+            for idx, fm in enumerate(feishu_messages):
+                mid = str(fm.get("msg_id") or "").strip()
+                if exclude_msg_id and mid == exclude_msg_id:
+                    continue
+                if mid and mid in seen_ids:
+                    # Upgrade generic local `用户_xxxxxx` label if Feishu returned real sender_name
+                    fm_name = str(fm.get("sender_name") or "").strip()
+                    if fm_name:
+                        for ex in entries:
+                            if ex["msg_id"] == mid and ex["tag"].startswith("用户_"):
+                                ex["tag"] = self.resolve_feishu_sender_label(fm, users_map, bots_by_app_id)
+                                break
+                    continue
+                content = str(fm.get("content") or "").strip()
+                if not content:
+                    continue
+                tag = self.resolve_feishu_sender_label(fm, users_map, bots_by_app_id)
+                f_ts = float(fm.get("created_at") or 0.0)
+                norm_prefix = re.sub(r"\s+", " ", content)[:40]
+                # Fuzzy-dedup against legacy synthetic `bot_<handle>_...` records within 30s
+                dup_synth = False
+                if str(fm.get("sender_type") or "").lower() == "app":
+                    for ex in entries:
+                        if (
+                            ex["source"] == "bus"
+                            and ex["msg_id"].startswith("bot_")
+                            and ex["tag"] == tag
+                            and re.sub(r"\s+", " ", ex["content"])[:40] == norm_prefix
+                            and (f_ts == 0.0 or ex["created_at"] == 0.0 or abs(ex["created_at"] - f_ts) <= 30.0)
+                        ):
+                            dup_synth = True
+                            break
+                if dup_synth:
+                    continue
+                entries.append({
+                    "msg_id": mid,
+                    "tag": tag,
+                    "content": content,
+                    "created_at": f_ts,
+                    "seq": base_seq + idx,
+                    "source": "feishu",
+                })
+                if mid:
+                    seen_ids.add(mid)
+            entries.sort(key=lambda e: (e["created_at"], e["seq"]))
+            if len(entries) > max_msgs:
+                entries = entries[-max_msgs:]
+
+        if not entries:
             return ""
 
         lines: list[str] = []
         used = 0
-        for m in reversed(msgs):
-            tag = f"🤖@{m['bot_handle']}" if m["sender_kind"] == "bot" and m["bot_handle"] else m["sender_name"]
-            snippet = re.sub(r"\s+", " ", str(m["content"])).strip()
+        for e in reversed(entries):
+            snippet = re.sub(r"\s+", " ", str(e["content"])).strip()
             if len(snippet) > 320:
                 snippet = snippet[:317] + "…"
-            line = f"- {tag}: {snippet}"
+            line = f"- {e['tag']}: {snippet}"
             if used + len(line) > max_chars and lines:
                 break
             lines.append(line)
@@ -447,7 +627,7 @@ class GroupBus:
             return ""
         lines.reverse()
         return (
-            "[本群近期上下文时间线（含未 @ 你的群友讨论与其他协作成员回复，供衔接语境）]\n"
+            "[本群近期上下文时间线（含未 @ 你的群友讨论、其他协作机器人与外部机器人回复，供衔接语境）]\n"
             + "\n".join(lines)
             + "\n[/近期上下文]"
         )

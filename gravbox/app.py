@@ -285,10 +285,27 @@ def _process_message_locked(
     quoted_block = _resolve_quoted_block(ctx, parent_id) if parent_id else ""
     body_with_quote = f"{quoted_block}\n{prompt_text}" if quoted_block else prompt_text
 
-    # Bidirectional scoped memory bridge + Group Shared Timeline (host-side read-only injection)
+    # Bidirectional scoped memory bridge + Safe True Group Presence + Group Shared Timeline
     if ctx.chat_type == "group":
+        shared_ctx_block = memory_bridge.build_group_shared_context_block(ctx.chat_id)
         roster_block = group_bus.format_online_bots_block()
-        timeline_block = group_bus.format_recent_timeline_block(ctx.chat_id, exclude_msg_id=msg_id)
+        feishu_hist: list[dict[str, Any]] | None = None
+        if state.api_client and group_bus.is_feishu_history_sync_enabled():
+            max_hist_msgs, _ = group_bus.get_context_limits()
+            if max_hist_msgs > 0:
+                ok_hist, hist_items, _ = feishu_io.fetch_chat_history(
+                    ctx.chat_id,
+                    limit=max_hist_msgs,
+                    use_cache=True,
+                    cache_ttl_secs=group_bus.get_feishu_history_cache_secs(),
+                )
+                if ok_hist:
+                    feishu_hist = hist_items
+        timeline_block = group_bus.format_recent_timeline_block(
+            ctx.chat_id,
+            exclude_msg_id=msg_id,
+            feishu_messages=feishu_hist,
+        )
         if not handoff_meta and text:
             group_bus.record_message(
                 chat_id=ctx.chat_id,
@@ -320,7 +337,7 @@ def _process_message_locked(
                     "[群聊自然对话：像群友一样顺着最新话茬简短自然接话；日常闲聊直接用自然口语，不必强行用 Markdown 标题或列表排版。]\n"
                     + core_prompt
                 )
-        prefix_parts = [p for p in (roster_block, timeline_block) if p]
+        prefix_parts = [p for p in (shared_ctx_block, roster_block, timeline_block) if p]
         agent_prompt = ("\n\n".join(prefix_parts) + "\n\n" + core_prompt) if prefix_parts else core_prompt
     else:
         agent_prompt = memory_bridge.build_dm_prompt_with_group_memories(ctx, body_with_quote)
@@ -445,6 +462,7 @@ def _process_message_locked(
         reply = plugin_manager.run_after_reply(ctx, reply, eff_api)
 
     # Record bot's own group reply into shared Group Bus timeline BEFORE appending UI handoff footer
+    bot_msg_id = ""
     if ok and ctx.chat_type == "group" and reply:
         bot_msg_id = f"bot_{group_bus.get_bot_handle()}_{int(time.time() * 1000)}_{state.short_id(msg_id)}"
         group_bus.record_message(
@@ -494,7 +512,7 @@ def _process_message_locked(
         if not is_explicit_mention and not parent_id:
             reply_target = ""
 
-    feishu_io.send_reply(
+    sent_msg_id = feishu_io.send_reply(
         ctx.chat_id,
         reply_target,
         final_reply,
@@ -507,6 +525,10 @@ def _process_message_locked(
         base_dir=ctx.workspace_dir,
         prefer_plain_text=prefer_plain,
     )
+    if ctx.chat_type == "group":
+        if bot_msg_id and sent_msg_id:
+            group_bus.update_message_id(ctx.chat_id, bot_msg_id, sent_msg_id)
+        feishu_io.invalidate_chat_history_cache(ctx.chat_id)
     return ok
 
 
@@ -542,7 +564,14 @@ def _group_bus_loop() -> None:
                 now = time.time()
                 if (now - last_hb) >= 30.0:
                     guest_b = backends.get_guest_backend()
-                    group_bus.heartbeat(state.bot_name or group_bus.get_bot_handle(), guest_b.name, state.bot_open_id)
+                    with state.cfg_lock:
+                        self_aid = str(state.cfg.get("app_id") or "")
+                    group_bus.heartbeat(
+                        state.bot_name or group_bus.get_bot_handle(),
+                        guest_b.name,
+                        state.bot_open_id,
+                        bot_app_id=self_aid,
+                    )
                     last_hb = now
                 handoff = group_bus.claim_next_handoff()
                 if handoff:
@@ -948,7 +977,12 @@ def main() -> None:
 
     if group_bus.is_enabled():
         _bus_stop_ev.clear()
-        group_bus.heartbeat(state.bot_name or group_bus.get_bot_handle(), guest_backend.name, state.bot_open_id)
+        group_bus.heartbeat(
+            state.bot_name or group_bus.get_bot_handle(),
+            guest_backend.name,
+            state.bot_open_id,
+            bot_app_id=app_id,
+        )
         bus_t = threading.Thread(target=_group_bus_loop, daemon=True)
         bus_t.start()
 

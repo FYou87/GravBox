@@ -7,7 +7,7 @@ import subprocess
 import time
 from typing import Any
 
-from . import backends, feishu_io, memory_bridge, models, state, subagents
+from . import backends, feishu_ctl, feishu_io, memory_bridge, models, state, subagents
 from .group_bus import group_bus
 from .plugins import PluginAPI, plugin_manager
 
@@ -62,6 +62,48 @@ def handle_admin_command(
     raw_text: str,
 ) -> tuple[bool, str, str | None]:
     """Owner-only user/group/plugin management commands (only reachable when ctx.is_owner_p2p is True)."""
+    if cmd == "/groups":
+        _, report = feishu_ctl.format_groups_report()
+        return True, report, "飞书群聊列表"
+
+    if cmd == "/members":
+        split2 = raw_text.split(None, 1)
+        if len(split2) < 2 or not split2[1].strip():
+            return True, "用法：`/members <群chat_id或后6位或群名关键词>`（先发 `/groups` 查看群列表）。", "参数提示"
+        _, report = feishu_ctl.format_members_report(split2[1].strip())
+        return True, report, "群成员列表"
+
+    if cmd == "/invite":
+        if len(parts) < 3:
+            return (
+                True,
+                "用法：`/invite <群chat_id或后6位或群名> <目标1> [目标2 ...]`\n"
+                "目标支持：`cli_...`（飞书机器人 App ID）、`ou_...`（用户 Open ID）、同机协作机器人标识或昵称（如 `@zcode`、`@opencode`）、或已登记用户的昵称/ID后6位。",
+                "参数提示",
+            )
+        _, report = feishu_ctl.execute_invite_report(parts[1].strip(), parts[2:])
+        return True, report, "群聊邀请结果"
+
+    if cmd == "/history":
+        if len(parts) < 2:
+            return True, "用法：`/history <群chat_id或后6位或群名> [条数，默认15，上限50]`。", "参数提示"
+        limit = 15
+        chat_q = parts[1].strip()
+        if len(parts) >= 3:
+            if parts[-1].isdigit():
+                limit = int(parts[-1])
+                chat_q = " ".join(parts[1:-1]).strip()
+            else:
+                chat_q = " ".join(parts[1:]).strip()
+        _, report = feishu_ctl.format_history_report(chat_q, limit=limit)
+        return True, report, "飞书真实群消息"
+
+    if cmd == "/persona":
+        split2 = raw_text.split(None, 1)
+        body = split2[1].strip() if len(split2) >= 2 else ""
+        _, reply_txt, title_txt = feishu_ctl.format_persona_command(ctx, body)
+        return True, reply_txt, title_txt
+
     if cmd == "/plugins":
         loaded = plugin_manager.list_plugins()
         errors = plugin_manager.get_load_errors()
@@ -638,7 +680,9 @@ def handle_builtin_command(
         msg = (
             f"**GravBox（{active_backend.display_name}）管理员模式 · 可用方式**\n"
             "- **直接发自然语言 / 图片 / 图文 / 文件**：支持连续上下文、图片识别、附件分析与回传（自动只读同步你所在群的公共记忆）\n"
+            "- **`/persona [内容|clear]`**：查看/更新机器人共享公开人设（`PERSONA.md`，群聊下一秒实时同步，私密 `MEMORY.md` 永不进群）\n"
             "- **`/profile [内容|clear]`** · **`/sharememory [on|off]`**：设置管理员跨群公开画像（私密 `MEMORY.md` 永不进群）\n"
+            "- **`/groups` · `/members <群>` · `/invite <群> <人或机器人>` · `/history <群> [条数]`**：内置飞书群管（查群、查成员、拉人/拉机器人进群、读含外部机器人的真实群历史）\n"
             "- **`/model [编号|模型|default]`**：查看或自由切换当前模型（`/setmodel` 可给他人设置）\n"
             "- **`/task <长任务>`**（`/bg`）· **`/tasks [all]`** · **`/cancel <ID>`**：派发/管理后台异步子 Agent\n"
             f"{plugin_help}"
