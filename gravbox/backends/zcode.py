@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
-import re
-import subprocess
 from pathlib import Path
+import re
 
 from .. import state
 from .base import AgentBackend
@@ -18,7 +18,7 @@ _ZCODE_INVALID_CONV_PHRASES = (
     "no such session",
     "could not find session",
 )
-_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._\-/:]{2,80}$")
+_SAFE_MODEL_RE = re.compile(r"[^A-Za-z0-9._\-]")
 
 
 class ZCodeBackend(AgentBackend):
@@ -29,18 +29,85 @@ class ZCodeBackend(AgentBackend):
     default_models: tuple[tuple[str, str], ...] = (
         ("glm-5.4", "GLM-5.4"),
         ("glm-5.3", "GLM-5.3"),
+        ("glm-5.3-flash", "GLM-5.3 Flash"),
+        ("glm-5-turbo", "GLM-5 Turbo"),
         ("glm-4.7", "GLM-4.7"),
+        ("glm-4.5-air", "GLM-4.5 Air"),
     )
     inner_subagent_hint: str = (
         "若任务包含多个独立子模块、多文件编码或调研方向，优先使用 ZCode 内置子代理/规划拆解能力并行推进，完成后统一验证并汇总交付。"
     )
+
+    def _prepare_model_override_file(self, home_dir: Path, model: str, chown_guest: bool) -> str | None:
+        """
+        ZCode CLI v0.18+ selects models via `~/.zcode/v2/provider_config.json` and supports
+        per-invocation override via `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`. Generate a safe
+        0600 per-model config file so concurrent sessions never race on the shared config.
+        """
+        base_cfg = home_dir / ".zcode" / "v2" / "provider_config.json"
+        if not base_cfg.is_file():
+            return None
+        try:
+            raw = json.loads(base_cfg.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return None
+            cfg_body = raw.get("config")
+            if not isinstance(cfg_body, dict):
+                return None
+            sel = cfg_body.get("defaultModelSelection")
+            if isinstance(sel, dict) and str(sel.get("modelId") or "").strip() == model:
+                return None
+
+            cloned = copy.deepcopy(raw)
+            c_body = cloned["config"]
+            c_sel = c_body.setdefault("defaultModelSelection", {})
+            c_sel["modelId"] = model
+            if not c_sel.get("providerId"):
+                rules = (c_body.get("providerConfigRules") or {}).get("providerRules") or []
+                if rules and isinstance(rules[0], dict) and rules[0].get("providerId"):
+                    c_sel["providerId"] = rules[0]["providerId"]
+
+            # Ensure model is present in personalModelIds of the target provider
+            target_pid = c_sel.get("providerId")
+            for rule in (c_body.get("providerConfigRules") or {}).get("providerRules") or []:
+                if isinstance(rule, dict) and (not target_pid or rule.get("providerId") == target_pid):
+                    p_ids = (rule.get("config") or {}).get("personalModelIds")
+                    if isinstance(p_ids, list) and model not in p_ids:
+                        p_ids.append(model)
+                    break
+
+            safe_m = _SAFE_MODEL_RE.sub("_", model)[:48] or "custom"
+            out_path = base_cfg.parent / f"provider_config.model_{safe_m}.json"
+            tmp = out_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cloned, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            if chown_guest:
+                uid, gid = state.get_guest_uid_gid()
+                os.chown(tmp, uid, gid)
+            os.replace(tmp, out_path)
+            os.chmod(out_path, 0o600)
+            if chown_guest:
+                uid, gid = state.get_guest_uid_gid()
+                os.chown(out_path, uid, gid)
+            return str(out_path)
+        except Exception as exc:
+            state.log.warning("ZCode model override file failed (%s): %s", model, exc)
+            return None
+
+    def build_extra_env(self, model: str | None, is_owner_p2p: bool) -> dict[str, str]:
+        home_dir = Path.home() if is_owner_p2p else Path(state.GUEST_HOME)
+        env: dict[str, str] = {"ZCODE_DATA_BASE_DIR": str(home_dir)}
+        if model:
+            override = self._prepare_model_override_file(home_dir, str(model).strip(), chown_guest=not is_owner_p2p)
+            if override:
+                env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"] = override
+        return env
 
     def _build_prompt_cmd(
         self,
         bin_path: str,
         prompt: str,
         conv_id: str | None,
-        model: str | None,
     ) -> list[str]:
         with state.cfg_lock:
             mode = str(state.cfg.get("zcode_mode") or "yolo").strip() or "yolo"
@@ -52,10 +119,13 @@ class ZCodeBackend(AgentBackend):
             prompt,
             "--mode",
             mode,
+            "--disallowed-tools",
+            "AskUserQuestion",
+            "EnterPlanMode",
+            "ExitPlanMode",
             "--json",
+            "--no-color",
         ]
-        if model:
-            cmd += ["--model", str(model)]
         if conv_id:
             cmd += ["--resume", conv_id]
         if isinstance(extra_args, list):
@@ -69,7 +139,7 @@ class ZCodeBackend(AgentBackend):
         model: str | None,
         timeout_secs: int,
     ) -> list[str]:
-        return self._build_prompt_cmd(state.OWNER_ZCODE_BIN, prompt, conv_id, model)
+        return self._build_prompt_cmd(state.OWNER_ZCODE_BIN, prompt, conv_id)
 
     def build_guest_inner_cmd(
         self,
@@ -78,7 +148,7 @@ class ZCodeBackend(AgentBackend):
         model: str | None,
         timeout_secs: int,
     ) -> list[str]:
-        return self._build_prompt_cmd(state.GUEST_ZCODE_BIN, prompt, conv_id, model)
+        return self._build_prompt_cmd(state.GUEST_ZCODE_BIN, prompt, conv_id)
 
     def check_sandbox_ready(self) -> tuple[bool, str]:
         if not os.path.isfile(state.SYSTEMD_RUN_BIN) or not os.path.isfile(state.GUEST_ZCODE_BIN):
@@ -111,28 +181,24 @@ class ZCodeBackend(AgentBackend):
         error_msg = ""
         saw_json = False
 
-        # Try full JSON envelope first (standard `zcode --prompt ... --json` output)
+        # ZCode may print diagnostic lines before a pretty-printed multi-line JSON object
+        # (e.g. "ZCode Built-in skipped (not-due)\n{\n  \"sessionId\": ...\n}").
+        # Decode all top-level JSON objects cleanly via JSONDecoder.raw_decode.
         parsed_objs: list[dict] = []
-        if raw_out.startswith("{") and raw_out.endswith("}"):
+        dec = json.JSONDecoder()
+        pos = 0
+        n = len(raw_out)
+        while pos < n:
+            idx = raw_out.find("{", pos)
+            if idx < 0:
+                break
             try:
-                obj = json.loads(raw_out)
+                obj, end = dec.raw_decode(raw_out, idx)
                 if isinstance(obj, dict):
                     parsed_objs.append(obj)
+                pos = max(end, idx + 1)
             except Exception:
-                pass
-
-        # Fallback: NDJSON streaming lines
-        if not parsed_objs:
-            for line in raw_out.splitlines():
-                line = line.strip()
-                if not (line.startswith("{") and line.endswith("}")):
-                    continue
-                try:
-                    obj = json.loads(line)
-                    if isinstance(obj, dict):
-                        parsed_objs.append(obj)
-                except Exception:
-                    continue
+                pos = idx + 1
 
         for ev in parsed_objs:
             saw_json = True
@@ -210,41 +276,31 @@ class ZCodeBackend(AgentBackend):
         return False, f"ZCode 调用失败：{combined}", new_cid
 
     def list_models(self) -> list[tuple[str, str]]:
+        """Read configured personalModelIds from ~/.zcode/v2/provider_config.json (fast, offline)."""
         parsed: list[tuple[str, str]] = []
-        bin_path = (
-            state.OWNER_ZCODE_BIN
-            if os.path.isfile(state.OWNER_ZCODE_BIN)
-            else state.GUEST_ZCODE_BIN
-        )
-        if not os.path.isfile(bin_path):
-            return parsed
-        try:
-            env = os.environ.copy()
-            env.setdefault("HOME", str(Path.home()))
-            env["NO_PROXY"] = "*"
-            p = subprocess.run(
-                [bin_path, "models"],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=12,
-            )
-            if p.returncode == 0 and p.stdout:
-                for line in p.stdout.splitlines():
-                    line = line.strip()
-                    if not line:
+        seen: set[str] = set()
+        for home_cand in (Path.home(), Path(state.GUEST_HOME)):
+            cfg_p = home_cand / ".zcode" / "v2" / "provider_config.json"
+            if not cfg_p.is_file():
+                continue
+            try:
+                data = json.loads(cfg_p.read_text(encoding="utf-8"))
+                rules = ((data.get("config") or {}).get("providerConfigRules") or {}).get("providerRules") or []
+                for rule in rules:
+                    if not isinstance(rule, dict):
                         continue
-                    if "\t" in line:
-                        mid, label = line.split("\t", 1)
-                        mid, label = mid.strip(), label.strip()
-                    else:
-                        mid = line.split()[0].strip()
-                        label = mid
-                    if _MODEL_ID_RE.fullmatch(mid):
-                        parsed.append((mid, label or mid))
-        except Exception as exc:
-            state.log.debug("ZCodeBackend.list_models fallback: %s", exc)
+                    pname = str(rule.get("providerName") or rule.get("providerId") or "").strip()
+                    mids = (rule.get("config") or {}).get("personalModelIds") or []
+                    for mid in mids:
+                        m = str(mid).strip()
+                        if m and m not in seen:
+                            seen.add(m)
+                            label = f"{m} ({pname})" if pname else m
+                            parsed.append((m, label))
+                if parsed:
+                    break
+            except Exception as exc:
+                state.log.debug("ZCodeBackend.list_models read failed: %s", exc)
         return parsed
 
     def check_guest_auth(self) -> str:
@@ -256,12 +312,12 @@ class ZCodeBackend(AgentBackend):
                 if any(k in body for k in ("ZCODE_API_KEY=", "ZAI_API_KEY=", "ZHIPU_API_KEY=")):
                     return "已配置 API Key"
             cred_candidates = (
-                os.path.join(state.GUEST_HOME, ".zcode", "v2", "credentials.json"),
                 os.path.join(state.GUEST_HOME, ".zcode", "v2", "provider_config.json"),
+                os.path.join(state.GUEST_HOME, ".zcode", "v2", "credentials.json"),
                 os.path.join(state.GUEST_HOME, ".zcode", "credentials.json"),
             )
             if any(os.path.isfile(p) for p in cred_candidates):
-                return "已登录 (.zcode)"
+                return "已配置 (.zcode)"
             return "未登录"
         except Exception:
             return "未知"

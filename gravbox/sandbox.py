@@ -32,6 +32,7 @@ def build_systemd_sandbox_cmd(
     workspace_dir: Path,
     unit_name: str = "",
     timeout_secs: int | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> list[str]:
     """
     Wrap any CLI agent invocation (`agy`, `codex`, `dsh`, `claude`, ...) in a fail-closed
@@ -64,6 +65,10 @@ def build_systemd_sandbox_cmd(
         "-p", f"Environment=PATH={state.GUEST_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin",
         "-p", "Environment=NO_PROXY=*",
     ]
+    if extra_env:
+        for ek, ev in extra_env.items():
+            if ek and ev is not None:
+                cmd += ["-p", f"Environment={ek}={ev}"]
     guest_env_file = os.path.join(state.GUEST_HOME, ".gravbox_guest.env")
     if os.path.isfile(guest_env_file):
         cmd += ["-p", f"EnvironmentFile=-{guest_env_file}"]

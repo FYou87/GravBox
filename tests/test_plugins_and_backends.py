@@ -604,24 +604,32 @@ class PluginsAndBackendsTests(unittest.TestCase):
         self.assertIn("inspect repo", owner_cmd)
         self.assertIn("--mode", owner_cmd)
         self.assertIn("yolo", owner_cmd)
+        self.assertIn("--disallowed-tools", owner_cmd)
         self.assertIn("--json", owner_cmd)
-        self.assertIn("--model", owner_cmd)
-        self.assertIn("glm-5.4", owner_cmd)
+        self.assertIn("--no-color", owner_cmd)
         self.assertIn("--resume", owner_cmd)
         self.assertIn("sess_123", owner_cmd)
+        # Real zcode v0.18+ does NOT accept --model on argv (uses ZCODE_PERSONAL_PROVIDER_CONFIG_FILE)
+        self.assertNotIn("--model", owner_cmd)
 
         guest_cmd = zc.build_guest_cmd("hi zcode", None, ctx_a.workspace_dir, unit_name="feishu-zc-test", model_override="glm-5.3")
         self.assertIn("--unit=feishu-zc-test", guest_cmd)
         self.assertIn("ProtectSystem=strict", " ".join(guest_cmd))
+        self.assertIn("Environment=ZCODE_DATA_BASE_DIR=", " ".join(guest_cmd))
         self.assertIn("--json", guest_cmd)
-        self.assertIn("glm-5.3", guest_cmd)
 
-        # Full JSON envelope parsing
-        envelope = json.dumps({
-            "sessionId": "sess_abc999",
-            "response": "Found 12 TODO comments.",
-            "usage": {"totalTokens": 1200},
-        })
+        # Multi-line pretty JSON preceded by ZCode diagnostic line
+        envelope = (
+            "ZCode Built-in stale revision=52 source=CDN\n"
+            + json.dumps(
+                {
+                    "sessionId": "sess_abc999",
+                    "response": "Found 12 TODO comments.",
+                    "usage": {"totalTokens": 1200},
+                },
+                indent=2,
+            )
+        )
         ok, reply, cid = zc.parse_output(0, envelope, "", None, is_owner_p2p=False)
         self.assertTrue(ok)
         self.assertEqual(cid, "sess_abc999")

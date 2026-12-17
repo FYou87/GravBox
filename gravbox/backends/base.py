@@ -67,12 +67,17 @@ class AgentBackend(ABC):
     ) -> tuple[bool, str, str | None]:
         """Parse CLI stdout/stderr into `(ok, reply_text, new_conversation_id)`."""
 
-    def build_owner_env(self) -> dict[str, str]:
+    def build_extra_env(self, model: str | None, is_owner_p2p: bool) -> dict[str, str]:
+        """Optional per-invocation extra environment variables (e.g., per-model config overrides)."""
+        return {}
+
+    def build_owner_env(self, model: str | None = None) -> dict[str, str]:
         env = os.environ.copy()
         owner_home = str(Path.home())
         env.setdefault("HOME", owner_home)
         env["PATH"] = f"{owner_home}/.local/bin:{env.get('PATH', '')}"
         env["NO_PROXY"] = "*"
+        env.update(self.build_extra_env(model=model, is_owner_p2p=True))
         return env
 
     def build_guest_cmd(
@@ -91,10 +96,11 @@ class AgentBackend(ABC):
             if model_override is not None
             else (state.cfg.get("guest_model") or state.cfg.get("model"))
         )
+        eff_model = str(model) if model else None
         inner_cmd = self.build_guest_inner_cmd(
             prompt=prompt,
             conv_id=conv_id,
-            model=str(model) if model else None,
+            model=eff_model,
             timeout_secs=eff_timeout,
         )
         return sandbox.build_systemd_sandbox_cmd(
@@ -102,6 +108,7 @@ class AgentBackend(ABC):
             workspace_dir=workspace_dir,
             unit_name=unit_name,
             timeout_secs=eff_timeout,
+            extra_env=self.build_extra_env(model=eff_model, is_owner_p2p=False),
         )
 
     def check_sandbox_ready(self) -> tuple[bool, str]:
@@ -133,7 +140,7 @@ class AgentBackend(ABC):
         eff_timeout = timeout_secs or state.AGY_TIMEOUT_SECS
         if ctx.is_owner_p2p:
             cmd = self.build_owner_cmd(prompt, conv_id, model, eff_timeout)
-            env = self.build_owner_env()
+            env = self.build_owner_env(model=model)
             try:
                 p = subprocess.run(
                     cmd,

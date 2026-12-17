@@ -140,7 +140,7 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
                 model=eff_model or None,
                 timeout_secs=state.BG_TASK_TIMEOUT_SECS,
             )
-            env = backend.build_owner_env()
+            env = backend.build_owner_env(model=eff_model or None)
             rc, out, err = _exec_proc(cmd, str(state.BASE_DIR), env, use_pg=True)
             ok, reply, _ = backend.parse_output(rc, out, err, None, is_owner_p2p=True)
         else:
