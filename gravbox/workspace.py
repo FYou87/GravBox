@@ -71,9 +71,10 @@ GROUP_GEMINI_TEMPLATE = """# 飞书群聊 AI 助手工作规范（群独立空�
   - `./MEMORY.md`：本群共享的**公共长期记忆**（按成员或主题分点记录群共识、分工、项目背景与公开结论；群内成员回到私聊时也可只读参考这里的公开内容，因此不要把个人私密信息写进来）。
   - `./media/inbox/`：群成员随消息发来的图片或文件，请先用 `read_file` 查看再回答。
   - `./media/out/`：若需回传生成的图片或文件，保存到 `./media/out/` 并在回复末尾附加 `[[IMAGE:<绝对路径>]]` 或 `[[FILE:<绝对路径>]]`。
+  - `./shared/`：同群在线协作机器人的自动同步共享目录（宿主机自动按群隔离同步）；要传给同群其他机器人的文件请放进 `./shared/`，接棒读取其他机器人的产出也在 `./shared/` 查。
 
 ## 长任务与子 Agent 协作规范
-- **不卡群聊（外层后台子 Agent）**：遇到耗时 >1 分钟的重任务（完整代码编写、3D 建模、深度调研、批量生成文档），先简短回复已派给后台执行并在末尾附一行 `[[SUBAGENT:<完整任务指令，含输出保存到 ./media/out/ 并带 [[FILE:...]] / [[IMAGE:...]]>]]`，避免阻塞群内其他成员对话。
+- **不卡群聊（外层后台子 Agent）**：遇到耗时 >1 分钟的重任务（多文件开发、长方案文档、HTML 看板、3D 建模、深度调研——包括多机器人接棒任务），不要在主对话里同步硬跑阻塞聊天！先在 5~15 秒内简短回复已接单并在末尾附一行 `[[SUBAGENT:<完整任务指令，含输出保存到 ./media/out/ 与 ./shared/ 并带 [[FILE:...]] / [[IMAGE:...]]；若完成后需继续交棒也可在末尾附 [[HANDOFF:@目标:...]]>]]`，避免阻塞群内对话（且后台任务拥有更长的 15 分钟上限）。
 - **内部拆解**：在后台子 Agent 或复杂任务中，{{INNER_SUBAGENT_RULE}}，完成后汇总结果发群。
 
 ## 边界与原则
@@ -216,7 +217,10 @@ def ensure_isolated_workspace(workspace_dir: Path, is_group: bool) -> None:
 
         inbox_dir = workspace_dir / "media" / "inbox"
         out_dir = workspace_dir / "media" / "out"
-        for d in (workspace_dir, workspace_dir / "media", inbox_dir, out_dir):
+        dirs_to_create = [workspace_dir, workspace_dir / "media", inbox_dir, out_dir]
+        if is_group:
+            dirs_to_create.append(workspace_dir / "shared")
+        for d in dirs_to_create:
             if d.is_symlink():
                 raise RuntimeError(f"Refusing symlink workspace dir: {d}")
             d.mkdir(parents=True, exist_ok=True)

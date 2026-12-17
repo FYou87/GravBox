@@ -81,7 +81,7 @@ def build_systemd_sandbox_cmd(
         "-p", "ProtectControlGroups=yes",
         "-p", "RestrictSUIDSGID=yes",
         "-p", "CapabilityBoundingSet=",
-        "-p", f"RuntimeMaxSec={eff_timeout + 15}",
+        "-p", f"RuntimeMaxSec={eff_timeout + 45}",
         "-p", f"MemoryMax={state.GUEST_MEMORY_MAX}",
         "-p", f"CPUQuota={state.GUEST_CPU_QUOTA}",
         "-p", f"TasksMax={state.GUEST_TASKS_MAX}",

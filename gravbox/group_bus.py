@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -33,30 +34,158 @@ from typing import Any
 from . import state
 
 _HANDOFF_MARKER_RE = re.compile(r"\[\[HANDOFF:@?([^\s:\[\]]{1,32}):(.*?)\]\]", re.DOTALL)
+_CODE_SPAN_OR_FENCE_RE = re.compile(
+    r"(```[^\n]*\n.*?```|~~~[^\n]*\n.*?~~~|`+[^`\n]+?`+)",
+    re.DOTALL,
+)
+_PLACEHOLDER_DIRECTIVE_RE = re.compile(
+    r"^(?:\.{2,}|…+|<[^>\n]{1,80}>|任务|任务内容|任务描述|清晰内容|task|prompt)$",
+    re.IGNORECASE,
+)
+_TIMELINE_NOISE_PREFIXES = (
+    "⏳ 任务较复杂，仍在当前会话后台执行中",
+    "⚠️ 接棒执行异常",
+    "执行提示 ",
+    "⚠️ AI 助手调用失败，请稍后重试",
+    "⚠️ 本轮处理遇到异常",
+    "⚠️ 部分随消息发送的图片/文件下载失败",
+    "⚠️ 附件下载失败",
+    "⏱️ 本轮处理超过",
+    "⏱️ 本轮执行超过",
+    "⏱️ 后台任务超时",
+    "⚠️ 后台任务失败",
+    "⚠️ 后台任务异常",
+    "⚠️ 后台子 Agent 异常",
+    "⚠️ 沙箱环境未就绪",
+)
+_PURE_FILE_MSG_RE = re.compile(r"^\[文件：(.+)\]$")
+_PURE_IMAGE_MSG_RE = re.compile(r"^\[图片消息\]$")
 _DEFAULT_MAX_HOPS = 3
 _MAX_ALLOWED_HOPS = 6
 _MAX_BANTER_HOPS = 10
 _MAX_MSGS_PER_GROUP = 200
 _DEFAULT_CONTEXT_MSGS = 12
-_DEFAULT_CONTEXT_CHARS = 2200
+_DEFAULT_CONTEXT_CHARS = 3200
 _HEARTBEAT_TTL_SECS = 90
+_MAX_SHARED_FILE_BYTES = 25 * 1024 * 1024
+_MAX_SHARED_FILES_PER_GROUP = 100
+
+
+def find_code_spans(text: str) -> list[tuple[int, int]]:
+    """Return `(start, end)` intervals of Markdown fenced code blocks and inline backticks."""
+    if not text or ("`" not in text and "~" not in text):
+        return []
+    return [(m.start(), m.end()) for m in _CODE_SPAN_OR_FENCE_RE.finditer(text)]
+
+
+def iter_balanced_directives(text: str, marker_prefix: str) -> list[tuple[int, int, str]]:
+    """
+    Find top-level balanced `[[<PREFIX>...]]` spans outside Markdown fenced/inline code,
+    correctly supporting nested `[[FILE:...]]` / `[[IMAGE:...]]` / `[[HANDOFF:...]]` markers.
+    Returns `[(start, end, inner_body), ...]`.
+    """
+    if not text or marker_prefix not in text:
+        return []
+    code_spans = find_code_spans(text)
+    results: list[tuple[int, int, str]] = []
+    n = len(text)
+    plen = len(marker_prefix)
+    pos = 0
+    while pos < n:
+        idx = text.find(marker_prefix, pos)
+        if idx < 0:
+            break
+        skip_to = -1
+        for cs, ce in code_spans:
+            if cs <= idx < ce:
+                skip_to = ce
+                break
+        if skip_to >= 0:
+            pos = max(skip_to, idx + plen)
+            continue
+        j = idx + plen
+        depth = 1
+        while j < n and depth > 0:
+            if text[j : j + 2] == "[[":
+                depth += 1
+                j += 2
+            elif text[j : j + 2] == "]]":
+                depth -= 1
+                j += 2
+            else:
+                j += 1
+        if depth == 0:
+            results.append((idx, j, text[idx + plen : j - 2]))
+            pos = j
+        else:
+            pos = idx + plen
+    return results
+
+
+def is_placeholder_directive_body(body: str) -> bool:
+    s = (body or "").strip()
+    if not s:
+        return True
+    return bool(_PLACEHOLDER_DIRECTIVE_RE.fullmatch(s))
+
+
+def _sender_name_priority(name: str, is_alias: bool = False) -> int:
+    s = (name or "").strip()
+    if not s or s in ("未知成员", "群成员"):
+        return 0
+    if s.startswith("用户_") or s.startswith("成员_"):
+        return 1
+    return 3 if is_alias else 2
+
+
+def _is_timeline_noise_message(content: str, is_bot: bool) -> bool:
+    """Return True if a bot/system status or transient error card should be excluded from LLM timelines."""
+    if not is_bot:
+        return False
+    s = re.sub(r"\s+", " ", (content or "")).strip()
+    if not s:
+        return True
+    if any(s.startswith(prefix) for prefix in _TIMELINE_NOISE_PREFIXES):
+        return True
+    if "⚠️ AI 助手调用失败，请稍后重试。" in s and len(s) <= 120:
+        return True
+    return False
 
 
 def extract_handoff_requests(text: str) -> tuple[str, list[tuple[str, str]]]:
-    """Extract up to 1 `[[HANDOFF:@bot:task]]` directive from a reply and strip it cleanly."""
+    """
+    Extract up to 1 genuine `[[HANDOFF:@bot:task]]` directive from a reply and strip it cleanly.
+    Ignores examples wrapped in Markdown inline backticks or fenced code blocks and pure placeholders
+    such as `...` or `<任务>`.
+    """
     if not text or "[[HANDOFF:" not in text:
         return text, []
+    matches = iter_balanced_directives(text, "[[HANDOFF:")
+    if not matches:
+        return text, []
     found: list[tuple[str, str]] = []
-
-    def _collect(match: re.Match) -> str:
-        target = (match.group(1) or "").strip().lower()
-        body = (match.group(2) or "").strip()
-        if target and body and len(found) < 1:
-            found.append((target, body))
-        return ""
-
-    cleaned = _HANDOFF_MARKER_RE.sub(_collect, text)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    out_parts: list[str] = []
+    last = 0
+    for start, end, inner in matches:
+        out_parts.append(text[last:start])
+        colon = inner.find(":")
+        if colon > 0:
+            raw_target = inner[:colon].strip()
+            body = inner[colon + 1 :].strip()
+            target = raw_target.lstrip("@").strip().lower()
+            valid_target = bool(target) and not any(ch.isspace() or ch in "[]" for ch in target) and len(target) <= 32
+        else:
+            target = ""
+            body = ""
+            valid_target = False
+        if not valid_target or is_placeholder_directive_body(body):
+            out_parts.append(text[start:end])
+        else:
+            if len(found) < 1:
+                found.append((target, body))
+        last = end
+    out_parts.append(text[last:])
+    cleaned = re.sub(r"\n{3,}", "\n\n", "".join(out_parts)).strip()
     return cleaned, found
 
 
@@ -138,6 +267,7 @@ class GroupBus:
                 msg_id TEXT NOT NULL UNIQUE,
                 sender_id TEXT NOT NULL,
                 sender_name TEXT NOT NULL,
+                sender_name_priority INTEGER NOT NULL DEFAULT 1,
                 sender_kind TEXT NOT NULL DEFAULT 'human',
                 bot_handle TEXT NOT NULL DEFAULT '',
                 content TEXT NOT NULL,
@@ -216,6 +346,9 @@ class GroupBus:
             """
         )
         # Idempotent migrations for pre-v2.1 group_bus.db
+        gmcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(group_messages)").fetchall()}
+        if "sender_name_priority" not in gmcols:
+            conn.execute("ALTER TABLE group_messages ADD COLUMN sender_name_priority INTEGER NOT NULL DEFAULT 2")
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(bus_bots)").fetchall()}
         if "bot_app_id" not in cols:
             conn.execute("ALTER TABLE bus_bots ADD COLUMN bot_app_id TEXT NOT NULL DEFAULT ''")
@@ -490,6 +623,7 @@ class GroupBus:
         sender_kind: str = "human",
         bot_handle: str = "",
         parent_id: str = "",
+        sender_is_alias: bool = False,
     ) -> None:
         if not self.is_enabled() or not chat_id or not msg_id:
             return
@@ -497,6 +631,8 @@ class GroupBus:
         if not clean:
             return
         clean = clean[:2000]
+        eff_name = (sender_name or "").strip() or "未知成员"
+        prio = 3 if sender_kind == "bot" else _sender_name_priority(eff_name, is_alias=sender_is_alias)
         now = time.time()
         with self._lock:
             try:
@@ -504,15 +640,31 @@ class GroupBus:
                 try:
                     conn.execute(
                         """
-                        INSERT OR IGNORE INTO group_messages
-                            (chat_id, msg_id, sender_id, sender_name, sender_kind, bot_handle, content, parent_id, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO group_messages
+                            (chat_id, msg_id, sender_id, sender_name, sender_name_priority,
+                             sender_kind, bot_handle, content, parent_id, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(msg_id) DO UPDATE SET
+                            sender_name = excluded.sender_name,
+                            sender_name_priority = excluded.sender_name_priority
+                        WHERE group_messages.sender_kind = 'human'
+                          AND excluded.sender_kind = 'human'
+                          AND excluded.sender_name_priority > (
+                              CASE
+                                  WHEN group_messages.sender_name = ''
+                                       OR group_messages.sender_name IN ('未知成员', '群成员') THEN 0
+                                  WHEN group_messages.sender_name LIKE '用户\\_%' ESCAPE '\\'
+                                       OR group_messages.sender_name LIKE '成员\\_%' ESCAPE '\\' THEN 1
+                                  ELSE group_messages.sender_name_priority
+                              END
+                          )
                         """,
                         (
                             chat_id,
                             msg_id,
                             sender_id or "",
-                            sender_name or "未知成员",
+                            eff_name,
+                            prio,
                             sender_kind,
                             bot_handle or "",
                             clean,
@@ -664,27 +816,36 @@ class GroupBus:
         feishu_messages: list[dict[str, Any]] | None = None,
     ) -> str:
         """
-        Build a compact recent group timeline snippet merging local `group_bus` records
+        Build a compact, clean chronological group timeline merging local `group_bus` records
         with optional live Feishu `im.v1.message.list` messages (including external bots!).
+        Filters transient bot status/error cards, folds adjacent bot attachment-only rows,
+        upgrades generic `用户_...` labels, and prefixes `[HH:MM]` timestamps.
         """
         max_msgs, max_chars = self.get_context_limits()
         if max_msgs == 0:
             return ""
-        local_msgs = self.get_recent_messages(chat_id, limit=max_msgs, exclude_msg_id=exclude_msg_id)
+        fetch_local = min(_MAX_MSGS_PER_GROUP, max(max_msgs * 2, max_msgs + 8))
+        local_msgs = self.get_recent_messages(chat_id, limit=fetch_local, exclude_msg_id=exclude_msg_id)
         entries: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         for idx, m in enumerate(local_msgs):
             mid = str(m.get("msg_id") or "").strip()
             if exclude_msg_id and mid == exclude_msg_id:
                 continue
-            tag = f"🤖@{m['bot_handle']}" if m["sender_kind"] == "bot" and m["bot_handle"] else str(m["sender_name"])
+            is_bot = str(m.get("sender_kind") or "").lower() == "bot"
+            content = str(m.get("content") or "").strip()
+            if _is_timeline_noise_message(content, is_bot=is_bot):
+                continue
+            tag = f"🤖@{m['bot_handle']}" if is_bot and m["bot_handle"] else str(m["sender_name"])
             entries.append({
                 "msg_id": mid,
                 "tag": tag,
-                "content": str(m.get("content") or ""),
+                "is_bot": is_bot,
+                "content": content,
                 "created_at": float(m.get("created_at") or 0.0),
                 "seq": idx,
                 "source": "bus",
+                "attachments": [],
             })
             if mid:
                 seen_ids.add(mid)
@@ -698,24 +859,30 @@ class GroupBus:
                 mid = str(fm.get("msg_id") or "").strip()
                 if exclude_msg_id and mid == exclude_msg_id:
                     continue
+                is_bot = str(fm.get("sender_type") or "").strip().lower() == "app"
                 if mid and mid in seen_ids:
-                    # Upgrade generic local `用户_xxxxxx` label if Feishu returned real sender_name
-                    fm_name = str(fm.get("sender_name") or "").strip()
-                    if fm_name:
+                    if not is_bot:
+                        sid = str(fm.get("sender_id") or "").strip()
+                        u_rec = users_map.get(sid) if (users_map and sid) else None
+                        has_alias = bool(isinstance(u_rec, dict) and str(u_rec.get("alias") or "").strip())
+                        resolved_lbl = self.resolve_feishu_sender_label(fm, users_map, bots_by_app_id)
+                        new_prio = _sender_name_priority(resolved_lbl, is_alias=has_alias)
                         for ex in entries:
-                            if ex["msg_id"] == mid and ex["tag"].startswith("用户_"):
-                                ex["tag"] = self.resolve_feishu_sender_label(fm, users_map, bots_by_app_id)
+                            if ex["msg_id"] == mid and not ex["is_bot"]:
+                                old_prio = _sender_name_priority(ex["tag"], is_alias=False)
+                                if has_alias or new_prio > old_prio:
+                                    ex["tag"] = resolved_lbl
                                 break
                     continue
                 content = str(fm.get("content") or "").strip()
-                if not content:
+                if not content or _is_timeline_noise_message(content, is_bot=is_bot):
                     continue
                 tag = self.resolve_feishu_sender_label(fm, users_map, bots_by_app_id)
                 f_ts = float(fm.get("created_at") or 0.0)
                 norm_prefix = re.sub(r"\s+", " ", content)[:40]
                 # Fuzzy-dedup against legacy synthetic `bot_<handle>_...` records within 30s
                 dup_synth = False
-                if str(fm.get("sender_type") or "").lower() == "app":
+                if is_bot:
                     for ex in entries:
                         if (
                             ex["source"] == "bus"
@@ -731,17 +898,49 @@ class GroupBus:
                 entries.append({
                     "msg_id": mid,
                     "tag": tag,
+                    "is_bot": is_bot,
                     "content": content,
                     "created_at": f_ts,
                     "seq": base_seq + idx,
                     "source": "feishu",
+                    "attachments": [],
                 })
                 if mid:
                     seen_ids.add(mid)
-            entries.sort(key=lambda e: (e["created_at"], e["seq"]))
-            if len(entries) > max_msgs:
-                entries = entries[-max_msgs:]
 
+        if not entries:
+            return ""
+
+        entries.sort(key=lambda e: (e["created_at"], e["seq"]))
+
+        # Fold standalone bot attachment rows (`[文件：...]` / `[图片消息]`) into the same bot's
+        # adjacent substantive message within 30s so attachments don't crowd out real dialogue.
+        folded: list[dict[str, Any]] = []
+        for e in entries:
+            c_strip = str(e["content"]).strip()
+            att_label = ""
+            if e["is_bot"]:
+                fm_file = _PURE_FILE_MSG_RE.fullmatch(c_strip)
+                if fm_file:
+                    att_label = fm_file.group(1).strip()
+                elif _PURE_IMAGE_MSG_RE.fullmatch(c_strip):
+                    att_label = "图片"
+            if att_label and folded:
+                merged = False
+                for prev in reversed(folded[-3:]):
+                    if prev["tag"] != e["tag"]:
+                        continue
+                    t1, t2 = prev["created_at"], e["created_at"]
+                    if t1 == 0.0 or t2 == 0.0 or abs(t2 - t1) <= 30.0:
+                        if att_label not in prev["attachments"]:
+                            prev["attachments"].append(att_label)
+                        merged = True
+                        break
+                if merged:
+                    continue
+            folded.append(e)
+
+        entries = folded[-max_msgs:] if len(folded) > max_msgs else folded
         if not entries:
             return ""
 
@@ -749,9 +948,14 @@ class GroupBus:
         used = 0
         for e in reversed(entries):
             snippet = re.sub(r"\s+", " ", str(e["content"])).strip()
-            if len(snippet) > 320:
-                snippet = snippet[:317] + "…"
-            line = f"- {e['tag']}: {snippet}"
+            if len(snippet) > 280:
+                snippet = snippet[:277] + "…"
+            extra_atts = [a for a in e.get("attachments") or [] if a and (a == "图片" or a not in snippet)]
+            if extra_atts:
+                snippet = f"{snippet} [附: {', '.join(extra_atts[:4])}]"
+            ts_val = float(e.get("created_at") or 0.0)
+            ts_prefix = f"[{time.strftime('%H:%M', time.localtime(ts_val))}] " if ts_val > 0 else ""
+            line = f"- {ts_prefix}{e['tag']}: {snippet}"
             if used + len(line) > max_chars and lines:
                 break
             lines.append(line)
@@ -761,7 +965,7 @@ class GroupBus:
             return ""
         lines.reverse()
         return (
-            "[本群近期上下文时间线（含未 @ 你的群友讨论、其他协作机器人与外部机器人回复，供衔接语境）]\n"
+            "[本群近期上下文时间线（含未 @ 你的群友讨论、其他协作机器人与外部机器人回复，按时间排序，供衔接语境）]\n"
             + "\n".join(lines)
             + "\n[/近期上下文]"
         )
@@ -1076,6 +1280,253 @@ class GroupBus:
                     conn.close()
             except Exception:
                 pass
+
+    def reap_stale_handoffs(
+        self,
+        bot_handle: str | None = None,
+        max_age_secs: float = 0.0,
+    ) -> int:
+        """
+        Mark orphaned `running` handoffs as `failed`.
+        - When `bot_handle` is given with `max_age_secs <= 0`, clears all stale `running` rows
+          previously claimed by that bot (called once on startup after a crash/restart).
+        - When `max_age_secs > 0`, clears any `running` row claimed earlier than `now - max_age_secs`.
+        """
+        if not self.is_enabled():
+            return 0
+        now = time.time()
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    if bot_handle and max_age_secs <= 0:
+                        cur = conn.execute(
+                            "UPDATE bus_handoffs SET status='failed', finished_at=? "
+                            "WHERE to_bot = ? AND status = 'running'",
+                            (now, bot_handle.strip().lower()),
+                        )
+                    elif max_age_secs > 0:
+                        cutoff = now - float(max_age_secs)
+                        if bot_handle:
+                            cur = conn.execute(
+                                "UPDATE bus_handoffs SET status='failed', finished_at=? "
+                                "WHERE to_bot = ? AND status = 'running' AND claimed_at > 0 AND claimed_at < ?",
+                                (now, bot_handle.strip().lower(), cutoff),
+                            )
+                        else:
+                            cur = conn.execute(
+                                "UPDATE bus_handoffs SET status='failed', finished_at=? "
+                                "WHERE status = 'running' AND claimed_at > 0 AND claimed_at < ?",
+                                (now, cutoff),
+                            )
+                    else:
+                        return 0
+                    return cur.rowcount or 0
+                finally:
+                    conn.close()
+            except Exception:
+                return 0
+
+    def get_shared_group_dir(self, chat_id: str) -> Path:
+        """Host-side per-group shared file mirror directory (strictly scoped by chat_id)."""
+        safe_cid = state.safe_space_id(chat_id, "group")
+        return self.get_db_path().parent / "shared" / safe_cid
+
+    @staticmethod
+    def _has_symlink_component(path: Path, stop_at: Path) -> bool:
+        try:
+            rel = path.relative_to(stop_at)
+        except Exception:
+            return True
+        cur = stop_at
+        if cur.is_symlink():
+            return True
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return True
+        return False
+
+    def pull_group_shared_files(
+        self,
+        chat_id: str,
+        workspace_dir: Path,
+        chown_guest: bool = True,
+    ) -> int:
+        """
+        Host-side sync: pull newer/missing regular files from `<bus_dir>/shared/<chat_id>/`
+        into `<workspace_dir>/shared/` so sibling bots in the same group automatically share
+        deliverables without symlinks or extra sandbox mounts.
+        """
+        if not self.is_enabled() or not chat_id:
+            return 0
+        ws_shared = workspace_dir / "shared"
+        if ws_shared.is_symlink():
+            return 0
+        uid = gid = None
+        if chown_guest:
+            try:
+                uid, gid = state.get_guest_uid_gid()
+            except Exception:
+                uid = gid = None
+        try:
+            ws_shared.mkdir(parents=True, exist_ok=True)
+            if uid is not None and gid is not None:
+                os.chown(ws_shared, uid, gid)
+            os.chmod(ws_shared, 0o700)
+        except Exception:
+            return 0
+
+        bus_shared = self.get_shared_group_dir(chat_id)
+        if not bus_shared.is_dir() or bus_shared.is_symlink():
+            return 0
+
+        copied = 0
+        with self._lock:
+            try:
+                bus_root = bus_shared.resolve()
+                ws_root = ws_shared.resolve()
+                for entry in sorted(bus_shared.iterdir(), key=lambda p: p.name):
+                    if copied >= _MAX_SHARED_FILES_PER_GROUP:
+                        break
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    try:
+                        st_src = entry.stat()
+                    except Exception:
+                        continue
+                    if st_src.st_size <= 0 or st_src.st_size > _MAX_SHARED_FILE_BYTES:
+                        continue
+                    if not entry.resolve().is_relative_to(bus_root):
+                        continue
+                    dst = ws_shared / entry.name
+                    if dst.is_symlink():
+                        continue
+                    if dst.exists():
+                        try:
+                            st_dst = dst.stat()
+                            if st_dst.st_mtime >= st_src.st_mtime - 0.5 and st_dst.st_size == st_src.st_size:
+                                continue
+                            if st_dst.st_mtime > st_src.st_mtime + 0.5:
+                                continue
+                        except Exception:
+                            pass
+                    tmp = ws_shared / f".{entry.name}.{uuid.uuid4().hex[:6]}.tmp"
+                    try:
+                        shutil.copy2(entry, tmp)
+                        if not tmp.resolve().is_relative_to(ws_root):
+                            tmp.unlink(missing_ok=True)
+                            continue
+                        if uid is not None and gid is not None:
+                            os.chown(tmp, uid, gid)
+                        os.chmod(tmp, 0o600)
+                        os.replace(tmp, dst)
+                        copied += 1
+                    except Exception:
+                        tmp.unlink(missing_ok=True)
+            except Exception as exc:
+                state.log.debug("pull_group_shared_files ignored (%s): %s", chat_id[:10], exc)
+        return copied
+
+    def push_group_shared_files(
+        self,
+        chat_id: str,
+        workspace_dir: Path,
+        extra_paths: list[str] | None = None,
+        chown_guest: bool = True,
+    ) -> int:
+        """
+        Host-side sync: push newer/missing regular files from `<workspace_dir>/shared/`
+        (and optional verified outbound deliverables in `extra_paths`) into `<bus_dir>/shared/<chat_id>/`
+        so sibling bots in the same group receive them immediately on their next turn/handoff.
+        """
+        if not self.is_enabled() or not chat_id:
+            return 0
+        bus_shared = self.get_shared_group_dir(chat_id)
+        try:
+            bus_shared.mkdir(parents=True, exist_ok=True)
+            os.chmod(bus_shared, 0o700)
+        except Exception:
+            return 0
+
+        ws_shared = workspace_dir / "shared"
+        sources: list[Path] = []
+        if ws_shared.is_dir() and not ws_shared.is_symlink():
+            ws_root = ws_shared.resolve()
+            for entry in sorted(ws_shared.iterdir(), key=lambda p: p.name):
+                if entry.name.startswith(".") or entry.is_symlink() or not entry.is_file():
+                    continue
+                try:
+                    if entry.resolve().is_relative_to(ws_root):
+                        sources.append(entry)
+                except Exception:
+                    continue
+
+        ws_base_root = workspace_dir.resolve()
+        for raw_p in extra_paths or []:
+            try:
+                p = Path(raw_p)
+                if p.is_symlink() or not p.is_file():
+                    continue
+                if self._has_symlink_component(p, workspace_dir):
+                    continue
+                rp = p.resolve()
+                if not rp.is_relative_to(ws_base_root):
+                    continue
+                if rp not in sources:
+                    sources.append(rp)
+            except Exception:
+                continue
+
+        if not sources:
+            return 0
+
+        copied = 0
+        with self._lock:
+            try:
+                bus_root = bus_shared.resolve()
+                for src in sources[:_MAX_SHARED_FILES_PER_GROUP]:
+                    try:
+                        st_src = src.stat()
+                    except Exception:
+                        continue
+                    if st_src.st_size <= 0 or st_src.st_size > _MAX_SHARED_FILE_BYTES:
+                        continue
+                    dst = bus_shared / src.name
+                    if dst.is_symlink():
+                        continue
+                    if dst.exists():
+                        try:
+                            st_dst = dst.stat()
+                            if st_dst.st_mtime >= st_src.st_mtime - 0.5 and st_dst.st_size == st_src.st_size:
+                                continue
+                            if st_dst.st_mtime > st_src.st_mtime + 0.5:
+                                continue
+                        except Exception:
+                            pass
+                    tmp = bus_shared / f".{src.name}.{uuid.uuid4().hex[:6]}.tmp"
+                    try:
+                        shutil.copy2(src, tmp)
+                        if not tmp.resolve().is_relative_to(bus_root):
+                            tmp.unlink(missing_ok=True)
+                            continue
+                        os.chmod(tmp, 0o600)
+                        os.replace(tmp, dst)
+                        copied += 1
+                    except Exception:
+                        tmp.unlink(missing_ok=True)
+                # Keep bus_shared bounded by retaining the newest _MAX_SHARED_FILES_PER_GROUP files
+                existing = [p for p in bus_shared.iterdir() if p.is_file() and not p.is_symlink() and not p.name.startswith(".")]
+                if len(existing) > _MAX_SHARED_FILES_PER_GROUP:
+                    existing.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                    for old in existing[_MAX_SHARED_FILES_PER_GROUP:]:
+                        old.unlink(missing_ok=True)
+            except Exception as exc:
+                state.log.debug("push_group_shared_files ignored (%s): %s", chat_id[:10], exc)
+        # Also mirror any extra_paths into local ws_shared so the sending bot itself stays consistent
+        if extra_paths and copied > 0:
+            self.pull_group_shared_files(chat_id, workspace_dir, chown_guest=chown_guest)
+        return copied
 
     def get_group_free_owner(self, chat_id: str) -> tuple[str, str]:
         """Return `(bot_handle, mode)` for the group's designated non-@ responder, or `('', 'at')`."""

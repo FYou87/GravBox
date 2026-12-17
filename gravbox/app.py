@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import signal
 import sys
 import threading
@@ -12,7 +13,7 @@ from typing import Any
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
 
-from . import backends, commands, feishu_io, memory_bridge, models, sandbox, state, subagents, workspace
+from . import backends, commands, feishu_io, media, memory_bridge, models, sandbox, state, subagents, workspace
 from .coalescer import MAX_MERGED_FILES, MAX_MERGED_IMAGES, MergedBatch, QueuedMessage, message_coalescer
 from .group_bus import extract_handoff_requests, group_bus
 from .plugins import plugin_manager
@@ -30,6 +31,14 @@ def run_agent(
     eff_model = model_override if model_override is not None else models.get_session_model(ctx)
     backend = backends.get_backend_for_context(ctx)
     return backend.run_interactive(prompt=prompt, conv_id=conv_id, ctx=ctx, model=eff_model)
+
+
+def _user_has_explicit_alias(open_id: str) -> bool:
+    if not open_id:
+        return False
+    with state.acl_lock:
+        u = (state.load_acl().get("users") or {}).get(open_id)
+        return bool(isinstance(u, dict) and str(u.get("alias") or "").strip())
 
 
 def _resolve_quoted_block(ctx: state.RequestContext, parent_id: str) -> str:
@@ -291,16 +300,27 @@ def _process_message_locked(
         smart_passive = True
 
     # Bidirectional scoped memory bridge + Safe True Group Presence + Group Shared Timeline
+    run_unsandboxed = ctx.is_owner_p2p or ctx.unsandboxed
     if ctx.chat_type == "group":
+        if group_bus.is_enabled():
+            group_bus.pull_group_shared_files(ctx.chat_id, ctx.workspace_dir, chown_guest=not run_unsandboxed)
+            if img_paths or rx_file_paths:
+                group_bus.push_group_shared_files(
+                    ctx.chat_id,
+                    ctx.workspace_dir,
+                    extra_paths=img_paths + rx_file_paths,
+                    chown_guest=not run_unsandboxed,
+                )
         shared_ctx_block = memory_bridge.build_group_shared_context_block(ctx.chat_id)
         roster_block = group_bus.format_online_bots_block()
         feishu_hist: list[dict[str, Any]] | None = None
         if state.api_client and group_bus.is_feishu_history_sync_enabled():
             max_hist_msgs, _ = group_bus.get_context_limits()
             if max_hist_msgs > 0:
+                fetch_limit = min(50, max(24, max_hist_msgs * 2 + 6))
                 ok_hist, hist_items, _ = feishu_io.fetch_chat_history(
                     ctx.chat_id,
-                    limit=max_hist_msgs,
+                    limit=fetch_limit,
                     use_cache=True,
                     cache_ttl_secs=group_bus.get_feishu_history_cache_secs(),
                 )
@@ -320,6 +340,7 @@ def _process_message_locked(
                 content=text,
                 sender_kind="human",
                 parent_id=parent_id,
+                sender_is_alias=_user_has_explicit_alias(ctx.sender_open_id),
             )
         if handoff_meta:
             hop = int(handoff_meta.get("hop_count") or 1)
@@ -334,7 +355,7 @@ def _process_message_locked(
                 max_hops = int(handoff_meta.get("max_hops_cap") or group_bus.get_max_hops())
                 handoff_hdr = (
                     f"[多机器人群总线接棒 | 来自: @{from_bot} | 原始发起人: {ctx.sender_label} | 第 {hop}/{max_hops} 棒]\n"
-                    f"（请基于上方本群近期上下文完成接棒任务；如已完成全部工作直接输出最终答复，不要无故继续接棒。）"
+                    f"（请基于上方本群近期上下文与 `./shared/` 共享目录完成接棒任务。若任务较重、预计耗时超过 60 秒——如长文档/代码/HTML看板/多文件生成——请先在 10 秒内简短确认接单并在末尾附 `[[SUBAGENT:<完整任务指令，含产出放 ./media/out/ 与 ./shared/；完成后如需交棒可在末尾附 [[HANDOFF:@目标:...]]>]]` 转后台子 Agent 执行，切勿阻塞群聊或超时；若可直接快速完成则直接输出最终答复，不要无故继续接棒。）"
                 )
             core_prompt = f"{handoff_hdr}\n{body_with_quote}"
         else:
@@ -429,12 +450,26 @@ def _process_message_locked(
         state.log.info("smart group passive skipped reply chat=%s msg=%s", ctx.chat_id[:10], msg_id[:12])
         return False
 
+    guest_req_uid: int | None = None
+    if not run_unsandboxed:
+        try:
+            guest_req_uid = state.get_guest_uid_gid()[0]
+        except Exception:
+            guest_req_uid = None
+
     handoff_footer = ""
+    out_imgs_for_bus: list[str] = []
+    out_files_for_bus: list[str] = []
     if ok:
         # 1. Check for async background subagent directive [[SUBAGENT:...]]
         reply, bg_prompts = subagents.extract_subagent_tasks(reply)
         if bg_prompts:
-            sp_ok, tid, sp_err = subagents.spawn_background_subagent(ctx, msg_id if not handoff_meta else "", bg_prompts[0])
+            sp_ok, tid, sp_err = subagents.spawn_background_subagent(
+                ctx,
+                msg_id if not handoff_meta else "",
+                bg_prompts[0],
+                handoff_meta=handoff_meta,
+            )
             if sp_ok:
                 cur_m = models.get_session_model(ctx) or "默认"
                 footer = f"🚀 后台子 Agent 已启动：**`#{tid}`**（模型：`{cur_m}`）· 期间可继续聊天 · 发 `/tasks` 查进度 · 发 `/cancel {tid}` 中止"
@@ -446,7 +481,32 @@ def _process_message_locked(
                     else f"⚠️ 未能自动派发后台任务：{sp_err}"
                 )
 
-        # 2. Check for multi-bot group handoff directive [[HANDOFF:@bot:task]] (group chats only, skipped in banter)
+        # 2. Mirror group `./shared/` and verified outbound deliverables BEFORE enqueuing handoffs
+        if ctx.chat_type == "group" and group_bus.is_enabled():
+            if ctx.image_allowed_roots:
+                _, out_imgs_for_bus = media.extract_images(
+                    reply,
+                    allowed_roots=ctx.image_allowed_roots,
+                    require_no_symlink=not run_unsandboxed,
+                    require_uid=guest_req_uid,
+                    base_dir=ctx.workspace_dir,
+                )
+            if ctx.file_allowed_roots:
+                _, out_files_for_bus = media.extract_files(
+                    reply,
+                    allowed_roots=ctx.file_allowed_roots,
+                    require_no_symlink=not run_unsandboxed,
+                    require_uid=guest_req_uid,
+                    base_dir=ctx.workspace_dir,
+                )
+            group_bus.push_group_shared_files(
+                ctx.chat_id,
+                ctx.workspace_dir,
+                extra_paths=out_imgs_for_bus + out_files_for_bus,
+                chown_guest=not run_unsandboxed,
+            )
+
+        # 3. Check for multi-bot group handoff directive [[HANDOFF:@bot:task]] (group chats only, skipped in banter)
         reply, handoffs = extract_handoff_requests(reply)
         if handoffs and ctx.chat_type == "group" and not is_banter:
             raw_target_bot, h_prompt = handoffs[0]
@@ -470,33 +530,46 @@ def _process_message_locked(
             else:
                 handoff_footer = f"⚠️ 接棒未继续：{h_err}"
 
-        # 3. Plugin post-reply middleware (strictly scoped by plugin.scope)
+        # 4. Plugin post-reply middleware (strictly scoped by plugin.scope)
         reply = plugin_manager.run_after_reply(ctx, reply, eff_api)
 
     # Record bot's own group reply into shared Group Bus timeline BEFORE appending UI handoff footer
     bot_msg_id = ""
     if ok and ctx.chat_type == "group" and reply:
-        bot_msg_id = f"bot_{group_bus.get_bot_handle()}_{int(time.time() * 1000)}_{state.short_id(msg_id)}"
-        group_bus.record_message(
-            chat_id=ctx.chat_id,
-            msg_id=bot_msg_id,
-            sender_id=state.bot_open_id or group_bus.get_bot_handle(),
-            sender_name=state.bot_name or group_bus.get_bot_handle(),
-            content=reply,
-            sender_kind="bot",
-            bot_handle=group_bus.get_bot_handle(),
-            parent_id=msg_id,
-        )
+        bus_content = reply
+        if out_imgs_for_bus and ctx.image_allowed_roots:
+            bus_content, _ = media.extract_images(
+                bus_content,
+                allowed_roots=ctx.image_allowed_roots,
+                require_no_symlink=not run_unsandboxed,
+                require_uid=guest_req_uid,
+                base_dir=ctx.workspace_dir,
+            )
+        if out_files_for_bus and ctx.file_allowed_roots:
+            bus_content, _ = media.extract_files(
+                bus_content,
+                allowed_roots=ctx.file_allowed_roots,
+                require_no_symlink=not run_unsandboxed,
+                require_uid=guest_req_uid,
+                base_dir=ctx.workspace_dir,
+            )
+        att_names = [Path(p).name for p in (out_files_for_bus + out_imgs_for_bus)]
+        if att_names:
+            bus_content = f"{bus_content.strip()} [附: {', '.join(att_names[:4])}]".strip()
+        if bus_content.strip():
+            bot_msg_id = f"bot_{group_bus.get_bot_handle()}_{int(time.time() * 1000)}_{state.short_id(msg_id)}"
+            group_bus.record_message(
+                chat_id=ctx.chat_id,
+                msg_id=bot_msg_id,
+                sender_id=state.bot_open_id or group_bus.get_bot_handle(),
+                sender_name=state.bot_name or group_bus.get_bot_handle(),
+                content=bus_content,
+                sender_kind="bot",
+                bot_handle=group_bus.get_bot_handle(),
+                parent_id=msg_id,
+            )
 
     final_reply = f"{reply}\n\n---\n{handoff_footer}" if (handoff_footer and reply) else (handoff_footer or reply)
-
-    run_unsandboxed = ctx.is_owner_p2p or ctx.unsandboxed
-    guest_req_uid: int | None = None
-    if not run_unsandboxed:
-        try:
-            guest_req_uid = state.get_guest_uid_gid()[0]
-        except Exception:
-            guest_req_uid = None
 
     card_title: str | None = None
     card_tpl = "blue" if ok else "orange"
@@ -619,6 +692,7 @@ def _sync_own_bot_groups() -> None:
 def _group_bus_loop() -> None:
     last_hb = 0.0
     last_grp_sync = 0.0
+    last_reap = 0.0
     while not _bus_stop_ev.is_set():
         try:
             if group_bus.is_enabled():
@@ -638,6 +712,11 @@ def _group_bus_loop() -> None:
                 if (now - last_grp_sync) >= 300.0:
                     _sync_own_bot_groups()
                     last_grp_sync = now
+                if (now - last_reap) >= 300.0:
+                    reaped = group_bus.reap_stale_handoffs(max_age_secs=max(state.AGY_TIMEOUT_SECS + 180, 900))
+                    if reaped:
+                        state.log.info("Reaped %d stale running group_bus handoff(s)", reaped)
+                    last_reap = now
                 handoff = group_bus.claim_next_handoff()
                 if handoff:
                     t = threading.Thread(target=_execute_bus_handoff, args=(handoff,), daemon=True)
@@ -658,6 +737,7 @@ def _record_passive_group_msg(
 ) -> None:
     """Silently record a non-@ group human message into the shared timeline (respecting ACL blocks)."""
     try:
+        is_alias = False
         with state.acl_lock:
             acl = state.load_acl()
             u = (acl.get("users") or {}).get(sender_open_id)
@@ -668,7 +748,12 @@ def _record_passive_group_msg(
                 return
             label = ""
             if isinstance(u, dict):
-                label = str(u.get("alias") or u.get("feishu_name") or "").strip()
+                alias_s = str(u.get("alias") or "").strip()
+                if alias_s:
+                    label = alias_s
+                    is_alias = True
+                else:
+                    label = str(u.get("feishu_name") or "").strip()
         if not label:
             label = f"用户_{state.short_id(sender_open_id)}"
         group_bus.record_message(
@@ -679,6 +764,7 @@ def _record_passive_group_msg(
             content=text,
             sender_kind="human",
             parent_id=parent_id,
+            sender_is_alias=is_alias,
         )
     except Exception:
         pass
@@ -1082,6 +1168,9 @@ def main() -> None:
 
     if group_bus.is_enabled():
         _bus_stop_ev.clear()
+        reaped_boot = group_bus.reap_stale_handoffs(bot_handle=group_bus.get_bot_handle())
+        if reaped_boot:
+            state.log.info("Cleared %d orphaned running handoff(s) for @%s on startup", reaped_boot, group_bus.get_bot_handle())
         group_bus.heartbeat(
             state.bot_name or group_bus.get_bot_handle(),
             guest_backend.name,

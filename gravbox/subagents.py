@@ -3,32 +3,56 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
 import signal
 import subprocess
 import threading
 import time
+from typing import Any
 import uuid
 
-from . import backends, feishu_io, models, sandbox, state
+from . import backends, feishu_io, media, models, sandbox, state
+from .group_bus import (
+    extract_handoff_requests,
+    group_bus,
+    is_placeholder_directive_body,
+    iter_balanced_directives,
+)
 
-_SUBAGENT_MARKER_RE = re.compile(r"\[\[SUBAGENT:(.*?)\]\]", re.DOTALL)
+
+def task_matches_context(task: state.BackgroundTask, ctx: state.RequestContext) -> bool:
+    """Scope group tasks by `chat_id` (unifying `group:` and `group_owner:`) and DM tasks by `session_key`."""
+    if ctx.chat_type == "group":
+        return task.chat_type == "group" and task.chat_id == ctx.chat_id
+    return task.session_key == ctx.session_key
 
 
 def extract_subagent_tasks(text: str) -> tuple[str, list[str]]:
-    """Extract up to 1 `[[SUBAGENT:...]]` block from an interactive reply and strip it cleanly."""
+    """
+    Extract up to 1 genuine `[[SUBAGENT:...]]` block from an interactive reply and strip it cleanly.
+    Ignores Markdown code blocks/inline backticks and pure placeholders, and preserves nested
+    `[[FILE:...]]` / `[[IMAGE:...]]` / `[[HANDOFF:...]]` markers inside the task body.
+    """
     if not text or "[[SUBAGENT:" not in text:
         return text, []
+    matches = iter_balanced_directives(text, "[[SUBAGENT:")
+    if not matches:
+        return text, []
     found: list[str] = []
-
-    def _collect(match: re.Match) -> str:
-        body = (match.group(1) or "").strip()
-        if body and len(found) < 1:
-            found.append(body)
-        return ""
-
-    cleaned = _SUBAGENT_MARKER_RE.sub(_collect, text)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    out_parts: list[str] = []
+    last = 0
+    for start, end, inner in matches:
+        out_parts.append(text[last:start])
+        body = (inner or "").strip()
+        if is_placeholder_directive_body(body):
+            out_parts.append(text[start:end])
+        else:
+            if len(found) < 1:
+                found.append(body)
+        last = end
+    out_parts.append(text[last:])
+    cleaned = re.sub(r"\n{3,}", "\n\n", "".join(out_parts)).strip()
     return cleaned, found
 
 
@@ -69,8 +93,17 @@ def _build_subagent_prompt(
             f"你正在作为宿主机非沙箱后台异步子 Agent 执行管理员/老大在群里派发的长任务 `#{task.task_id}`{sender_note}。\n"
             f"规则：\n"
             f"1. {inner_rule}\n"
-            f"2. 若产出图片或交付文件，优先保存到当前群工作区 `./media/out/`（或 `/tmp/`），并在最终回复末尾附 `[[FILE:<路径>]]` 或 `[[IMAGE:<路径>]]`。\n"
-            f"3. 回复将公开发到群聊，切勿输出凭据、密钥或未要求的私密持仓信息，不要再输出 `[[SUBAGENT:...]]`。\n\n"
+            f"2. 同群协作机器人的共享文件已自动同步至当前工作区 `./shared/`；若产出图片或交付文件，优先保存到当前群工作区 `./media/out/`（需要给同群其他机器人读取的文件同时放到 `./shared/`），并在最终回复末尾附 `[[FILE:<路径>]]` 或 `[[IMAGE:<路径>]]`。\n"
+            f"3. 回复将公开发到群聊，切勿输出凭据、密钥或未要求的私密持仓信息，不要再输出 `[[SUBAGENT:...]]`。如任务明确要求完成后交棒给同群其他协作机器人，可在最终回复末尾附一行 `[[HANDOFF:@<目标标识>:<清晰内容>]]`。\n\n"
+            f"【任务内容】\n{task.prompt}"
+        )
+    if ctx.chat_type == "group":
+        return (
+            f"你正在作为后台异步子 Agent 执行群聊长任务 `#{task.task_id}`{sender_note}。\n"
+            f"规则：\n"
+            f"1. {inner_rule}\n"
+            f"2. 同群协作机器人的共享文件已自动同步至当前工作区 `./shared/`；请把最终交付文件（网页、文档、JSON、图片等）保存到 `./media/out/`（需要给同群其他机器人读取的文件同时放到 `./shared/`），并在最终回复末尾附 `[[FILE:<路径>]]` 或 `[[IMAGE:<路径>]]` 以便自动发到飞书。\n"
+            f"3. 严格只在当前工作目录内操作，不要在回复里再输出 `[[SUBAGENT:...]]`。如任务明确要求完成后交棒给同群其他协作机器人，可在最终回复末尾附一行 `[[HANDOFF:@<目标标识>:<清晰内容>]]`。\n\n"
             f"【任务内容】\n{task.prompt}"
         )
     return (
@@ -116,7 +149,7 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
                 except Exception:
                     pass
         try:
-            out, err = proc.communicate(timeout=state.BG_TASK_TIMEOUT_SECS + 20)
+            out, err = proc.communicate(timeout=state.BG_TASK_TIMEOUT_SECS + 10)
             return proc.returncode, out or "", err or ""
         except subprocess.TimeoutExpired:
             if task.unit_name:
@@ -135,6 +168,8 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
             raise
 
     run_unsandboxed = ctx.is_owner_p2p or ctx.unsandboxed
+    if ctx.chat_type == "group" and group_bus.is_enabled():
+        group_bus.pull_group_shared_files(ctx.chat_id, ctx.workspace_dir, chown_guest=not run_unsandboxed)
     try:
         if run_unsandboxed:
             with state.bg_tasks_lock:
@@ -152,7 +187,11 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
             )
             env = backend.build_owner_env(model=eff_model or None)
             run_cwd = str(state.BASE_DIR if ctx.is_owner_p2p else ctx.workspace_dir)
-            rc, out, err = _exec_proc(cmd, run_cwd, env, use_pg=True)
+            try:
+                rc, out, err = _exec_proc(cmd, run_cwd, env, use_pg=True)
+            finally:
+                if not ctx.is_owner_p2p and ctx.chat_type == "group":
+                    backend._restore_group_guest_ownership(ctx.workspace_dir)
             ok, reply, _ = backend.parse_output(rc, out, err, None, is_owner_p2p=True)
         else:
             ready, reason = backend.check_sandbox_ready()
@@ -250,11 +289,6 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
     reply, _ = extract_subagent_tasks(reply)
     state.log.info("bg subagent finished task=%s ok=%s dt=%.1fs", task.task_id, ok, dt)
 
-    header_meta = f"> 任务 `#{task.task_id}` · 耗时 **{state.format_duration(dt)}** · 模型 `{task.model or '默认'}`"
-    if ctx.chat_type == "group":
-        header_meta += f" · 发起人 **{ctx.sender_label}**"
-    body = f"{header_meta}\n\n{reply}"
-
     guest_req_uid: int | None = None
     if not run_unsandboxed:
         try:
@@ -262,7 +296,89 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
         except Exception:
             guest_req_uid = None
 
-    feishu_io.send_reply(
+    handoff_footer = ""
+    bus_msg_id = ""
+    if ok and ctx.chat_type == "group":
+        # 1. Sync `./shared/` and verified outbound deliverables to shared bus BEFORE enqueuing handoffs
+        out_imgs: list[str] = []
+        out_files: list[str] = []
+        bus_clean_reply = reply
+        if ctx.image_allowed_roots:
+            bus_clean_reply, out_imgs = media.extract_images(
+                bus_clean_reply,
+                allowed_roots=ctx.image_allowed_roots,
+                require_no_symlink=not run_unsandboxed,
+                require_uid=guest_req_uid,
+                base_dir=ctx.workspace_dir,
+            )
+        if ctx.file_allowed_roots:
+            bus_clean_reply, out_files = media.extract_files(
+                bus_clean_reply,
+                allowed_roots=ctx.file_allowed_roots,
+                require_no_symlink=not run_unsandboxed,
+                require_uid=guest_req_uid,
+                base_dir=ctx.workspace_dir,
+            )
+        if group_bus.is_enabled():
+            group_bus.push_group_shared_files(
+                ctx.chat_id,
+                ctx.workspace_dir,
+                extra_paths=out_imgs + out_files,
+                chown_guest=not run_unsandboxed,
+            )
+
+        # 2. Support trailing [[HANDOFF:@bot:...]] from completed background subagent
+        reply, handoffs = extract_handoff_requests(reply)
+        bus_clean_reply, _ = extract_handoff_requests(bus_clean_reply)
+        if handoffs and group_bus.is_enabled():
+            raw_target_bot, h_prompt = handoffs[0]
+            target_bot = group_bus.resolve_bot_handle(raw_target_bot)
+            next_hop = int(task.handoff_hop or 0) + 1
+            root_id = task.handoff_root_msg_id or task.reply_to_msg_id or f"bg_{task.task_id}"
+            h_ok, hid, h_err = group_bus.enqueue_handoff(
+                chat_id=ctx.chat_id,
+                to_bot=target_bot,
+                origin_sender_id=ctx.sender_open_id,
+                origin_sender_name=ctx.sender_label,
+                root_msg_id=root_id,
+                prompt=h_prompt,
+                hop_count=next_hop,
+                from_bot=group_bus.get_bot_handle(),
+            )
+            if h_ok:
+                handoff_footer = (
+                    f"🤝 已接棒交给 **`@{target_bot}`**（`#{hid}` · 第 `{next_hop}/{group_bus.get_max_hops()}` 棒，发 `/stop` 可随时急停）"
+                )
+            else:
+                handoff_footer = f"⚠️ 接棒未继续：{h_err}"
+
+        # 3. Record finished background subagent output into shared Group Bus timeline
+        if group_bus.is_enabled():
+            att_names = [Path(p).name for p in (out_files + out_imgs)]
+            bus_text = bus_clean_reply.strip()
+            if att_names:
+                bus_text = f"{bus_text} [附: {', '.join(att_names[:4])}]".strip()
+            if bus_text:
+                bus_msg_id = f"bot_{group_bus.get_bot_handle()}_{int(time.time() * 1000)}_{task.task_id}"
+                group_bus.record_message(
+                    chat_id=ctx.chat_id,
+                    msg_id=bus_msg_id,
+                    sender_id=state.bot_open_id or group_bus.get_bot_handle(),
+                    sender_name=state.bot_name or group_bus.get_bot_handle(),
+                    content=bus_text,
+                    sender_kind="bot",
+                    bot_handle=group_bus.get_bot_handle(),
+                    parent_id=task.reply_to_msg_id,
+                )
+
+    header_meta = f"> 任务 `#{task.task_id}` · 耗时 **{state.format_duration(dt)}** · 模型 `{task.model or '默认'}`"
+    if ctx.chat_type == "group":
+        header_meta += f" · 发起人 **{ctx.sender_label}**"
+    body = f"{header_meta}\n\n{reply}"
+    if handoff_footer:
+        body = f"{body}\n\n---\n{handoff_footer}"
+
+    sent_msg_id = feishu_io.send_reply(
         ctx.chat_id,
         task.reply_to_msg_id,
         body,
@@ -274,6 +390,10 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
         require_uid=guest_req_uid,
         base_dir=ctx.workspace_dir,
     )
+    if ctx.chat_type == "group":
+        if bus_msg_id and sent_msg_id:
+            group_bus.update_message_id(ctx.chat_id, bus_msg_id, sent_msg_id)
+        feishu_io.invalidate_chat_history_cache(ctx.chat_id)
 
 
 def spawn_background_subagent(
@@ -281,6 +401,7 @@ def spawn_background_subagent(
     reply_to_msg_id: str,
     task_prompt: str,
     model_override: str | None = None,
+    handoff_meta: dict[str, Any] | None = None,
 ) -> tuple[bool, str, str]:
     """Launch an async background subagent task for ctx. Returns `(ok, task_id, error_msg)`."""
     clean_prompt = (task_prompt or "").strip()
@@ -296,7 +417,7 @@ def spawn_background_subagent(
         active_for_session = [
             t
             for t in state.bg_tasks.values()
-            if t.session_key == ctx.session_key and t.status in ("queued", "running")
+            if task_matches_context(t, ctx) and t.status in ("queued", "running")
         ]
         if len(active_for_session) >= state.BG_MAX_PER_SESSION:
             ids = ", ".join(f"`#{t.task_id}`" for t in active_for_session)
@@ -320,6 +441,8 @@ def spawn_background_subagent(
             model=eff_model,
             status="queued",
             created_at=time.time(),
+            handoff_hop=int((handoff_meta or {}).get("hop_count") or 0),
+            handoff_root_msg_id=str((handoff_meta or {}).get("root_msg_id") or ""),
         )
         state.bg_tasks[task_id] = task
         _prune_bg_tasks()
@@ -343,7 +466,7 @@ def cancel_background_subagent(ctx: state.RequestContext, raw_task_id: str) -> t
         task = state.bg_tasks.get(tid)
         if not task:
             return False, f"未找到任务 `#{tid}`。"
-        if not ctx.is_owner_p2p and task.session_key != ctx.session_key:
+        if not ctx.is_owner_p2p and not task_matches_context(task, ctx):
             return False, f"未找到任务 `#{tid}`。"
         if task.status not in ("queued", "running"):
             return False, f"任务 `#{tid}` 当前状态为 `{task.status}`，无需中止。"

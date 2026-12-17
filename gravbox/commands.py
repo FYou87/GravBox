@@ -367,7 +367,7 @@ def handle_builtin_command(
             items = [
                 t
                 for t in state.bg_tasks.values()
-                if show_all or t.session_key == ctx.session_key
+                if show_all or subagents.task_matches_context(t, ctx)
             ]
         items.sort(key=lambda t: t.created_at, reverse=True)
         if not items:
@@ -469,7 +469,7 @@ def handle_builtin_command(
             own_task_ids = [
                 t.task_id
                 for t in state.bg_tasks.values()
-                if t.session_key == ctx.session_key and t.status in ("queued", "running")
+                if subagents.task_matches_context(t, ctx) and t.status in ("queued", "running")
             ]
         for tid in own_task_ids:
             ok_c, _ = subagents.cancel_background_subagent(ctx, tid)

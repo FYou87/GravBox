@@ -231,6 +231,8 @@ class BackgroundTask:
     unit_name: str = ""
     proc: subprocess.Popen | None = None
     cancelled: bool = False
+    handoff_hop: int = 0
+    handoff_root_msg_id: str = ""
 
 
 def now_str() -> str:

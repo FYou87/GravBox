@@ -130,16 +130,29 @@ class AgentBackend(ABC):
 
     @staticmethod
     def _restore_group_guest_ownership(workspace_dir: Path) -> None:
-        """Best-effort keep shared group MEMORY.md & media writable by GUEST_USER after an unsandboxed owner turn."""
+        """Best-effort keep shared group MEMORY.md, shared/, & media writable by GUEST_USER after an unsandboxed owner turn."""
         try:
             uid, gid = state.get_guest_uid_gid()
         except Exception:
             return
-        targets = [workspace_dir / "MEMORY.md", workspace_dir / "media", workspace_dir / "media" / "out"]
+        targets = [
+            workspace_dir / "MEMORY.md",
+            workspace_dir / "shared",
+            workspace_dir / "media",
+            workspace_dir / "media" / "out",
+        ]
         for t in targets:
             try:
                 if t.exists() and not t.is_symlink():
                     os.chown(t, uid, gid)
+            except Exception:
+                pass
+        for sub in (workspace_dir / "shared", workspace_dir / "media" / "out"):
+            try:
+                if sub.is_dir() and not sub.is_symlink():
+                    for child in sub.iterdir():
+                        if child.is_file() and not child.is_symlink():
+                            os.chown(child, uid, gid)
             except Exception:
                 pass
 
@@ -166,12 +179,12 @@ class AgentBackend(ABC):
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    timeout=eff_timeout + 15,
+                    timeout=eff_timeout + 10,
                 )
             except subprocess.TimeoutExpired:
                 return (
                     False,
-                    f"⏱️ 本轮执行超过 {eff_timeout} 秒暂未收尾（已保留当前会话上下文，不会重置）。你可以直接回复「继续」接着跑，或发 `/new` 开新对话。",
+                    f"⏱️ 本轮执行超过 {eff_timeout // 60} 分钟暂未收尾（已保留当前会话上下文，不会重置）。可直接回复「继续」接着跑，或发 `/task <任务>` 转后台子 Agent（上限 {state.BG_TASK_TIMEOUT_SECS // 60} 分钟且不阻塞对话）。",
                     conv_id,
                 )
             except Exception as exc:
@@ -204,13 +217,13 @@ class AgentBackend(ABC):
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    timeout=eff_timeout + 20,
+                    timeout=eff_timeout + 10,
                 )
             except subprocess.TimeoutExpired:
                 sandbox.stop_guest_unit(unit_name)
                 return (
                     False,
-                    f"⏱️ 本轮处理超过 {eff_timeout} 秒暂未完成（已保留当前会话上下文）。你可以直接回复「继续」，或发 `/new` 开新对话。",
+                    f"⏱️ 本轮处理超过 {eff_timeout // 60} 分钟暂未完成（已保留当前会话上下文）。可直接回复「继续」接着跑，或发 `/task <任务>` 转后台子 Agent（上限 {state.BG_TASK_TIMEOUT_SECS // 60} 分钟且不阻塞对话）。",
                     conv_id,
                 )
             except Exception as exc:

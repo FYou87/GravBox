@@ -379,7 +379,7 @@ class MultiUserBotTests(unittest.TestCase):
         self.assertIn("PrivateTmp=yes", joined)
         self.assertIn("NoNewPrivileges=yes", joined)
         self.assertIn("CapabilityBoundingSet=", joined)
-        self.assertIn(f"RuntimeMaxSec={state.AGY_TIMEOUT_SECS + 15}", cmd)
+        self.assertIn(f"RuntimeMaxSec={state.AGY_TIMEOUT_SECS + 45}", cmd)
         self.assertIn("--disable-slash-commands", cmd)
         self.assertIn("--dangerously-skip-permissions", cmd)
         self.assertNotIn("--sandbox", cmd)
