@@ -1168,6 +1168,24 @@ class GroupBus:
             except Exception:
                 return None
 
+    def has_pending_banter(self, chat_id: str) -> bool:
+        """Return True if `chat_id` already has a `pending` banter turn queued (excludes currently running)."""
+        if not self.is_enabled() or not chat_id:
+            return False
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    row = conn.execute(
+                        "SELECT 1 FROM bus_handoffs WHERE chat_id = ? AND mode = 'banter' AND status = 'pending' LIMIT 1",
+                        (chat_id,),
+                    ).fetchone()
+                    return row is not None
+                finally:
+                    conn.close()
+            except Exception:
+                return False
+
     def has_active_banter(self, chat_id: str) -> bool:
         """Return True if `chat_id` already has a pending or recently-running banter turn."""
         if not self.is_enabled() or not chat_id:

@@ -101,6 +101,7 @@ GravBox/
 ├── plugins/
 │   ├── README.md                 # 插件开发与权限指南
 │   ├── autochat.example.py       # 同群自家多机器人自然互聊与文字开会讨论插件（免命令/免@、/autochat、/discuss）
+│   ├── daily_life.example.py     # 高随机性群聊日常冒泡插件（自发吐槽/闲聊/互怼、免打扰、冷场退避，/daily）
 │   └── sysinfo.example.py        # 示例管理员插件（复制为 sysinfo.py 即启用）
 ├── scripts/
 │   ├── init_deploy.py            # 首次部署交互式引导向导（自选管理员 Agent）

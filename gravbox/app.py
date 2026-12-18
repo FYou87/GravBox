@@ -347,10 +347,21 @@ def _process_message_locked(
             from_bot = str(handoff_meta.get("from_bot") or "协作机器人")
             if is_banter:
                 max_r = int(handoff_meta.get("max_hops_cap") or group_bus.get_max_hops())
-                handoff_hdr = (
-                    f"[同群伙伴自然互聊 | 上一位发言伙伴: @{from_bot} | 第 {hop}/{max_r} 轮]\n"
-                    f"（你正在群里和同群其他 AI 伙伴及群友自然交流或开会讨论。顺着上方最新上下文与议题，结合你的公开人设和专长用自然口语直接表达观点、建议或互动，2~4 句简洁有干货，别写长篇公文，也不要输出 [[HANDOFF:...]]；若觉得话题已聊透无需硬接，请仅输出 [[NO_REPLY]] 自然收尾。）"
-                )
+                if from_bot == "daily_life":
+                    handoff_hdr = (
+                        f"[群聊随机日常冒泡 | 第 {hop}/{max_r} 轮]\n"
+                        f"（你现在是在群里闲着没事自然冒个泡发条日常动态或吐槽。结合你的公开人设和当前时段，用 1~3 句非常自然的群友口语直接发话——绝不要写标题/列表/公文，也绝不要提及「插件/定时/随机/触发」等系统词，不要输出 [[HANDOFF:...]]；若觉得此刻不适合发话，直接输出 [[NO_REPLY]]。）"
+                    )
+                elif from_bot == "meeting":
+                    handoff_hdr = (
+                        f"[同群伙伴开会讨论 | 开场发言 | 第 {hop}/{max_r} 轮]\n"
+                        f"（你正在群里和同群其他 AI 伙伴及群友开会讨论。顺着上方最新上下文与议题，结合你的公开人设和专长用自然口语直接表达观点、建议或互动，2~4 句简洁有干货，别写长篇公文，也不要输出 [[HANDOFF:...]]；若觉得话题已聊透无需硬接，请仅输出 [[NO_REPLY]] 自然收尾。）"
+                    )
+                else:
+                    handoff_hdr = (
+                        f"[同群伙伴自然互聊 | 上一位发言伙伴: @{from_bot} | 第 {hop}/{max_r} 轮]\n"
+                        f"（你正在群里和同群其他 AI 伙伴及群友自然交流或开会讨论。顺着上方最新上下文与议题，结合你的公开人设和专长用自然口语直接表达观点、建议或互动，2~4 句简洁有干货，别写长篇公文，也不要输出 [[HANDOFF:...]]；若觉得话题已聊透无需硬接，请仅输出 [[NO_REPLY]] 自然收尾。）"
+                    )
             else:
                 max_hops = int(handoff_meta.get("max_hops_cap") or group_bus.get_max_hops())
                 handoff_hdr = (
