@@ -19,6 +19,41 @@ from .group_bus import (
     is_placeholder_directive_body,
     iter_balanced_directives,
 )
+from .plugins import plugin_manager
+
+
+def _notify_subagent_turn_complete(
+    ctx: state.RequestContext,
+    task: state.BackgroundTask,
+    backend_name: str,
+    ok: bool,
+    reply_text: str,
+    dt: float,
+    is_timeout: bool = False,
+) -> None:
+    try:
+        from . import commands
+
+        api = commands.build_plugin_api()
+        plugin_manager.ensure_loaded(api=api)
+        plugin_manager.run_turn_complete(
+            ctx,
+            {
+                "user_text": (task.prompt or "")[:1500],
+                "reply_text": (reply_text or "")[:2000],
+                "ok": bool(ok),
+                "dt": float(dt),
+                "backend": backend_name,
+                "bot_handle": group_bus.get_bot_handle(),
+                "source": "subagent",
+                "msg_id": task.reply_to_msg_id or f"bg_{task.task_id}",
+                "task_id": task.task_id,
+                "is_timeout": bool(is_timeout),
+            },
+            api,
+        )
+    except Exception:
+        pass
 
 
 def task_matches_context(task: state.BackgroundTask, ctx: state.RequestContext) -> bool:
@@ -120,6 +155,14 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
     """Execute a long task asynchronously as an isolated background subagent without blocking main chat."""
     backend = backends.get_backend_for_context(ctx)
     sub_prompt = _build_subagent_prompt(task, ctx, backend)
+    try:
+        from . import commands
+
+        pre_api = commands.build_plugin_api()
+        plugin_manager.ensure_loaded(api=pre_api)
+        sub_prompt = plugin_manager.run_before_prompt(ctx, sub_prompt, pre_api)
+    except Exception:
+        pass
 
     eff_model = task.model or ""
     ok = False
@@ -249,6 +292,15 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
             title=f"后台任务超时 #{task.task_id}",
             template="orange",
         )
+        _notify_subagent_turn_complete(
+            ctx,
+            task,
+            backend.name,
+            ok=False,
+            reply_text="后台子 Agent 任务超时自动终止",
+            dt=float(state.BG_TASK_TIMEOUT_SECS),
+            is_timeout=True,
+        )
         return
     except Exception as exc:
         state.log.exception("background subagent error task=%s", task.task_id)
@@ -271,6 +323,15 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
             title=f"后台任务异常 #{task.task_id}",
             template="orange",
         )
+        _notify_subagent_turn_complete(
+            ctx,
+            task,
+            backend.name,
+            ok=False,
+            reply_text=f"后台子 Agent 执行异常: {exc}",
+            dt=max(0.0, time.time() - (task.started_at or task.created_at)),
+            is_timeout=False,
+        )
         return
 
     with state.bg_tasks_lock:
@@ -288,6 +349,15 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
     # Guard against recursive [[SUBAGENT:...]] markers inside background output
     reply, _ = extract_subagent_tasks(reply)
     state.log.info("bg subagent finished task=%s ok=%s dt=%.1fs", task.task_id, ok, dt)
+    _notify_subagent_turn_complete(
+        ctx,
+        task,
+        backend.name,
+        ok=ok,
+        reply_text=reply,
+        dt=dt,
+        is_timeout=False,
+    )
 
     guest_req_uid: int | None = None
     if not run_unsandboxed:

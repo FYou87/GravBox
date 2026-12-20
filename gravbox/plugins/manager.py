@@ -443,6 +443,23 @@ class PluginManager:
             except Exception as exc:
                 state.log.exception("Plugin %s on_group_reply_sent error: %s", p.name, exc)
 
+    def run_turn_complete(
+        self,
+        ctx: state.RequestContext,
+        event: dict[str, Any],
+        api: PluginAPI,
+    ) -> None:
+        """Notify authorized plugins after any interactive, handoff, or background subagent turn finishes."""
+        with self._lock:
+            plugins = list(self._plugins)
+        for p in plugins:
+            if p.scope == "owner" and not ctx.is_owner_p2p:
+                continue
+            try:
+                p.on_turn_complete(ctx, event, api)
+            except Exception as exc:
+                state.log.exception("Plugin %s on_turn_complete error: %s", p.name, exc)
+
     def has_group_text_match(
         self,
         chat_id: str,

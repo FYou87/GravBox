@@ -95,6 +95,19 @@ class GravBoxPlugin:
     ) -> None:
         """Optional hook called after this bot sends a reply in a group chat."""
 
+    def on_turn_complete(
+        self,
+        ctx: state.RequestContext,
+        event: dict[str, Any],
+        api: PluginAPI,
+    ) -> None:
+        """
+        Optional hook called after every conversational turn or background subagent finishes
+        (both successes and failures/timeouts, in DM and Group chats).
+        `event` includes: `user_text`, `reply_text`, `ok`, `dt`, `backend`, `bot_handle`,
+        `source` ('interactive'|'handoff'|'banter'|'subagent'), `msg_id`, `is_timeout`.
+        """
+
     def matches_group_text(
         self,
         chat_id: str,

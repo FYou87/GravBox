@@ -457,7 +457,26 @@ def _process_message_locked(
             sessions[ctx.session_key] = new_cid
             state.save_sessions(sessions)
 
-    if ok and smart_passive and _is_no_reply(reply):
+    turn_source = "banter" if is_banter else ("handoff" if handoff_meta else "interactive")
+    is_no_reply_skip = bool(ok and smart_passive and _is_no_reply(reply))
+    if not is_no_reply_skip:
+        plugin_manager.run_turn_complete(
+            ctx,
+            {
+                "user_text": (text or "")[:1500],
+                "reply_text": (reply or "")[:2000],
+                "ok": bool(ok),
+                "dt": float(dt),
+                "backend": backend.name,
+                "bot_handle": group_bus.get_bot_handle(),
+                "source": turn_source,
+                "msg_id": msg_id,
+                "is_timeout": (not ok) and ("⏱️" in (reply or "") or dt >= max(60.0, state.AGY_TIMEOUT_SECS - 15.0)),
+            },
+            eff_api,
+        )
+
+    if is_no_reply_skip:
         state.log.info("smart group passive skipped reply chat=%s msg=%s", ctx.chat_id[:10], msg_id[:12])
         return False
 
