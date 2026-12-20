@@ -843,6 +843,10 @@ class GroupBus:
         chat_id: str,
         exclude_msg_id: str = "",
         feishu_messages: list[dict[str, Any]] | None = None,
+        *,
+        max_msgs_override: int | None = None,
+        max_chars_override: int | None = None,
+        bare_lines: bool = False,
     ) -> str:
         """
         Build a compact, clean chronological group timeline merging local `group_bus` records
@@ -850,7 +854,9 @@ class GroupBus:
         Filters transient bot status/error cards, folds adjacent bot attachment-only rows,
         upgrades generic `用户_...` labels, and prefixes `[HH:MM]` timestamps.
         """
-        max_msgs, max_chars = self.get_context_limits()
+        cfg_msgs, cfg_chars = self.get_context_limits()
+        max_msgs = max(0, int(max_msgs_override)) if max_msgs_override is not None else cfg_msgs
+        max_chars = max(200, int(max_chars_override)) if max_chars_override is not None else cfg_chars
         if max_msgs == 0:
             return ""
         fetch_local = min(_MAX_MSGS_PER_GROUP, max(max_msgs * 2, max_msgs + 8))
@@ -993,6 +999,8 @@ class GroupBus:
         if not lines:
             return ""
         lines.reverse()
+        if bare_lines:
+            return "\n".join(lines)
         return (
             "[本群近期上下文时间线（含未 @ 你的群友讨论、其他协作机器人与外部机器人回复，按时间排序，供衔接语境）]\n"
             + "\n".join(lines)

@@ -15,11 +15,18 @@
   "backend_models": {},
   "memory_bridge": {
     "dm_to_group": true,
+    "dm_recent_to_group": true,
+    "owner_dm_recent_to_group": true,
     "group_to_dm": true,
+    "group_timeline_to_dm": true,
     "bot_persona_to_group": true,
     "group_self_memory": true,
     "max_dm_chars": 1500,
+    "max_dm_recent_turns_in_group": 5,
+    "max_dm_recent_chars_in_group": 1200,
     "max_group_chars": 1000,
+    "max_group_timeline_msgs_in_dm": 10,
+    "max_group_timeline_chars_in_dm": 1800,
     "max_group_self_chars": 1600,
     "max_persona_chars": 1800,
     "max_groups_in_dm": 3

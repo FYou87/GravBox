@@ -254,6 +254,102 @@ class MemoryBridgeTests(unittest.TestCase):
         self.assertTrue(feishu_io.is_group_message_for_bot(empty_msg, "/sharememory off", []))
         self.assertTrue(feishu_io.is_group_message_for_bot(empty_msg, "/profile", []))
 
+    def test_live_group_timeline_to_dm_and_option1_safe_dm_recent_to_group(self) -> None:
+        from gravbox.group_bus import group_bus
+
+        state.cfg["group_bus"] = {
+            "enabled": True,
+            "db_path": str(self.base_dir / "bus" / "group_bus.db"),
+            "bot_handle": "agy",
+            "max_hops": 5,
+        }
+        group_bus.heartbeat("MainBot", "agy", "ou_bot_000000")
+
+        _, ctx_owner_dm = workspace.build_request_context("oc_owner_p2p", "p2p", "ou_owner_111111")
+        _, ctx_alice_dm = workspace.build_request_context("oc_p2p_a", "p2p", "ou_alice_aaaaaa")
+        _, ctx_bob_dm = workspace.build_request_context("oc_p2p_b", "p2p", "ou_bob_bbbbbb")
+        _, ctx_charlie_dm = workspace.build_request_context("oc_p2p_c", "p2p", "ou_charlie_ccc")
+        _, ctx_owner_g = workspace.build_request_context("oc_grp_live1", "group", "ou_owner_111111")
+        _, ctx_alice_g = workspace.build_request_context("oc_grp_live1", "group", "ou_alice_aaaaaa")
+        _, ctx_bob_g = workspace.build_request_context("oc_grp_live1", "group", "ou_bob_bbbbbb")
+        assert ctx_owner_dm and ctx_alice_dm and ctx_bob_dm and ctx_charlie_dm and ctx_owner_g and ctx_alice_g and ctx_bob_g
+
+        # 1. Group -> DM live timeline works EVEN WHEN group MEMORY.md is still untouched!
+        group_bus.record_message(
+            chat_id="oc_grp_live1",
+            msg_id="om_g_live_1",
+            sender_id="ou_alice_aaaaaa",
+            sender_name="Alice",
+            content="大家觉得新版本发布定在周五怎么样？",
+            sender_kind="human",
+        )
+        group_bus.record_message(
+            chat_id="oc_grp_live1",
+            msg_id="om_g_live_2",
+            sender_id="ou_bot_oc",
+            sender_name="DevBot",
+            content="周五下午发版最稳妥，周四先跑完压测。",
+            sender_kind="bot",
+            bot_handle="opencode",
+        )
+
+        owner_dm_p = memory_bridge.build_dm_prompt_with_group_memories(ctx_owner_dm, "刚才群里聊啥了？")
+        self.assertIn("【近期群聊实时记录】", owner_dm_p)
+        self.assertIn("周五下午发版最稳妥", owner_dm_p)
+
+        alice_dm_p = memory_bridge.build_dm_prompt_with_group_memories(ctx_alice_dm, "帮我整理群里刚定的排期")
+        self.assertIn("周四先跑完压测", alice_dm_p)
+
+        # Charlie is NOT in oc_grp_live1 -> ZERO leakage!
+        charlie_dm_p = memory_bridge.build_dm_prompt_with_group_memories(ctx_charlie_dm, "你好")
+        self.assertEqual(charlie_dm_p, "你好")
+        self.assertNotIn("周五下午发版", charlie_dm_p)
+
+        # 2. Guest A & Guest B DM -> Group live sync with strict per-user isolation + token redaction
+        memory_bridge.record_dm_exchange(ctx_alice_dm, "我们周末打算去莫干山露营", "很棒，记得带上防风帐篷和头灯！")
+        memory_bridge.record_dm_exchange(ctx_alice_dm, "顺便帮看下 Bearer eyJhbGciOiJIUzI1NiJ9123456 对不对", "已检查格式")
+        memory_bridge.record_dm_exchange(ctx_bob_dm, "我在排查 Go 服务内存泄漏", "建议用 pprof 抓 heap 快照定位")
+
+        p_alice_g = memory_bridge.build_group_prompt_with_speaker_memory(ctx_alice_g, "我准备出发啦")
+        self.assertIn("莫干山露营", p_alice_g)
+        self.assertIn("防风帐篷", p_alice_g)
+        self.assertIn("[REDACTED]", p_alice_g)
+        self.assertNotIn("eyJhbGciOiJIUzI1NiJ9123456", p_alice_g)
+        self.assertNotIn("pprof", p_alice_g)
+
+        p_bob_g = memory_bridge.build_group_prompt_with_speaker_memory(ctx_bob_g, "问题好像定位到了")
+        self.assertIn("pprof", p_bob_g)
+        self.assertNotIn("莫干山露营", p_bob_g)
+
+        # 3. Owner Option-1 safe auto-sync: non-sensitive DM bridges to Owner's own group turns ONLY;
+        #    live trading positions / credentials NEVER bridge, and NEVER enter Guest turns!
+        memory_bridge.record_dm_exchange(ctx_owner_dm, "群里的看板后续可以加个暗黑模式切换", "好主意，用 CSS 变量切换最干净")
+        memory_bridge.record_dm_exchange(ctx_owner_dm, "帮我查一下实盘持仓保证金和强平价", "当前实盘多单仓位 5000U，强平价 82000")
+        memory_bridge.record_dm_exchange(ctx_owner_dm, "设置 api_key=sk-topsecret987654321", "已更新密钥配置")
+
+        p_owner_g = memory_bridge.build_group_prompt_with_speaker_memory(ctx_owner_g, "刚说的那个前端想法咱们在群里定下")
+        self.assertIn("暗黑模式切换", p_owner_g)
+        self.assertIn("CSS 变量切换", p_owner_g)
+        self.assertNotIn("实盘多单仓位", p_owner_g)
+        self.assertNotIn("82000", p_owner_g)
+        self.assertNotIn("sk-topsecret987654321", p_owner_g)
+        self.assertNotIn("TOP_SECRET_OWNER_PRIVATE_MEMORY", p_owner_g)
+
+        # Guest speaking in group NEVER sees Owner's DM turns (not even non-sensitive ones!)
+        p_alice_g2 = memory_bridge.build_group_prompt_with_speaker_memory(ctx_alice_g, "看看大家聊啥")
+        self.assertNotIn("暗黑模式切换", p_alice_g2)
+        self.assertNotIn("实盘多单仓位", p_alice_g2)
+
+        # `/sharememory clear` clears only the caller's dm_recent buffer
+        h_clr, r_clr, _ = commands.handle_builtin_command(ctx_alice_dm, "/sharememory clear")
+        self.assertTrue(h_clr)
+        self.assertIn("已清空", r_clr)
+        p_alice_after = memory_bridge.build_group_prompt_with_speaker_memory(ctx_alice_g, "再聊一句")
+        self.assertNotIn("莫干山露营", p_alice_after)
+        # Bob's buffer is completely unaffected
+        p_bob_still = memory_bridge.build_group_prompt_with_speaker_memory(ctx_bob_g, "还在吗")
+        self.assertIn("pprof", p_bob_still)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

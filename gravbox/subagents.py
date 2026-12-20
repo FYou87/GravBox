@@ -13,7 +13,7 @@ import time
 from typing import Any
 import uuid
 
-from . import backends, feishu_io, media, models, sandbox, state
+from . import backends, feishu_io, media, memory_bridge, models, sandbox, state
 from .group_bus import (
     extract_handoff_requests,
     group_bus,
@@ -948,6 +948,8 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
     with state.bg_tasks_lock:
         task.delivered_files = delivered_names[:8]
         task.result_summary = compact_summary
+    if ok and ctx.chat_type == "p2p" and compact_summary:
+        memory_bridge.record_dm_exchange(ctx, task.summary, compact_summary)
 
     header_meta = f"> 任务 `#{task.task_id}` · 耗时 **{state.format_duration(dt)}** · 模型 `{task.model or '默认'}`"
     if ctx.chat_type == "group":

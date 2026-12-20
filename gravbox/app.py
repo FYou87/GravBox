@@ -676,6 +676,10 @@ def _process_message_locked(
         # 4. Plugin post-reply middleware (strictly scoped by plugin.scope)
         reply = plugin_manager.run_after_reply(ctx, reply, eff_api)
 
+    # Record bot's own DM exchange for Option-1 safe DM -> Group live bridging (strictly per-user isolated)
+    if ok and ctx.chat_type == "p2p" and reply:
+        memory_bridge.record_dm_exchange(ctx, text, reply)
+
     # Record bot's own group reply into shared Group Bus timeline BEFORE appending UI handoff footer
     bot_msg_id = ""
     if ok and ctx.chat_type == "group" and reply:
@@ -890,6 +894,7 @@ def _record_passive_group_msg(
             if isinstance(g, dict) and g.get("blocked"):
                 return
             label = ""
+            acl_dirty = False
             if isinstance(u, dict):
                 alias_s = str(u.get("alias") or "").strip()
                 if alias_s:
@@ -897,6 +902,17 @@ def _record_passive_group_msg(
                     is_alias = True
                 else:
                     label = str(u.get("feishu_name") or "").strip()
+                if isinstance(g, dict):
+                    u_groups = u.setdefault("groups", [])
+                    if isinstance(u_groups, list) and chat_id not in u_groups:
+                        u_groups.append(chat_id)
+                        acl_dirty = True
+                    g_members = g.setdefault("members", [])
+                    if isinstance(g_members, list) and sender_open_id not in g_members:
+                        g_members.append(sender_open_id)
+                        acl_dirty = True
+            if acl_dirty:
+                state.save_acl(acl)
         if not label:
             label = f"用户_{state.short_id(sender_open_id)}"
         group_bus.record_message(

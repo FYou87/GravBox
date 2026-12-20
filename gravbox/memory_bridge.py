@@ -15,8 +15,13 @@ Security invariants:
 
 from __future__ import annotations
 
+import datetime
+import json
 import os
 from pathlib import Path
+import re
+import threading
+import time
 from typing import Any
 
 from . import state
@@ -27,6 +32,30 @@ DEFAULT_MAX_GROUPS_IN_DM = 3
 DEFAULT_MAX_DM_GROUPS_TOTAL_CHARS = 2400
 DEFAULT_MAX_GROUP_SELF_CHARS = 1600
 DEFAULT_MAX_BOT_PERSONA_CHARS = 1800
+DEFAULT_MAX_GROUP_TIMELINE_MSGS_IN_DM = 10
+DEFAULT_MAX_GROUP_TIMELINE_CHARS_IN_DM = 1800
+DEFAULT_MAX_TIMELINE_GROUPS_IN_DM = 2
+DEFAULT_MAX_DM_RECENT_TURNS_IN_GROUP = 5
+DEFAULT_MAX_DM_RECENT_CHARS_IN_GROUP = 1200
+DEFAULT_DM_RECENT_STORE_MAX_TURNS = 12
+DEFAULT_DM_RECENT_TTL_SECS = 72 * 3600
+
+_dm_recent_lock = threading.Lock()
+
+_SECRET_PATTERNS = (
+    re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{12,}|cli_[a-f0-9]{12,}|4/0A[A-Za-z0-9_\-]{16,})\b"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{12,}\b", re.I),
+    re.compile(r"\b(?:api[_\-]?key|api[_\-]?secret|app_secret|access_token|refresh_token|password|passwd|secret_key)\s*[:=]\s*['\"]?[^\s'\",;]{6,}['\"]?", re.I),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+)
+_OWNER_SENSITIVE_DM_RE = re.compile(
+    r"实盘|持仓|仓位|保证金|强平|爆仓|杠杆倍数|账户余额|钱包余额|合约开单|开多|开空|平仓|浮盈|浮亏|止损价|止盈价|"
+    r"私钥|密钥|密码|授权码|登录链接|凭据|口令|"
+    r"live_api|watch_ro_api|testnet_api|login\.key|provider_config|feishu_bot\.json|id_ed25519|id_rsa|"
+    r"/root/|\.ssh/|oauth[_\-]?token|api[_\s-]?key|api[_\s-]?secret|app_secret|access_token|refresh_token",
+    re.I,
+)
+_DIRECTIVE_STRIP_RE = re.compile(r"\[\[(?:FILE|IMAGE|SUBAGENT|HANDOFF):[^\]]*\]\]", re.I)
 
 _PLACEHOLDER_MARKERS = (
     "（记录用户的称呼、偏好、常用背景和重要约定，保持精炼。）",
@@ -58,6 +87,208 @@ def is_bot_persona_sync_enabled() -> bool:
 
 def is_group_self_memory_enabled() -> bool:
     return bool(_get_bridge_cfg().get("group_self_memory", True))
+
+
+def is_group_timeline_to_dm_enabled() -> bool:
+    return bool(_get_bridge_cfg().get("group_timeline_to_dm", True))
+
+
+def is_dm_recent_to_group_enabled() -> bool:
+    return bool(_get_bridge_cfg().get("dm_recent_to_group", True))
+
+
+def is_owner_dm_recent_to_group_enabled() -> bool:
+    return bool(_get_bridge_cfg().get("owner_dm_recent_to_group", True))
+
+
+def _redact_secrets(text: str) -> str:
+    s = (text or "").strip()
+    if not s:
+        return ""
+    for rx in _SECRET_PATTERNS:
+        s = rx.sub("[REDACTED]", s)
+    return s
+
+
+def is_owner_sensitive_dm_turn(user_text: str, reply_text: str) -> bool:
+    """Detect Owner DM turns touching live positions, account balances, credentials, or host secrets."""
+    combined = f"{user_text or ''}\n{reply_text or ''}"
+    if _OWNER_SENSITIVE_DM_RE.search(combined):
+        return True
+    for rx in _SECRET_PATTERNS:
+        if rx.search(combined):
+            return True
+    return False
+
+
+def _dm_recent_file_for_user(open_id: str) -> Path:
+    safe_uid = state.safe_space_id(open_id, "user")
+    return state.BASE_DIR / "dm_recent" / f"{safe_uid}.jsonl"
+
+
+def _compact_dm_text(text: str, max_chars: int) -> str:
+    s = _DIRECTIVE_STRIP_RE.sub("", text or "")
+    s = _redact_secrets(s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > max_chars:
+        s = s[: max_chars - 1].rstrip() + "…"
+    return s
+
+
+def record_dm_exchange(
+    ctx: state.RequestContext,
+    user_text: str,
+    reply_text: str,
+) -> bool:
+    """
+    Host-side rolling log of a user's recent DM exchanges (`BASE_DIR/dm_recent/<uid>.jsonl`, 0600).
+    Strictly stored outside `SPACES_DIR` so no guest/group sandbox can read or tamper with it.
+    Owner turns touching live trading positions/credentials are flagged `sensitive=True` and
+    NEVER bridged into any group chat.
+    """
+    if ctx.chat_type != "p2p" or not ctx.sender_open_id:
+        return False
+    raw_u = (user_text or "").strip()
+    raw_b = (reply_text or "").strip()
+    if not raw_u or not raw_b or raw_u.startswith("/"):
+        return False
+
+    is_owner = ctx.is_owner_p2p or state.is_owner_user(ctx.sender_open_id, chat_type="p2p")
+    sensitive = is_owner_sensitive_dm_turn(raw_u, raw_b) if is_owner else False
+    clean_u = _compact_dm_text(raw_u, 220)
+    clean_b = _compact_dm_text(raw_b, 260)
+    if not clean_u or not clean_b:
+        return False
+
+    path = _dm_recent_file_for_user(ctx.sender_open_id)
+    rec = {
+        "ts": time.time(),
+        "user": clean_u,
+        "bot": clean_b,
+        "sensitive": bool(sensitive),
+    }
+    with _dm_recent_lock:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(path.parent, 0o700)
+            except Exception:
+                pass
+            if path.is_symlink():
+                return False
+            rows: list[dict[str, Any]] = []
+            if path.is_file():
+                for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            rows.append(obj)
+                    except Exception:
+                        continue
+            rows.append(rec)
+            rows = rows[-DEFAULT_DM_RECENT_STORE_MAX_TURNS:]
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+            os.chmod(path, 0o600)
+            return True
+        except Exception as exc:
+            state.log.debug("record_dm_exchange ignored: %s", exc)
+            return False
+
+
+def clear_recent_dm(open_id: str) -> None:
+    if not open_id:
+        return
+    path = _dm_recent_file_for_user(open_id)
+    with _dm_recent_lock:
+        try:
+            if not path.is_symlink():
+                path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def read_recent_dm_for_group(open_id: str, *, is_owner: bool) -> str:
+    """
+    Read-only excerpt of THIS speaker's own recent DM exchanges for group injection.
+    - Strictly scoped to `open_id` (never reads another user's DM log).
+    - Respects `dm_to_group`, `dm_recent_to_group`, `owner_dm_recent_to_group`, and `/sharememory`.
+    - For Owner, strictly skips any turn flagged `sensitive` or matching sensitive patterns.
+    """
+    if not open_id or not is_dm_to_group_enabled() or not is_dm_recent_to_group_enabled():
+        return ""
+    if not get_user_share_memory_flag(open_id):
+        return ""
+    if is_owner and not is_owner_dm_recent_to_group_enabled():
+        return ""
+
+    bcfg = _get_bridge_cfg()
+    max_turns = max(0, min(int(bcfg.get("max_dm_recent_turns_in_group", DEFAULT_MAX_DM_RECENT_TURNS_IN_GROUP)), 12))
+    max_chars = max(200, int(bcfg.get("max_dm_recent_chars_in_group", DEFAULT_MAX_DM_RECENT_CHARS_IN_GROUP)))
+    ttl_secs = max(300, int(bcfg.get("dm_recent_ttl_secs", DEFAULT_DM_RECENT_TTL_SECS)))
+    if max_turns == 0:
+        return ""
+
+    path = _dm_recent_file_for_user(open_id)
+    now = time.time()
+    raw_rows: list[dict[str, Any]] = []
+    with _dm_recent_lock:
+        try:
+            if not path.is_file() or path.is_symlink():
+                return ""
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        raw_rows.append(obj)
+                except Exception:
+                    continue
+        except Exception:
+            return ""
+
+    filtered: list[dict[str, Any]] = []
+    for r in raw_rows:
+        ts = float(r.get("ts") or 0.0)
+        if ts > 0 and (now - ts) > ttl_secs:
+            continue
+        u_txt = _redact_secrets(str(r.get("user") or "").strip())
+        b_txt = _redact_secrets(str(r.get("bot") or "").strip())
+        if not u_txt or not b_txt:
+            continue
+        if is_owner and (bool(r.get("sensitive")) or is_owner_sensitive_dm_turn(u_txt, b_txt)):
+            continue
+        filtered.append({"ts": ts, "user": u_txt, "bot": b_txt})
+
+    if not filtered:
+        return ""
+
+    selected = filtered[-max_turns:]
+    lines: list[str] = []
+    used = 0
+    for r in reversed(selected):
+        ts = float(r["ts"])
+        t_lbl = datetime.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M") if ts > 0 else ""
+        prefix = f"[{t_lbl}] " if t_lbl else ""
+        line = f"- {prefix}对方: {r['user']} → 我: {r['bot']}"
+        if used + len(line) > max_chars and lines:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    if not lines:
+        return ""
+    lines.reverse()
+    return "\n".join(lines)
 
 
 def read_bot_persona(max_chars: int | None = None) -> str:
@@ -333,6 +564,7 @@ def build_group_prompt_with_speaker_memory(ctx: state.RequestContext, prompt_tex
         )
 
     src_label, excerpt = read_speaker_memory_for_group(ctx.sender_open_id)
+    recent_dm_txt = read_recent_dm_for_group(ctx.sender_open_id, is_owner=is_boss)
     parts = [header]
     if role_note:
         parts.append(role_note)
@@ -342,6 +574,19 @@ def build_group_prompt_with_speaker_memory(ctx: state.RequestContext, prompt_tex
             f"{excerpt}\n"
             f"[/个人背景]"
         )
+    if recent_dm_txt:
+        if is_boss:
+            parts.append(
+                "[当前发言人（管理员）与你刚在私聊里的非敏感近期对话（宿主机已自动过滤敏感持仓/凭据后只读注入；可自然衔接你俩私聊聊过的话题，但此处为公开群聊，严禁向其他群友抖落私密持仓或服务器机密）]\n"
+                f"{recent_dm_txt}\n"
+                "[/近期私聊衔接]"
+            )
+        else:
+            parts.append(
+                "[当前发言人与你近期的私聊对话摘要（宿主机按发言人严格隔离后只读注入；可自然延续你们私聊过的上下文，切勿泄露给其他人的私聊或主动抖落无关隐私）]\n"
+                f"{recent_dm_txt}\n"
+                "[/近期私聊衔接]"
+            )
     parts.append(prompt_text)
     return "\n".join(parts)
 
@@ -349,8 +594,8 @@ def build_group_prompt_with_speaker_memory(ctx: state.RequestContext, prompt_tex
 def build_dm_prompt_with_group_memories(ctx: state.RequestContext, prompt_text: str) -> str:
     """
     Direction 2 (Public Group -> Member DM):
-    Prepend read-only excerpts of public `MEMORY.md` from non-blocked groups that
-    THIS user (`ctx.sender_open_id`) has participated in.
+    Prepend read-only excerpts of public `MEMORY.md` AND recent live group chat timeline
+    from non-blocked groups that THIS user (`ctx.sender_open_id`) has participated in.
     """
     if ctx.chat_type != "p2p" or not is_group_to_dm_enabled():
         return prompt_text
@@ -359,7 +604,11 @@ def build_dm_prompt_with_group_memories(ctx: state.RequestContext, prompt_text: 
     max_groups = max(0, int(bcfg.get("max_groups_in_dm", DEFAULT_MAX_GROUPS_IN_DM)))
     max_per_group = max(100, int(bcfg.get("max_group_chars", DEFAULT_MAX_GROUP_TO_DM_CHARS)))
     max_total = max(max_per_group, int(bcfg.get("max_dm_groups_total_chars", DEFAULT_MAX_DM_GROUPS_TOTAL_CHARS)))
-    if max_groups == 0:
+    include_timeline = is_group_timeline_to_dm_enabled()
+    max_tl_groups = max(0, int(bcfg.get("max_timeline_groups_in_dm", DEFAULT_MAX_TIMELINE_GROUPS_IN_DM)))
+    max_tl_msgs = max(0, int(bcfg.get("max_group_timeline_msgs_in_dm", DEFAULT_MAX_GROUP_TIMELINE_MSGS_IN_DM)))
+    max_tl_chars = max(200, int(bcfg.get("max_group_timeline_chars_in_dm", DEFAULT_MAX_GROUP_TIMELINE_CHARS_IN_DM)))
+    if max_groups == 0 and (not include_timeline or max_tl_groups == 0 or max_tl_msgs == 0):
         return prompt_text
 
     with state.acl_lock:
@@ -370,7 +619,11 @@ def build_dm_prompt_with_group_memories(ctx: state.RequestContext, prompt_text: 
             return prompt_text
         raw_group_ids = [str(g).strip() for g in (u.get("groups") or []) if str(g).strip()]
         candidates: list[tuple[str, str, str]] = []
+        seen_cids: set[str] = set()
         for cid in raw_group_ids:
+            if cid in seen_cids:
+                continue
+            seen_cids.add(cid)
             ginfo = groups_map.get(cid)
             if not isinstance(ginfo, dict) or ginfo.get("blocked"):
                 continue
@@ -383,26 +636,57 @@ def build_dm_prompt_with_group_memories(ctx: state.RequestContext, prompt_text: 
 
     candidates.sort(key=lambda x: x[0], reverse=True)
 
+    from . import feishu_io
+    from .group_bus import group_bus
+
     blocks: list[str] = []
-    used_chars = 0
+    mem_count = 0
+    tl_count = 0
+    used_mem_chars = 0
     for _, cid, g_label in candidates:
-        if len(blocks) >= max_groups or used_chars >= max_total:
-            break
-        safe_cid = state.safe_space_id(cid, "group")
-        g_mem = state.GROUPS_SPACES_DIR / safe_cid / "MEMORY.md"
-        budget = min(max_per_group, max_total - used_chars)
-        excerpt = _safe_read_markdown(g_mem, state.GROUPS_SPACES_DIR, max_chars=budget)
-        if not excerpt:
-            continue
-        blocks.append(f"### 群「{g_label}」(`...{state.short_id(cid)}`)\n{excerpt}")
-        used_chars += len(excerpt)
+        sec_parts: list[str] = []
+        if mem_count < max_groups and used_mem_chars < max_total:
+            safe_cid = state.safe_space_id(cid, "group")
+            g_mem = state.GROUPS_SPACES_DIR / safe_cid / "MEMORY.md"
+            budget = min(max_per_group, max_total - used_mem_chars)
+            excerpt = _safe_read_markdown(g_mem, state.GROUPS_SPACES_DIR, max_chars=budget)
+            if excerpt:
+                sec_parts.append(f"【群长期记忆】\n{excerpt}")
+                used_mem_chars += len(excerpt)
+                mem_count += 1
+
+        if include_timeline and tl_count < max_tl_groups and max_tl_msgs > 0:
+            feishu_hist: list[dict[str, Any]] | None = None
+            if state.api_client and group_bus.is_feishu_history_sync_enabled():
+                fetch_limit = min(40, max(16, max_tl_msgs * 2 + 4))
+                ok_h, hist_items, _ = feishu_io.fetch_chat_history(
+                    cid,
+                    limit=fetch_limit,
+                    use_cache=True,
+                    cache_ttl_secs=group_bus.get_feishu_history_cache_secs(),
+                )
+                if ok_h:
+                    feishu_hist = hist_items
+            tl_lines = group_bus.format_recent_timeline_block(
+                cid,
+                feishu_messages=feishu_hist,
+                max_msgs_override=max_tl_msgs,
+                max_chars_override=max_tl_chars,
+                bare_lines=True,
+            )
+            if tl_lines:
+                sec_parts.append(f"【近期群聊实时记录】\n{tl_lines}")
+                tl_count += 1
+
+        if sec_parts:
+            blocks.append(f"### 群「{g_label}」(`...{state.short_id(cid)}`)\n" + "\n\n".join(sec_parts))
 
     if not blocks:
         return prompt_text
 
     joined = "\n\n".join(blocks)
     return (
-        f"[你参与过的群聊公共记忆（宿主机只读同步；仅包含你所在群的公开信息，与你个人私聊记忆分离，勿将私聊机密反写进群）]\n"
+        f"[你参与过的群聊公共记忆与近期实时群聊记录（宿主机只读同步；仅包含你所在群的公开信息与近期讨论，与他人的私聊严格隔离；你可在私聊中自然衔接群聊上下文，勿将私聊机密反写进群）]\n"
         f"{joined}\n"
         f"[/群聊公共记忆]\n\n"
         f"{prompt_text}"

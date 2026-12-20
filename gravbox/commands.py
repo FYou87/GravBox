@@ -422,23 +422,32 @@ def handle_builtin_command(
             cur = memory_bridge.get_user_share_memory_flag(ctx.sender_open_id)
             st_txt = "✅ 已开启" if cur else "🔒 已关闭"
             if is_owner:
-                rule_txt = "（管理员安全策略：私密 `MEMORY.md` **永不进群**，开启时仅只读带入你的公开画像 `PROFILE.md`，可用 `/profile` 管理）"
+                rule_txt = (
+                    "（管理员安全策略：私密 `MEMORY.md` **永不进群**；开启时仅只读带入公开画像 `PROFILE.md` "
+                    "以及自动过滤持仓/密钥后的近期非敏感私聊衔接，可用 `/profile` 管理画像或 `/sharememory clear` 清空近期私聊缓冲）"
+                )
             else:
-                rule_txt = "（开启时，你在群里发言会自动只读带入你的 `PROFILE.md` 或私聊 `MEMORY.md`；关闭后群聊完全不读取你的私聊记忆；私聊间始终严格隔离）"
+                rule_txt = (
+                    "（开启时，你在群里发言会自动只读带入你的 `PROFILE.md` / 私聊 `MEMORY.md` 及与本机器人的近期私聊摘要；"
+                    "关闭后群聊完全不读取你的私聊记忆；私聊间始终严格隔离）"
+                )
             return (
                 True,
-                f"你的「跨群个人记忆只读带入」当前状态：**{st_txt}**\n{rule_txt}\n\n切换方式：`/sharememory on` 或 `/sharememory off`。",
+                f"你的「跨群个人记忆只读带入」当前状态：**{st_txt}**\n{rule_txt}\n\n切换方式：`/sharememory on`、`/sharememory off` 或 `/sharememory clear`。",
                 "跨群记忆设置",
             )
         arg = parts[1].strip().lower()
         if arg in ("on", "true", "1", "open", "开", "开启"):
             memory_bridge.set_user_share_memory_flag(ctx.sender_open_id, True)
-            extra = "（管理员仅只读带入 `PROFILE.md`，私密 `MEMORY.md` 绝不进群）" if is_owner else "（之后你在群里发言时，机器人将只读参考你的个人记忆）"
+            extra = "（管理员仅只读带入 `PROFILE.md` 与自动脱敏后的近期非敏感私聊衔接，私密 `MEMORY.md` 绝不进群）" if is_owner else "（之后你在群里发言时，机器人将只读参考你的个人记忆与近期私聊摘要）"
             return True, f"✅ 已开启跨群个人记忆带入{extra}。", "跨群记忆已开启"
         if arg in ("off", "false", "0", "close", "关", "关闭"):
             memory_bridge.set_user_share_memory_flag(ctx.sender_open_id, False)
-            return True, "🔒 已关闭跨群个人记忆带入（后续你在群里发言时，机器人不会读取你的私聊记忆或画像）。", "跨群记忆已关闭"
-        return True, "用法：`/sharememory [on|off]`。", "参数提示"
+            return True, "🔒 已关闭跨群个人记忆带入（后续你在群里发言时，机器人不会读取你的私聊记忆、画像或近期私聊摘要）。", "跨群记忆已关闭"
+        if arg in ("clear", "reset", "清空"):
+            memory_bridge.clear_recent_dm(ctx.sender_open_id)
+            return True, "🧹 已清空你的「近期私聊跨群衔接缓冲」（不影响长期 `MEMORY.md` 或 `PROFILE.md`）。", "缓冲已清空"
+        return True, "用法：`/sharememory [on|off|clear]`。", "参数提示"
 
     if cmd == "/profile":
         if ctx.chat_type != "p2p":
