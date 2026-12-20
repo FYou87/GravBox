@@ -11,7 +11,7 @@ Capabilities:
      shared Feishu groups (`[[HANDOFF:@<bot>:<task>]]` and `/relay <bot> <task>`)
      without hitting Feishu's native bot-to-bot webhook suppression.
   4. Hard Anti-Loop Circuit Breakers:
-       - Strict `max_hops` cap per `root_msg_id` chain (default 3, max 6)
+       - Strict `max_hops` cap per `root_msg_id` chain (default 5, max 8)
        - Self-handoff strictly rejected
        - Per-group `/stop` emergency brake cancels queued handoffs & pauses the group
        - Host-side DB only (0600 root:root, NEVER mounted into guest sandboxes),
@@ -60,15 +60,44 @@ _TIMELINE_NOISE_PREFIXES = (
 )
 _PURE_FILE_MSG_RE = re.compile(r"^\[文件：(.+)\]$")
 _PURE_IMAGE_MSG_RE = re.compile(r"^\[图片消息\]$")
-_DEFAULT_MAX_HOPS = 3
-_MAX_ALLOWED_HOPS = 6
+_DEFAULT_MAX_HOPS = 5
+_MAX_ALLOWED_HOPS = 8
 _MAX_BANTER_HOPS = 10
 _MAX_MSGS_PER_GROUP = 200
 _DEFAULT_CONTEXT_MSGS = 12
 _DEFAULT_CONTEXT_CHARS = 3200
 _HEARTBEAT_TTL_SECS = 90
 _MAX_SHARED_FILE_BYTES = 25 * 1024 * 1024
-_MAX_SHARED_FILES_PER_GROUP = 100
+_MAX_SHARED_FILES_PER_GROUP = 250
+_MAX_SHARED_DEPTH = 6
+_SHARED_SKIP_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "target",
+    ".next",
+    ".cache",
+    ".pytest_cache",
+    ".tools",
+    "dist",
+    "build",
+    "scratch",
+})
+_SHARED_SKIP_EXTS = frozenset({
+    ".mp4",
+    ".mov",
+    ".mkv",
+    ".avi",
+    ".webm",
+    ".tmp",
+    ".pyc",
+    ".pyo",
+    ".o",
+    ".rlib",
+    ".so",
+})
 
 
 def find_code_spans(text: str) -> list[tuple[int, int]]:
@@ -1365,6 +1394,91 @@ class GroupBus:
                 return True
         return False
 
+    @staticmethod
+    def _walk_shared_files(root: Path, max_files: int = _MAX_SHARED_FILES_PER_GROUP * 2) -> list[tuple[Path, Path]]:
+        """
+        Safely walk regular non-symlink files inside `root` (including subdirectories up to
+        `_MAX_SHARED_DEPTH`), skipping hidden entries, symlinks, heavy build/dep dirs, and
+        oversized/transient binary/video artifacts. Returns `[(abs_path, rel_path), ...]`.
+        """
+        if not root.is_dir() or root.is_symlink():
+            return []
+        try:
+            resolved_root = root.resolve()
+        except Exception:
+            return []
+        found: list[tuple[Path, Path]] = []
+        stack: list[tuple[Path, Path, int]] = [(root, Path(), 0)]
+        while stack and len(found) < max_files:
+            cur_dir, rel_dir, depth = stack.pop()
+            try:
+                entries = sorted(cur_dir.iterdir(), key=lambda p: p.name)
+            except Exception:
+                continue
+            subdirs: list[tuple[Path, Path, int]] = []
+            for entry in entries:
+                name = entry.name
+                if not name or name.startswith(".") or entry.is_symlink():
+                    continue
+                if entry.is_dir():
+                    if depth < _MAX_SHARED_DEPTH and name.lower() not in _SHARED_SKIP_DIRS:
+                        try:
+                            if entry.resolve().is_relative_to(resolved_root):
+                                subdirs.append((entry, rel_dir / name, depth + 1))
+                        except Exception:
+                            continue
+                    continue
+                if not entry.is_file():
+                    continue
+                if entry.suffix.lower() in _SHARED_SKIP_EXTS:
+                    continue
+                try:
+                    st = entry.stat()
+                    if st.st_size <= 0 or st.st_size > _MAX_SHARED_FILE_BYTES:
+                        continue
+                    if not entry.resolve().is_relative_to(resolved_root):
+                        continue
+                except Exception:
+                    continue
+                found.append((entry, rel_dir / name))
+                if len(found) >= max_files:
+                    break
+            for sd in reversed(subdirs):
+                stack.append(sd)
+        return found
+
+    @staticmethod
+    def _ensure_safe_subdir(
+        base_dir: Path,
+        rel_dir: Path,
+        uid: int | None = None,
+        gid: int | None = None,
+    ) -> Path | None:
+        """Create `base_dir / rel_dir` component-by-component, refusing any symlink along the path."""
+        cur = base_dir
+        if cur.is_symlink():
+            return None
+        for part in rel_dir.parts:
+            if not part or part in (".", "..") or part.startswith("."):
+                return None
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+            if cur.exists() and not cur.is_dir():
+                return None
+            if not cur.exists():
+                cur.mkdir(exist_ok=True)
+            if uid is not None and gid is not None:
+                try:
+                    os.chown(cur, uid, gid)
+                except Exception:
+                    pass
+            try:
+                os.chmod(cur, 0o700)
+            except Exception:
+                pass
+        return cur
+
     def pull_group_shared_files(
         self,
         chat_id: str,
@@ -1372,9 +1486,9 @@ class GroupBus:
         chown_guest: bool = True,
     ) -> int:
         """
-        Host-side sync: pull newer/missing regular files from `<bus_dir>/shared/<chat_id>/`
+        Host-side sync: recursively pull newer/missing regular files from `<bus_dir>/shared/<chat_id>/`
         into `<workspace_dir>/shared/` so sibling bots in the same group automatically share
-        deliverables without symlinks or extra sandbox mounts.
+        both flat files and nested project trees without symlinks or extra sandbox mounts.
         """
         if not self.is_enabled() or not chat_id:
             return 0
@@ -1402,23 +1516,24 @@ class GroupBus:
         copied = 0
         with self._lock:
             try:
-                bus_root = bus_shared.resolve()
                 ws_root = ws_shared.resolve()
-                for entry in sorted(bus_shared.iterdir(), key=lambda p: p.name):
+                entries = self._walk_shared_files(bus_shared, max_files=_MAX_SHARED_FILES_PER_GROUP)
+                for entry, rel_p in entries:
                     if copied >= _MAX_SHARED_FILES_PER_GROUP:
                         break
-                    if entry.is_symlink() or not entry.is_file():
-                        continue
                     try:
                         st_src = entry.stat()
                     except Exception:
                         continue
-                    if st_src.st_size <= 0 or st_src.st_size > _MAX_SHARED_FILE_BYTES:
+                    dst_parent = (
+                        self._ensure_safe_subdir(ws_shared, rel_p.parent, uid, gid)
+                        if rel_p.parent != Path(".")
+                        else ws_shared
+                    )
+                    if dst_parent is None:
                         continue
-                    if not entry.resolve().is_relative_to(bus_root):
-                        continue
-                    dst = ws_shared / entry.name
-                    if dst.is_symlink():
+                    dst = dst_parent / rel_p.name
+                    if dst.is_symlink() or (dst.exists() and dst.is_dir()):
                         continue
                     if dst.exists():
                         try:
@@ -1429,7 +1544,7 @@ class GroupBus:
                                 continue
                         except Exception:
                             pass
-                    tmp = ws_shared / f".{entry.name}.{uuid.uuid4().hex[:6]}.tmp"
+                    tmp = dst_parent / f".{rel_p.name}.{uuid.uuid4().hex[:6]}.tmp"
                     try:
                         shutil.copy2(entry, tmp)
                         if not tmp.resolve().is_relative_to(ws_root):
@@ -1454,7 +1569,7 @@ class GroupBus:
         chown_guest: bool = True,
     ) -> int:
         """
-        Host-side sync: push newer/missing regular files from `<workspace_dir>/shared/`
+        Host-side sync: recursively push newer/missing regular files from `<workspace_dir>/shared/`
         (and optional verified outbound deliverables in `extra_paths`) into `<bus_dir>/shared/<chat_id>/`
         so sibling bots in the same group receive them immediately on their next turn/handoff.
         """
@@ -1468,31 +1583,32 @@ class GroupBus:
             return 0
 
         ws_shared = workspace_dir / "shared"
-        sources: list[Path] = []
+        sources: list[tuple[Path, Path]] = []
+        seen_rels: set[Path] = set()
         if ws_shared.is_dir() and not ws_shared.is_symlink():
-            ws_root = ws_shared.resolve()
-            for entry in sorted(ws_shared.iterdir(), key=lambda p: p.name):
-                if entry.name.startswith(".") or entry.is_symlink() or not entry.is_file():
-                    continue
-                try:
-                    if entry.resolve().is_relative_to(ws_root):
-                        sources.append(entry)
-                except Exception:
-                    continue
+            for src_p, rel_p in self._walk_shared_files(ws_shared, max_files=_MAX_SHARED_FILES_PER_GROUP):
+                sources.append((src_p, rel_p))
+                seen_rels.add(rel_p)
 
         ws_base_root = workspace_dir.resolve()
+        ws_shared_root = ws_shared.resolve() if ws_shared.exists() and not ws_shared.is_symlink() else None
         for raw_p in extra_paths or []:
             try:
                 p = Path(raw_p)
-                if p.is_symlink() or not p.is_file():
+                if p.is_symlink() or not p.is_file() or p.suffix.lower() in _SHARED_SKIP_EXTS:
                     continue
                 if self._has_symlink_component(p, workspace_dir):
                     continue
                 rp = p.resolve()
                 if not rp.is_relative_to(ws_base_root):
                     continue
-                if rp not in sources:
-                    sources.append(rp)
+                if ws_shared_root is not None and rp.is_relative_to(ws_shared_root):
+                    rel_p = rp.relative_to(ws_shared_root)
+                else:
+                    rel_p = Path(rp.name)
+                if rel_p not in seen_rels:
+                    sources.append((rp, rel_p))
+                    seen_rels.add(rel_p)
             except Exception:
                 continue
 
@@ -1503,15 +1619,22 @@ class GroupBus:
         with self._lock:
             try:
                 bus_root = bus_shared.resolve()
-                for src in sources[:_MAX_SHARED_FILES_PER_GROUP]:
+                for src, rel_p in sources[:_MAX_SHARED_FILES_PER_GROUP]:
                     try:
                         st_src = src.stat()
                     except Exception:
                         continue
                     if st_src.st_size <= 0 or st_src.st_size > _MAX_SHARED_FILE_BYTES:
                         continue
-                    dst = bus_shared / src.name
-                    if dst.is_symlink():
+                    dst_parent = (
+                        self._ensure_safe_subdir(bus_shared, rel_p.parent)
+                        if rel_p.parent != Path(".")
+                        else bus_shared
+                    )
+                    if dst_parent is None:
+                        continue
+                    dst = dst_parent / rel_p.name
+                    if dst.is_symlink() or (dst.exists() and dst.is_dir()):
                         continue
                     if dst.exists():
                         try:
@@ -1522,7 +1645,7 @@ class GroupBus:
                                 continue
                         except Exception:
                             pass
-                    tmp = bus_shared / f".{src.name}.{uuid.uuid4().hex[:6]}.tmp"
+                    tmp = dst_parent / f".{rel_p.name}.{uuid.uuid4().hex[:6]}.tmp"
                     try:
                         shutil.copy2(src, tmp)
                         if not tmp.resolve().is_relative_to(bus_root):
@@ -1534,11 +1657,19 @@ class GroupBus:
                     except Exception:
                         tmp.unlink(missing_ok=True)
                 # Keep bus_shared bounded by retaining the newest _MAX_SHARED_FILES_PER_GROUP files
-                existing = [p for p in bus_shared.iterdir() if p.is_file() and not p.is_symlink() and not p.name.startswith(".")]
+                existing = [p for p, _ in self._walk_shared_files(bus_shared, max_files=_MAX_SHARED_FILES_PER_GROUP * 4)]
                 if len(existing) > _MAX_SHARED_FILES_PER_GROUP:
                     existing.sort(key=lambda p: p.stat().st_mtime, reverse=True)
                     for old in existing[_MAX_SHARED_FILES_PER_GROUP:]:
                         old.unlink(missing_ok=True)
+                        # Best-effort remove emptied parent dirs inside bus_shared
+                        par = old.parent
+                        while par != bus_shared and par.is_relative_to(bus_shared):
+                            try:
+                                par.rmdir()
+                                par = par.parent
+                            except Exception:
+                                break
             except Exception as exc:
                 state.log.debug("push_group_shared_files ignored (%s): %s", chat_id[:10], exc)
         # Also mirror any extra_paths into local ws_shared so the sending bot itself stays consistent

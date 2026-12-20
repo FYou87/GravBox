@@ -149,10 +149,19 @@ class AgentBackend(ABC):
                 pass
         for sub in (workspace_dir / "shared", workspace_dir / "media" / "out"):
             try:
-                if sub.is_dir() and not sub.is_symlink():
-                    for child in sub.iterdir():
-                        if child.is_file() and not child.is_symlink():
+                if not sub.is_dir() or sub.is_symlink():
+                    continue
+                stack = [(sub, 0)]
+                while stack:
+                    cur, depth = stack.pop()
+                    for child in cur.iterdir():
+                        if child.is_symlink():
+                            continue
+                        if child.is_file():
                             os.chown(child, uid, gid)
+                        elif child.is_dir() and depth < 6 and child.name not in (".git", "node_modules", "__pycache__"):
+                            os.chown(child, uid, gid)
+                            stack.append((child, depth + 1))
             except Exception:
                 pass
 

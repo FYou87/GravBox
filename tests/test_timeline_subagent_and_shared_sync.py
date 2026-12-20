@@ -252,23 +252,49 @@ class TimelineSubagentAndSharedSyncTests(unittest.TestCase):
             (ws / "media" / "out").mkdir(parents=True)
 
         (ws_a / "shared" / "design.md").write_text("design v1", encoding="utf-8")
+        # Nested project subdirectory files MUST sync recursively!
+        nested_src = ws_a / "shared" / "proj_alpha" / "src" / "calc.ts"
+        nested_src.parent.mkdir(parents=True)
+        nested_src.write_text("export const x = 42;\n", encoding="utf-8")
+        # Heavy/junk dirs (node_modules, .git) and transient video (.mp4) MUST be skipped!
+        (ws_a / "shared" / "proj_alpha" / "node_modules" / "pkg").mkdir(parents=True)
+        (ws_a / "shared" / "proj_alpha" / "node_modules" / "pkg" / "index.js").write_text("junk", encoding="utf-8")
+        (ws_a / "shared" / "proj_alpha" / ".git").mkdir(parents=True)
+        (ws_a / "shared" / "proj_alpha" / ".git" / "HEAD").write_text("ref: refs/heads/main", encoding="utf-8")
+        (ws_a / "shared" / "render_preview.mp4").write_bytes(b"fake_video_bytes")
         out_json = ws_a / "media" / "out" / "bom.json"
         out_json.write_text('{"parts": 42}', encoding="utf-8")
 
-        # Secret file outside workspace + symlink inside shared/ MUST be ignored
-        secret_file = self.base_dir / "secret.txt"
+        # Secret file outside workspace + symlink file + symlink dir inside shared/ MUST be ignored
+        secret_dir = self.base_dir / "secret_dir"
+        secret_dir.mkdir(parents=True, exist_ok=True)
+        secret_file = secret_dir / "secret.txt"
         secret_file.write_text("TOP_SECRET", encoding="utf-8")
         if IS_POSIX:
             (ws_a / "shared" / "evil_link.txt").symlink_to(secret_file)
+            (ws_a / "shared" / "evil_dir").symlink_to(secret_dir)
 
         pushed = group_bus.push_group_shared_files("oc_grp_share1", ws_a, extra_paths=[str(out_json)], chown_guest=False)
-        self.assertGreaterEqual(pushed, 2)
+        self.assertGreaterEqual(pushed, 3)
 
         pulled_b = group_bus.pull_group_shared_files("oc_grp_share1", ws_b, chown_guest=False)
-        self.assertEqual(pulled_b, 2)
+        self.assertEqual(pulled_b, 3)
         self.assertEqual((ws_b / "shared" / "design.md").read_text(encoding="utf-8"), "design v1")
+        self.assertEqual((ws_b / "shared" / "proj_alpha" / "src" / "calc.ts").read_text(encoding="utf-8"), "export const x = 42;\n")
         self.assertEqual((ws_b / "shared" / "bom.json").read_text(encoding="utf-8"), '{"parts": 42}')
         self.assertFalse((ws_b / "shared" / "evil_link.txt").exists())
+        self.assertFalse((ws_b / "shared" / "evil_dir").exists())
+        self.assertFalse((ws_b / "shared" / "proj_alpha" / "node_modules").exists())
+        self.assertFalse((ws_b / "shared" / "proj_alpha" / ".git").exists())
+        self.assertFalse((ws_b / "shared" / "render_preview.mp4").exists())
+
+        # Default max_hops when unset in config is 5
+        saved_mh = state.cfg["group_bus"].pop("max_hops", None)
+        try:
+            self.assertEqual(group_bus.get_max_hops(), 5)
+        finally:
+            if saved_mh is not None:
+                state.cfg["group_bus"]["max_hops"] = saved_mh
 
         # Group 2 MUST NEVER see Group 1's shared files
         pulled_other = group_bus.pull_group_shared_files("oc_grp_other2", ws_other, chown_guest=False)

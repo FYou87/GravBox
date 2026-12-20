@@ -28,10 +28,10 @@
     "enabled": true,
     "db_path": "",
     "bot_handle": "",
-    "max_hops": 3,
+    "max_hops": 5,
     "poll_interval_secs": 1.0,
     "context_messages": 12,
-    "context_chars": 2200,
+    "context_chars": 3200,
     "feishu_history_sync": true,
     "feishu_history_cache_secs": 12
   },
