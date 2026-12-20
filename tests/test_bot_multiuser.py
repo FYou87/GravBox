@@ -106,6 +106,8 @@ class MultiUserBotTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         plugin_manager.reset()
+        state.bg_tasks.clear()
+        state.recent_fg_timeouts.clear()
         for p in self._posix_patches:
             p.stop()
         for k, v in self.orig_attrs.items():

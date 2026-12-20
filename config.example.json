@@ -43,6 +43,15 @@
     "max_messages": 8
   },
   "group_plain_text_max_chars": 280,
+  "auto_subagent": {
+    "enabled": true,
+    "backends": ["opencode", "zcode"],
+    "offload_heavy_handoffs": true,
+    "offload_heavy_direct": true,
+    "offload_after_timeout": true,
+    "timeout_retry_window_secs": 900,
+    "recent_completed_window_secs": 1200
+  },
   "plugins": {
     "disabled": [],
     "config": {}

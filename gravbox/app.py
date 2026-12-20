@@ -385,6 +385,105 @@ def _process_message_locked(
         agent_prompt = ("\n\n".join(prefix_parts) + "\n\n" + core_prompt) if prefix_parts else core_prompt
     else:
         agent_prompt = memory_bridge.build_dm_prompt_with_group_memories(ctx, body_with_quote)
+        prefix_parts = []
+
+    backend = backends.get_backend_for_context(ctx)
+
+    # Smart auto-offload to isolated background subagent (prevents 600s foreground lock/timeout on heavy tasks)
+    do_offload, offload_reason, offload_extra = subagents.should_auto_offload(
+        ctx,
+        text,
+        backend.name,
+        handoff_meta=handoff_meta,
+        is_banter=is_banter,
+        smart_passive=smart_passive,
+    )
+    if do_offload:
+        if offload_reason == "auto_handoff" and handoff_meta:
+            hop = int(handoff_meta.get("hop_count") or 1)
+            max_hops = int(handoff_meta.get("max_hops_cap") or group_bus.get_max_hops())
+            from_bot = str(handoff_meta.get("from_bot") or "协作机器人")
+            sub_hdr = (
+                f"[多机器人群总线接棒 | 来自: @{from_bot} | 原始发起人: {ctx.sender_label} | 第 {hop}/{max_hops} 棒]\n"
+                f"（请基于上方本群近期上下文与 `./shared/` 共享目录直接完整执行本次接棒任务，产出文件放到 `./media/out/` 与 `./shared/`；完成后如需继续交棒可在最终回复末尾附 `[[HANDOFF:@目标:...]]`。）"
+            )
+            bg_core = f"{sub_hdr}\n{body_with_quote}"
+            bg_task_prompt = ("\n\n".join(prefix_parts) + "\n\n" + bg_core) if prefix_parts else bg_core
+            bg_reply_target = str(handoff_meta.get("root_msg_id") or "")
+            if not bg_reply_target.startswith("om_"):
+                bg_reply_target = ""
+            sum_text = text or body_with_quote
+        elif offload_reason == "auto_retry_timeout":
+            subagents.clear_foreground_timeout(ctx)
+            bg_task_prompt = (
+                ("\n\n".join(prefix_parts) + "\n\n" + offload_extra)
+                if prefix_parts
+                else (offload_extra or agent_prompt)
+            )
+            bg_reply_target = msg_id
+            sum_text = (offload_extra.splitlines()[1] if len(offload_extra.splitlines()) > 1 else text) or text
+        else:
+            bg_task_prompt = agent_prompt
+            bg_reply_target = msg_id
+            sum_text = text or body_with_quote
+
+        sp_ok, tid, _ = subagents.spawn_background_subagent(
+            ctx,
+            bg_reply_target,
+            bg_task_prompt,
+            handoff_meta=handoff_meta,
+            trigger_source=offload_reason,
+            summary_override=sum_text,
+        )
+        if sp_ok:
+            cur_m = models.get_session_model(ctx) or "默认"
+            timeout_mins = state.BG_TASK_TIMEOUT_SECS // 60
+            if offload_reason == "auto_handoff" and handoff_meta:
+                hop = int(handoff_meta.get("hop_count") or 1)
+                max_hops = int(handoff_meta.get("max_hops_cap") or group_bus.get_max_hops())
+                from_bot = str(handoff_meta.get("from_bot") or "协作机器人")
+                ack_text = (
+                    f"🤝 已接单（来自 **`@{from_bot}`** · 第 `{hop}/{max_hops}` 棒），任务较重已自动转入后台子 Agent **`#{tid}`** 执行（模型 `{cur_m}` · 上限 {timeout_mins} 分钟，不阻塞群聊）。\n"
+                    f"- 期间可直接问我进度，发 `/tasks` 看实时动作与产出文件，发 `/cancel {tid}` 可中止。"
+                )
+                ack_title = f"🚀 后台接棒启动 · @{group_bus.get_bot_handle()} (#{tid})"
+                ack_tpl = "indigo"
+            elif offload_reason == "auto_retry_timeout":
+                ack_text = (
+                    f"🚀 已将刚超时的任务自动转入后台子 Agent **`#{tid}`** 接着执行（模型 `{cur_m}` · 上限 {timeout_mins} 分钟，不阻塞对话）。\n"
+                    f"- 期间可正常聊天或直接问我进度，发 `/tasks` 查实时进展，发 `/cancel {tid}` 中止。"
+                )
+                ack_title = f"后台续跑已启动 #{tid}"
+                ack_tpl = "turquoise"
+            else:
+                reason_lead = "已按要求转入后台子 Agent" if offload_reason == "auto_explicit" else "该任务较重，已自动转入后台子 Agent"
+                ack_text = (
+                    f"🚀 {reason_lead} **`#{tid}`** 执行（模型 `{cur_m}` · 上限 {timeout_mins} 分钟，期间可继续正常聊天）。\n"
+                    f"- 直接问我进度或发 `/tasks` 可查实时步骤与文件变动，发 `/cancel {tid}` 可中止。"
+                )
+                ack_title = f"后台子 Agent 已启动 #{tid}"
+                ack_tpl = "turquoise"
+            feishu_io.send_reply(
+                ctx.chat_id,
+                bg_reply_target,
+                ack_text,
+                title=ack_title,
+                template=ack_tpl,
+            )
+            state.log.info(
+                "auto-offloaded turn to bg subagent task=%s reason=%s backend=%s key=%s",
+                tid,
+                offload_reason,
+                backend.name,
+                ctx.session_key[:24],
+            )
+            return True
+
+    # Inject live status of running / recently completed background subagents so foreground is never blind
+    if not is_banter and not smart_passive:
+        bg_status_block = subagents.format_foreground_context_block(ctx)
+        if bg_status_block:
+            agent_prompt = f"{bg_status_block}\n\n{agent_prompt}"
 
     # Plugin pre-prompt middleware (strictly scoped by plugin.scope)
     agent_prompt = plugin_manager.run_before_prompt(ctx, agent_prompt, eff_api)
@@ -402,7 +501,6 @@ def _process_message_locked(
                 ctx.session_key[:24],
             )
 
-    backend = backends.get_backend_for_context(ctx)
     state.log.info(
         "agent start backend=%s mode=%s key=%s sender=%s conv=%s len=%d imgs=%d files=%d",
         backend.name,
@@ -459,6 +557,20 @@ def _process_message_locked(
 
     turn_source = "banter" if is_banter else ("handoff" if handoff_meta else "interactive")
     is_no_reply_skip = bool(ok and smart_passive and _is_no_reply(reply))
+    is_timeout = (not ok) and ("⏱️" in (reply or "") or dt >= max(60.0, state.AGY_TIMEOUT_SECS - 15.0))
+    if is_timeout:
+        subagents.record_foreground_timeout(ctx, text, backend.name, handoff_meta=handoff_meta)
+        auto_cfg = subagents.get_auto_subagent_config()
+        if (
+            auto_cfg["enabled"]
+            and auto_cfg["offload_after_timeout"]
+            and backend.name.lower() in auto_cfg["backends"]
+            and "自动转入后台子 Agent" not in (reply or "")
+        ):
+            reply = f"{reply}\n（提示：直接回复「继续」将自动转入后台子 Agent，上限 {state.BG_TASK_TIMEOUT_SECS // 60} 分钟且不阻塞对话。）"
+    elif ok:
+        subagents.clear_foreground_timeout(ctx)
+
     if not is_no_reply_skip:
         plugin_manager.run_turn_complete(
             ctx,
@@ -471,7 +583,7 @@ def _process_message_locked(
                 "bot_handle": group_bus.get_bot_handle(),
                 "source": turn_source,
                 "msg_id": msg_id,
-                "is_timeout": (not ok) and ("⏱️" in (reply or "") or dt >= max(60.0, state.AGY_TIMEOUT_SECS - 15.0)),
+                "is_timeout": is_timeout,
             },
             eff_api,
         )
@@ -499,6 +611,7 @@ def _process_message_locked(
                 msg_id if not handoff_meta else "",
                 bg_prompts[0],
                 handoff_meta=handoff_meta,
+                trigger_source="model",
             )
             if sp_ok:
                 cur_m = models.get_session_model(ctx) or "默认"

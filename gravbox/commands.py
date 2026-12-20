@@ -383,11 +383,30 @@ def handle_builtin_command(
         now = time.time()
         lines = ["**后台子 Agent 任务列表**"]
         for t in items[:15]:
-            elapsed = (t.finished_at or now) - (t.started_at or t.created_at)
-            who = f" | {t.sender_label}" if (show_all or ctx.chat_type == "group") else ""
+            touched = subagents.refresh_task_touched_files(t, force=False) if t.status == "running" else []
+            with state.bg_tasks_lock:
+                elapsed = (t.finished_at or now) - (t.started_at or t.created_at)
+                who = f" | {t.sender_label}" if (show_all or ctx.chat_type == "group") else ""
+                trig_badge = " | 自动后台" if str(t.trigger_source or "").startswith("auto_") else ""
+                cur_act = t.current_action
+                steps = t.steps_count
+                delivered = list(t.delivered_files)
+                st_str = icon_map.get(t.status, t.status)
+                model_str = t.model or "默认"
+                summary_str = t.summary
             lines.append(
-                f"- `#{t.task_id}` {icon_map.get(t.status, t.status)} | {state.format_duration(elapsed)} | `{t.model or '默认'}`{who} — {t.summary}"
+                f"- `#{t.task_id}` {st_str} | {state.format_duration(elapsed)} | `{model_str}`{trig_badge}{who} — {summary_str}"
             )
+            if t.status == "running":
+                details: list[str] = []
+                if cur_act:
+                    details.append(f"当前：{cur_act}" + (f"（{steps}步）" if steps > 0 else ""))
+                if touched:
+                    details.append(f"近期文件：`{', '.join(touched[:4])}`")
+                if details:
+                    lines.append(f"  ↳ {' | '.join(details)}")
+            elif delivered:
+                lines.append(f"  ↳ 产出文件：`{', '.join(delivered[:4])}`")
         lines.append("\n中止运行中任务：`/cancel <任务ID>`")
         return True, "\n".join(lines), "后台任务列表"
 

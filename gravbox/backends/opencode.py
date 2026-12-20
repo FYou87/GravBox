@@ -81,6 +81,32 @@ class OpenCodeBackend(AgentBackend):
             )
         return True, ""
 
+    def parse_progress_line(self, line: str) -> str | None:
+        s = (line or "").strip()
+        if not (s.startswith("{") and s.endswith("}")):
+            return None
+        try:
+            ev = json.loads(s)
+        except Exception:
+            return None
+        if not isinstance(ev, dict):
+            return None
+        ev_type = str(ev.get("type") or "").lower()
+        part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+        part_type = str(part.get("type") or "").lower()
+        if ev_type == "tool_use" or part_type == "tool":
+            tname = str(part.get("tool") or part.get("name") or ev.get("tool") or "").strip()
+            st_obj = part.get("state") if isinstance(part.get("state"), dict) else {}
+            inp = st_obj.get("input")
+            if not inp and st_obj.get("title") and str(st_obj.get("title")).strip().lower() != tname.lower():
+                inp = st_obj.get("title")
+            return self._format_tool_progress(tname or "tool", inp) or None
+        if ev_type == "text" or part_type == "text":
+            return "整理最终回复中"
+        if ev_type == "step_start" or part_type == "step-start":
+            return "思考与规划中"
+        return None
+
     def parse_output(
         self,
         returncode: int,

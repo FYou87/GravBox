@@ -100,6 +100,8 @@ class PluginsAndBackendsTests(unittest.TestCase):
         state.bot_name = "GravBoxBot"
         state.contact_api_disabled = True
         state.api_client = None
+        state.bg_tasks.clear()
+        state.recent_fg_timeouts.clear()
         plugin_manager.reset()
 
         self._posix_patches: list = []

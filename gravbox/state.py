@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import collections
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import datetime
 import hashlib
 import json
@@ -181,6 +181,7 @@ _chat_locks: dict[str, threading.Lock] = {}
 active_guest_units: set[str] = set()
 models_cache: dict[str, tuple[float, list[tuple[str, str]]]] = {}
 bg_tasks: dict[str, "BackgroundTask"] = {}
+recent_fg_timeouts: dict[str, dict[str, Any]] = {}
 api_client: Any = None
 cfg: dict[str, Any] = {}
 started_at: float = time.time()
@@ -233,6 +234,17 @@ class BackgroundTask:
     cancelled: bool = False
     handoff_hop: int = 0
     handoff_root_msg_id: str = ""
+    workspace_dir: str = ""
+    backend_name: str = ""
+    trigger_source: str = "manual"
+    current_action: str = ""
+    recent_actions: list[str] = field(default_factory=list)
+    steps_count: int = 0
+    last_activity_at: float = 0.0
+    touched_files: list[str] = field(default_factory=list)
+    last_file_scan_at: float = 0.0
+    result_summary: str = ""
+    delivered_files: list[str] = field(default_factory=list)
 
 
 def now_str() -> str:

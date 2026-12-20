@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import json
 import os
 from pathlib import Path
+import re
 import subprocess
+from typing import Any
 import uuid
 
 from .. import sandbox, state
@@ -127,6 +130,79 @@ class AgentBackend(ABC):
     def is_invalid_conversation_error(self, reply: str) -> bool:
         low = (reply or "").lower()
         return any(k in low for k in INVALID_CONV_PHRASES)
+
+    @staticmethod
+    def _format_tool_progress(tool_name: str, tool_input: Any = None) -> str:
+        tname = re.sub(r"\s+", " ", str(tool_name or "").strip())[:28]
+        if not tname:
+            return ""
+        target = ""
+        if isinstance(tool_input, dict):
+            for key in ("filePath", "file_path", "path"):
+                val = tool_input.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts = [p for p in Path(val.strip()).parts if p not in ("/", "\\", ".")]
+                    target = "/".join(parts[-2:]) if parts else val.strip()
+                    break
+            if not target:
+                for key in ("command", "cmd", "pattern", "query", "url", "description"):
+                    val = tool_input.get(key)
+                    if isinstance(val, str) and val.strip():
+                        first_line = val.strip().splitlines()[0]
+                        first_line = re.sub(
+                            r"\b[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*=\S+",
+                            "[REDACTED]",
+                            first_line,
+                            flags=re.I,
+                        )
+                        target = re.sub(r"\s+", " ", first_line).strip()
+                        break
+        elif isinstance(tool_input, str) and tool_input.strip():
+            target = re.sub(r"\s+", " ", tool_input.strip().splitlines()[0]).strip()
+        if target:
+            if len(target) > 42:
+                target = target[:39] + "…"
+            return f"工具 {tname} ({target})"
+        return f"工具 {tname}"
+
+    def parse_progress_line(self, line: str) -> str | None:
+        """
+        Optional real-time progress parser for streaming JSONL CLI stdout.
+        Returns a short, sanitized progress phrase (or None if not a milestone line).
+        """
+        s = (line or "").strip()
+        if not (s.startswith("{") and s.endswith("}")):
+            return None
+        try:
+            ev = json.loads(s)
+        except Exception:
+            return None
+        if not isinstance(ev, dict):
+            return None
+        ev_type = str(ev.get("type") or "").lower()
+        if ev_type in ("tool_use", "tool_call", "function_call"):
+            name = ev.get("name") or ev.get("tool") or ""
+            inp = ev.get("input") or ev.get("arguments")
+            return self._format_tool_progress(str(name), inp) or None
+        if ev_type in ("item.started", "item.completed"):
+            item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+            itype = str(item.get("type") or "").lower()
+            if itype in ("command_execution", "tool_call", "mcp_tool_call"):
+                return self._format_tool_progress(
+                    str(item.get("tool") or item.get("name") or "bash"),
+                    item.get("command") or item.get("arguments") or item.get("input"),
+                ) or None
+            if itype in ("file_change", "edit", "write"):
+                return self._format_tool_progress("edit", item.get("path") or item.get("file")) or None
+        if ev_type == "assistant" and isinstance(ev.get("message"), dict):
+            content = ev["message"].get("content")
+            if isinstance(content, list):
+                for blk in reversed(content):
+                    if isinstance(blk, dict) and str(blk.get("type") or "").lower() == "tool_use":
+                        return self._format_tool_progress(str(blk.get("name") or ""), blk.get("input")) or None
+        if ev_type in ("text_delta", "delta"):
+            return "整理回复中"
+        return None
 
     @staticmethod
     def _restore_group_guest_ownership(workspace_dir: Path) -> None:
