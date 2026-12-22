@@ -151,7 +151,7 @@ def process_message(
                 if ok:
                     feishu_io.add_reaction(msg_id, "DONE", fallbacks=state.DONE_REACTION_CANDIDATES[1:])
 
-    lock_key = f"group:{ctx.chat_id}" if ctx.chat_type == "group" else ctx.session_key
+    lock_key = state.resolve_lock_key(ctx.chat_id, ctx.chat_type, ctx.sender_open_id)
     lock = state.get_session_lock(lock_key)
     ok = False
     try:
@@ -300,7 +300,12 @@ def _process_message_locked(
         smart_passive = True
 
     # Bidirectional scoped memory bridge + Safe True Group Presence + Group Shared Timeline
+    # (Or Single Unified Brain mode with soft-isolation framing + incremental group delta cursors)
     run_unsandboxed = ctx.is_owner_p2p or ctx.unsandboxed
+    unified_mode = state.is_unified_brain_enabled()
+    ub_cfg = state.get_unified_brain_config() if unified_mode else {}
+    pending_cursors: list[tuple[str, int, float]] = []
+
     if ctx.chat_type == "group":
         if group_bus.is_enabled():
             group_bus.pull_group_shared_files(ctx.chat_id, ctx.workspace_dir, chown_guest=not run_unsandboxed)
@@ -315,7 +320,7 @@ def _process_message_locked(
         roster_block = group_bus.format_online_bots_block()
         feishu_hist: list[dict[str, Any]] | None = None
         if state.api_client and group_bus.is_feishu_history_sync_enabled():
-            max_hist_msgs, _ = group_bus.get_context_limits()
+            max_hist_msgs = ub_cfg["max_group_delta_msgs"] if unified_mode else group_bus.get_context_limits()[0]
             if max_hist_msgs > 0:
                 fetch_limit = min(50, max(24, max_hist_msgs * 2 + 6))
                 ok_hist, hist_items, _ = feishu_io.fetch_chat_history(
@@ -326,11 +331,21 @@ def _process_message_locked(
                 )
                 if ok_hist:
                     feishu_hist = hist_items
-        timeline_block = group_bus.format_recent_timeline_block(
-            ctx.chat_id,
-            exclude_msg_id=msg_id,
-            feishu_messages=feishu_hist,
-        )
+        if unified_mode:
+            timeline_block, d_rid, d_ts = group_bus.format_delta_timeline_block(
+                ctx.chat_id,
+                exclude_msg_id=msg_id,
+                feishu_messages=feishu_hist,
+                max_msgs=ub_cfg["max_group_delta_msgs"],
+                max_chars=ub_cfg["max_group_delta_chars"],
+            )
+            pending_cursors.append((ctx.chat_id, d_rid, d_ts))
+        else:
+            timeline_block = group_bus.format_recent_timeline_block(
+                ctx.chat_id,
+                exclude_msg_id=msg_id,
+                feishu_messages=feishu_hist,
+            )
         if not handoff_meta and text:
             group_bus.record_message(
                 chat_id=ctx.chat_id,
@@ -368,9 +383,18 @@ def _process_message_locked(
                     f"[多机器人群总线接棒 | 来自: @{from_bot} | 原始发起人: {ctx.sender_label} | 第 {hop}/{max_hops} 棒]\n"
                     f"（请基于上方本群近期上下文与 `./shared/` 共享目录完成接棒任务。若任务较重、预计耗时超过 60 秒——如长文档/代码/HTML看板/多文件生成——请先在 10 秒内简短确认接单并在末尾附 `[[SUBAGENT:<完整任务指令，含产出放 ./media/out/ 与 ./shared/；完成后如需交棒可在末尾附 [[HANDOFF:@目标:...]]>]]` 转后台子 Agent 执行，切勿阻塞群聊或超时；若可直接快速完成则直接输出最终答复，不要无故继续接棒。）"
                 )
+            if unified_mode:
+                g_title = memory_bridge.get_group_title(ctx.chat_id)
+                handoff_hdr = (
+                    f"[单脑场景：公开群聊「{g_title}」 | 协作/互聊模式 | 软隔离铁律：公开群聊严禁泄露任何人的私聊隐私或管理员实盘/凭据]\n"
+                    + handoff_hdr
+                )
             core_prompt = f"{handoff_hdr}\n{body_with_quote}"
         else:
-            core_prompt = memory_bridge.build_group_prompt_with_speaker_memory(ctx, body_with_quote)
+            if unified_mode:
+                core_prompt = f"{memory_bridge.build_unified_brain_scene_prefix(ctx)}\n{body_with_quote}"
+            else:
+                core_prompt = memory_bridge.build_group_prompt_with_speaker_memory(ctx, body_with_quote)
             if smart_passive:
                 core_prompt = (
                     "[免 @ 智能插话模式：像群里自然靠谱的群友一样看上下文。如果只是群友间寒暄、简短附和或无需 AI 介入，请仅输出 [[NO_REPLY]] 保持静默不刷屏；需要接话时用自然口语短句顺着最新话题聊，不必写成公文或列表汇报。]\n"
@@ -384,8 +408,45 @@ def _process_message_locked(
         prefix_parts = [p for p in (shared_ctx_block, roster_block, timeline_block) if p]
         agent_prompt = ("\n\n".join(prefix_parts) + "\n\n" + core_prompt) if prefix_parts else core_prompt
     else:
-        agent_prompt = memory_bridge.build_dm_prompt_with_group_memories(ctx, body_with_quote)
-        prefix_parts = []
+        if unified_mode:
+            dm_delta_blocks: list[str] = []
+            for g_cid, g_label in memory_bridge.get_user_participating_groups(
+                ctx.sender_open_id,
+                max_groups=ub_cfg["max_dm_delta_groups"],
+            ):
+                feishu_hist_dm: list[dict[str, Any]] | None = None
+                if state.api_client and group_bus.is_feishu_history_sync_enabled():
+                    ok_hd, hist_d, _ = feishu_io.fetch_chat_history(
+                        g_cid,
+                        limit=min(40, max(16, ub_cfg["max_group_delta_msgs"] * 2)),
+                        use_cache=True,
+                        cache_ttl_secs=group_bus.get_feishu_history_cache_secs(),
+                    )
+                    if ok_hd:
+                        feishu_hist_dm = hist_d
+                d_lines, d_rid, d_ts = group_bus.format_delta_timeline_block(
+                    g_cid,
+                    feishu_messages=feishu_hist_dm,
+                    max_msgs=ub_cfg["max_group_delta_msgs"],
+                    max_chars=ub_cfg["max_group_delta_chars"],
+                    bare_lines=True,
+                )
+                pending_cursors.append((g_cid, d_rid, d_ts))
+                if d_lines:
+                    dm_delta_blocks.append(f"### 群「{g_label}」(`...{state.short_id(g_cid)}`)\n{d_lines}")
+            prefix_parts = []
+            if dm_delta_blocks:
+                prefix_parts.append(
+                    "[你所在群聊的新增公开消息（单脑增量同步；仅包含上次之后群内新消息，已读内容已在你的原生记忆中）]\n"
+                    + "\n\n".join(dm_delta_blocks)
+                    + "\n[/群聊新增消息]"
+                )
+            scene_hdr = memory_bridge.build_unified_brain_scene_prefix(ctx)
+            core_dm = f"{scene_hdr}\n{body_with_quote}"
+            agent_prompt = ("\n\n".join(prefix_parts) + "\n\n" + core_dm) if prefix_parts else core_dm
+        else:
+            agent_prompt = memory_bridge.build_dm_prompt_with_group_memories(ctx, body_with_quote)
+            prefix_parts = []
 
     backend = backends.get_backend_for_context(ctx)
 
@@ -488,17 +549,18 @@ def _process_message_locked(
     # Plugin pre-prompt middleware (strictly scoped by plugin.scope)
     agent_prompt = plugin_manager.run_before_prompt(ctx, agent_prompt, eff_api)
 
+    conv_key = state.resolve_conv_storage_key(ctx)
     with state.sessions_lock:
         sessions = state.load_sessions()
-        conv_id = sessions.get(ctx.session_key)
-        if not conv_id and ctx.legacy_session_key and ctx.legacy_session_key in sessions:
+        conv_id = sessions.get(conv_key)
+        if not unified_mode and not conv_id and ctx.legacy_session_key and ctx.legacy_session_key in sessions:
             conv_id = sessions.pop(ctx.legacy_session_key)
-            sessions[ctx.session_key] = conv_id
+            sessions[conv_key] = conv_id
             state.save_sessions(sessions)
             state.log.info(
                 "Migrated legacy owner session %s -> %s",
                 ctx.legacy_session_key[:10],
-                ctx.session_key[:24],
+                conv_key[:24],
             )
 
     state.log.info(
@@ -552,7 +614,7 @@ def _process_message_locked(
     if new_cid and (ok or not conv_id):
         with state.sessions_lock:
             sessions = state.load_sessions()
-            sessions[ctx.session_key] = new_cid
+            sessions[conv_key] = new_cid
             state.save_sessions(sessions)
 
     turn_source = "banter" if is_banter else ("handoff" if handoff_meta else "interactive")
@@ -676,8 +738,8 @@ def _process_message_locked(
         # 4. Plugin post-reply middleware (strictly scoped by plugin.scope)
         reply = plugin_manager.run_after_reply(ctx, reply, eff_api)
 
-    # Record bot's own DM exchange for Option-1 safe DM -> Group live bridging (strictly per-user isolated)
-    if ok and ctx.chat_type == "p2p" and reply:
+    # Record bot's own DM exchange for Option-1 safe DM -> Group live bridging (skipped in unified_brain where DM is already native)
+    if ok and not unified_mode and ctx.chat_type == "p2p" and reply:
         memory_bridge.record_dm_exchange(ctx, text, reply)
 
     # Record bot's own group reply into shared Group Bus timeline BEFORE appending UI handoff footer
@@ -715,6 +777,22 @@ def _process_message_locked(
                 bot_handle=group_bus.get_bot_handle(),
                 parent_id=msg_id,
             )
+
+    # Advance unified-brain incremental group delta cursor(s) after a successful turn
+    if ok and unified_mode and group_bus.is_enabled():
+        if ctx.chat_type == "group":
+            lat_id, lat_ts = group_bus.get_latest_group_cursor(ctx.chat_id)
+            prev_rid = max((rid for cid, rid, _ in pending_cursors if cid == ctx.chat_id), default=0)
+            prev_ts = max((ts for cid, _, ts in pending_cursors if cid == ctx.chat_id), default=0.0)
+            group_bus.advance_brain_cursor(
+                ctx.chat_id,
+                max(lat_id, prev_rid),
+                max(lat_ts, prev_ts, time.time()),
+            )
+        else:
+            for g_cid, d_rid, d_ts in pending_cursors:
+                if d_rid > 0 or d_ts > 0.0:
+                    group_bus.advance_brain_cursor(g_cid, d_rid, d_ts)
 
     final_reply = f"{reply}\n\n---\n{handoff_footer}" if (handoff_footer and reply) else (handoff_footer or reply)
 
@@ -840,10 +918,28 @@ def _group_bus_loop() -> None:
     last_hb = 0.0
     last_grp_sync = 0.0
     last_reap = 0.0
+    last_brain_bak = 0.0
     while not _bus_stop_ev.is_set():
         try:
+            now = time.time()
+            if state.is_unified_brain_enabled():
+                ub_cfg = state.get_unified_brain_config()
+                if (now - last_brain_bak) >= ub_cfg["backup_interval_secs"]:
+                    try:
+                        with state.sessions_lock:
+                            ub_cid = state.load_sessions().get(state.UNIFIED_BRAIN_SESSION_KEY)
+                        gb = backends.get_guest_backend()
+                        snap = backends.AgentBackend.backup_unified_brain_state(
+                            gb.name,
+                            conv_id=ub_cid,
+                            keep_count=ub_cfg["backup_keep_count"],
+                        )
+                        if snap:
+                            state.log.info("Unified brain backup saved: %s", snap.name)
+                    except Exception as exc:
+                        state.log.debug("Unified brain backup skipped: %s", exc)
+                    last_brain_bak = now
             if group_bus.is_enabled():
-                now = time.time()
                 if (now - last_hb) >= 30.0:
                     guest_b = backends.get_guest_backend()
                     with state.cfg_lock:
@@ -991,7 +1087,7 @@ def _run_coalesced_batch(
     reactions: list[tuple[str, str]] = []
     ok = False
     try:
-        lock_key = f"group:{chat_id}" if chat_type == "group" else f"p2p:{sender_open_id}:{chat_id}"
+        lock_key = state.resolve_lock_key(chat_id, chat_type, sender_open_id)
         lock = state.get_session_lock(lock_key)
         with lock:
             batch = pop_batch()

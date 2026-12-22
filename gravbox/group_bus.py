@@ -372,6 +372,15 @@ class GroupBus:
                 claimed_at REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_bmc_ts ON bus_msg_claims(claimed_at);
+
+            CREATE TABLE IF NOT EXISTS bus_brain_cursors (
+                bot_handle TEXT NOT NULL,
+                chat_id TEXT NOT NULL,
+                last_row_id INTEGER NOT NULL DEFAULT 0,
+                last_ts REAL NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY(bot_handle, chat_id)
+            );
             """
         )
         # Idempotent migrations for pre-v2.1 group_bus.db
@@ -1006,6 +1015,259 @@ class GroupBus:
             + "\n".join(lines)
             + "\n[/近期上下文]"
         )
+
+    def get_brain_cursor(self, chat_id: str, bot_handle: str | None = None) -> tuple[int, float]:
+        """Return `(last_row_id, last_ts)` already ingested into this bot's unified brain for `chat_id`."""
+        if not self.is_enabled() or not chat_id:
+            return 0, 0.0
+        handle = (bot_handle or self.get_bot_handle()).strip().lower()
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    row = conn.execute(
+                        "SELECT last_row_id, last_ts FROM bus_brain_cursors WHERE bot_handle = ? AND chat_id = ? LIMIT 1",
+                        (handle, chat_id),
+                    ).fetchone()
+                    if row:
+                        return int(row["last_row_id"] or 0), float(row["last_ts"] or 0.0)
+                    return 0, 0.0
+                finally:
+                    conn.close()
+            except Exception:
+                return 0, 0.0
+
+    def advance_brain_cursor(
+        self,
+        chat_id: str,
+        last_row_id: int,
+        last_ts: float,
+        bot_handle: str | None = None,
+    ) -> None:
+        """Monotonically advance this bot's unified-brain delta cursor for `chat_id`."""
+        if not self.is_enabled() or not chat_id:
+            return
+        handle = (bot_handle or self.get_bot_handle()).strip().lower()
+        now = time.time()
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO bus_brain_cursors(bot_handle, chat_id, last_row_id, last_ts, updated_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(bot_handle, chat_id) DO UPDATE SET
+                            last_row_id=MAX(bus_brain_cursors.last_row_id, excluded.last_row_id),
+                            last_ts=MAX(bus_brain_cursors.last_ts, excluded.last_ts),
+                            updated_at=excluded.updated_at
+                        """,
+                        (handle, chat_id, int(last_row_id), float(last_ts), now),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as exc:
+                state.log.debug("advance_brain_cursor ignored: %s", exc)
+
+    def reset_brain_cursors(self, bot_handle: str | None = None) -> None:
+        """Clear all unified-brain group delta cursors for this bot (called on `/new` unified reset)."""
+        if not self.is_enabled():
+            return
+        handle = (bot_handle or self.get_bot_handle()).strip().lower()
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    conn.execute("DELETE FROM bus_brain_cursors WHERE bot_handle = ?", (handle,))
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as exc:
+                state.log.debug("reset_brain_cursors ignored: %s", exc)
+
+    def get_latest_group_cursor(self, chat_id: str) -> tuple[int, float]:
+        """Return `(max_id, max_created_at)` currently stored in `group_messages` for `chat_id`."""
+        if not self.is_enabled() or not chat_id:
+            return 0, 0.0
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    row = conn.execute(
+                        "SELECT COALESCE(MAX(id), 0) AS mid, COALESCE(MAX(created_at), 0) AS mts "
+                        "FROM group_messages WHERE chat_id = ?",
+                        (chat_id,),
+                    ).fetchone()
+                    if row:
+                        return int(row["mid"] or 0), float(row["mts"] or 0.0)
+                    return 0, 0.0
+                finally:
+                    conn.close()
+            except Exception:
+                return 0, 0.0
+
+    def format_delta_timeline_block(
+        self,
+        chat_id: str,
+        exclude_msg_id: str = "",
+        feishu_messages: list[dict[str, Any]] | None = None,
+        *,
+        max_msgs: int = 30,
+        max_chars: int = 4500,
+        bare_lines: bool = False,
+    ) -> tuple[str, int, float]:
+        """
+        Incremental group-delta feed for `unified_brain` mode:
+        Only returns public group messages newer than this bot's saved cursor `(last_row_id, last_ts)`
+        so messages already inside the unified brain are NEVER redundantly re-injected.
+        Returns `(formatted_block, new_max_row_id, new_max_ts)`.
+        """
+        if not chat_id or max_msgs <= 0:
+            return "", 0, 0.0
+        self_handle = self.get_bot_handle()
+        cur_id, cur_ts = self.get_brain_cursor(chat_id, self_handle)
+        is_first_sync = (cur_id == 0 and cur_ts == 0.0)
+        eff_max_msgs = min(max_msgs, 12) if is_first_sync else max_msgs
+
+        local_rows: list[dict[str, Any]] = []
+        max_row_id = cur_id
+        max_ts = cur_ts
+        if self.is_enabled():
+            with self._lock:
+                try:
+                    conn = self._connect()
+                    try:
+                        if is_first_sync:
+                            rows = conn.execute(
+                                "SELECT id, msg_id, sender_id, sender_name, sender_kind, bot_handle, content, created_at "
+                                "FROM group_messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+                                (chat_id, max(eff_max_msgs * 2, 24)),
+                            ).fetchall()
+                            local_rows = [dict(r) for r in reversed(rows)]
+                        else:
+                            rows = conn.execute(
+                                "SELECT id, msg_id, sender_id, sender_name, sender_kind, bot_handle, content, created_at "
+                                "FROM group_messages WHERE chat_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+                                (chat_id, cur_id, max(eff_max_msgs * 3, 120)),
+                            ).fetchall()
+                            local_rows = [dict(r) for r in rows]
+                    finally:
+                        conn.close()
+                except Exception:
+                    local_rows = []
+
+        entries: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for idx, m in enumerate(local_rows):
+            rid = int(m.get("id") or 0)
+            ts = float(m.get("created_at") or 0.0)
+            if rid > max_row_id:
+                max_row_id = rid
+            if ts > max_ts:
+                max_ts = ts
+            mid = str(m.get("msg_id") or "").strip()
+            if mid:
+                seen_ids.add(mid)
+            if exclude_msg_id and mid == exclude_msg_id:
+                continue
+            is_bot = str(m.get("sender_kind") or "").lower() == "bot"
+            b_handle = str(m.get("bot_handle") or "").strip().lower()
+            # In incremental mode, skip this bot's own past replies (already natively in its unified brain)
+            if not is_first_sync and is_bot and b_handle == self_handle:
+                continue
+            content = str(m.get("content") or "").strip()
+            if _is_timeline_noise_message(content, is_bot=is_bot):
+                continue
+            tag = f"🤖@{b_handle}" if is_bot and b_handle else str(m.get("sender_name") or "群成员")
+            entries.append({
+                "msg_id": mid,
+                "tag": tag,
+                "is_bot": is_bot,
+                "content": content,
+                "created_at": ts,
+                "seq": idx,
+                "source": "bus",
+                "attachments": [],
+            })
+
+        if feishu_messages:
+            with state.acl_lock:
+                users_map = (state.load_acl().get("users") or {})
+            bots_by_app_id = self.list_known_bots_by_app_id()
+            with state.cfg_lock:
+                self_app_id = str(state.cfg.get("app_id") or "").strip()
+            base_seq = len(entries)
+            for idx, fm in enumerate(feishu_messages):
+                f_ts = float(fm.get("created_at") or 0.0)
+                if f_ts > max_ts:
+                    max_ts = f_ts
+                mid = str(fm.get("msg_id") or "").strip()
+                if exclude_msg_id and mid == exclude_msg_id:
+                    continue
+                if mid and mid in seen_ids:
+                    continue
+                if not is_first_sync and f_ts > 0 and cur_ts > 0 and f_ts <= cur_ts:
+                    continue
+                is_bot = str(fm.get("sender_type") or "").strip().lower() == "app"
+                sid = str(fm.get("sender_id") or "").strip()
+                if not is_first_sync and is_bot and self_app_id and sid == self_app_id:
+                    continue
+                content = str(fm.get("content") or "").strip()
+                if not content or _is_timeline_noise_message(content, is_bot=is_bot):
+                    continue
+                tag = self.resolve_feishu_sender_label(fm, users_map, bots_by_app_id)
+                entries.append({
+                    "msg_id": mid,
+                    "tag": tag,
+                    "is_bot": is_bot,
+                    "content": content,
+                    "created_at": f_ts,
+                    "seq": base_seq + idx,
+                    "source": "feishu",
+                    "attachments": [],
+                })
+                if mid:
+                    seen_ids.add(mid)
+
+        if not entries:
+            return "", max_row_id, max_ts
+
+        entries.sort(key=lambda e: (e["created_at"], e["seq"]))
+        omitted = 0
+        if len(entries) > eff_max_msgs:
+            omitted = len(entries) - eff_max_msgs
+            entries = entries[-eff_max_msgs:]
+
+        lines: list[str] = []
+        used = 0
+        for e in reversed(entries):
+            snippet = re.sub(r"\s+", " ", str(e["content"])).strip()
+            if len(snippet) > 300:
+                snippet = snippet[:297] + "…"
+            ts_val = float(e.get("created_at") or 0.0)
+            ts_prefix = f"[{time.strftime('%H:%M', time.localtime(ts_val))}] " if ts_val > 0 else ""
+            line = f"- {ts_prefix}{e['tag']}: {snippet}"
+            if used + len(line) > max_chars and lines:
+                omitted += 1
+                continue
+            lines.append(line)
+            used += len(line) + 1
+
+        if not lines:
+            return "", max_row_id, max_ts
+        lines.reverse()
+        if omitted > 0:
+            lines.insert(0, f"- …（更早的 {omitted} 条未读群消息已省略）")
+        body = "\n".join(lines)
+        if bare_lines:
+            return body, max_row_id, max_ts
+        hdr = (
+            "[本群近期公开上下文（单脑首次同步）]"
+            if is_first_sync
+            else "[自你上次同步以来的群内新增公开消息（仅增量，已读消息不会重复注入）]"
+        )
+        return f"{hdr}\n{body}\n[/群内新增消息]", max_row_id, max_ts
 
     def is_group_paused(self, chat_id: str) -> tuple[bool, float]:
         if not self.is_enabled() or not chat_id:

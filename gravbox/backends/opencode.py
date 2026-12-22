@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 
 from .. import state
@@ -80,6 +81,59 @@ class OpenCodeBackend(AgentBackend):
                 f"systemd-run={state.SYSTEMD_RUN_BIN} guest_opencode={state.GUEST_OPENCODE_BIN}",
             )
         return True, ""
+
+    def prepare_unified_brain_session(self, conv_id: str | None, workspace_dir: Path) -> None:
+        """
+        OpenCode v2 persists `session_v2.directory` from the turn that created the session and
+        queries `/api/location?location[directory]=<saved>` on resume. In `unified_brain` mode,
+        rebind that column to the current turn's `workspace_dir` so sandboxed Guest/Group turns
+        never fail with `EACCES` on a prior channel's inaccessible directory.
+        """
+        if not conv_id:
+            return
+        db_path = Path(state.GUEST_HOME) / ".local" / "share" / "opencode" / "opencode.db"
+        if not db_path.is_file() or db_path.is_symlink():
+            return
+        try:
+            target_dir = str(workspace_dir.resolve())
+        except Exception:
+            target_dir = str(workspace_dir)
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
+            tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            updated = False
+            for tbl in ("session_v2", "session"):
+                if tbl in tables:
+                    cur = conn.execute(
+                        f"UPDATE {tbl} SET directory = ? WHERE id = ?",
+                        (target_dir, conv_id),
+                    )
+                    if cur.rowcount:
+                        updated = True
+            if updated:
+                conn.commit()
+        except Exception as exc:
+            state.log.debug("OpenCodeBackend.prepare_unified_brain_session skipped: %s", exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            try:
+                uid, gid = state.get_guest_uid_gid()
+                for suffix in ("", "-wal", "-shm"):
+                    fp = db_path.parent / f"{db_path.name}{suffix}"
+                    if fp.exists() and not fp.is_symlink():
+                        st = fp.lstat()
+                        if st.st_uid != uid or st.st_gid != gid:
+                            os.chown(fp, uid, gid)
+            except Exception:
+                pass
 
     def parse_progress_line(self, line: str) -> str | None:
         s = (line or "").strip()

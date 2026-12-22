@@ -54,8 +54,8 @@ class ClaudeBackend(AgentBackend):
             cmd += ["--resume", conv_id]
         return cmd
 
-    def build_owner_env(self) -> dict[str, str]:
-        env = super().build_owner_env()
+    def build_owner_env(self, model: str | None = None) -> dict[str, str]:
+        env = super().build_owner_env(model=model)
         # Avoid nested-session guard if daemon inherited CLAUDECODE from a shell
         env.pop("CLAUDECODE", None)
         return env

@@ -5,6 +5,7 @@
   "owner_open_ids": [],
   "owner_group_unsandboxed": false,
   "owner_unsandboxed_groups": [],
+  "unified_brain": false,
   "bot_name_trigger_enabled": true,
   "bot_name_trigger_mode": "always",
   "bot_aliases": [],

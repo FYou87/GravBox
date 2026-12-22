@@ -4,10 +4,23 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 
 from . import state
+
+
+def _parse_size_bytes(raw: str) -> int:
+    s = (raw or "").strip().upper()
+    if not s or s in ("0", "OFF", "NONE", "FALSE"):
+        return 0
+    m = re.fullmatch(r"(\d+)\s*([KMG]?)(?:B)?", s)
+    if not m:
+        return 0
+    num = int(m.group(1))
+    mult = {"": 1, "K": 1024, "M": 1024 * 1024, "G": 1024 * 1024 * 1024}[m.group(2)]
+    return num * mult
 
 
 def collect_inaccessible_paths() -> list[str]:
@@ -85,6 +98,11 @@ def build_systemd_sandbox_cmd(
         "-p", f"MemoryMax={state.GUEST_MEMORY_MAX}",
         "-p", f"CPUQuota={state.GUEST_CPU_QUOTA}",
         "-p", f"TasksMax={state.GUEST_TASKS_MAX}",
+    ]
+    fsize_bytes = _parse_size_bytes(state.GUEST_FSIZE_MAX)
+    if fsize_bytes > 0:
+        cmd += ["-p", f"LimitFSIZE={fsize_bytes}"]
+    cmd += [
         "-p", f"TemporaryFileSystem={spaces_str}:ro",
         "-p", f"BindPaths={ws_str}",
     ]

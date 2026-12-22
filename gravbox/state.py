@@ -70,8 +70,10 @@ GUEST_HOME = os.environ.get("GUEST_HOME", "/home/agy-guest")
 GUEST_MEMORY_MAX = os.environ.get("GUEST_MEMORY_MAX", "2048M")
 GUEST_CPU_QUOTA = os.environ.get("GUEST_CPU_QUOTA", "150%")
 GUEST_TASKS_MAX = os.environ.get("GUEST_TASKS_MAX", "256")
+GUEST_FSIZE_MAX = os.environ.get("GUEST_FSIZE_MAX", "256M")
 GUEST_MAX_CONCURRENT = int(os.environ.get("GUEST_MAX_CONCURRENT", "4"))
 GUEST_BG_MAX_CONCURRENT = int(os.environ.get("GUEST_BG_MAX_CONCURRENT", "3"))
+UNIFIED_BRAIN_SESSION_KEY = "unified_brain"
 
 AGY_TIMEOUT_SECS = int(os.environ.get("AGY_TIMEOUT_SECS", "600"))
 BG_TASK_TIMEOUT_SECS = int(os.environ.get("BG_TASK_TIMEOUT_SECS", "900"))
@@ -441,6 +443,52 @@ def is_owner_group_unsandboxed_enabled(chat_id: str = "") -> bool:
     if allow_groups and chat_id:
         return chat_id in allow_groups
     return True
+
+
+def get_unified_brain_config() -> dict[str, Any]:
+    """
+    Return normalized configuration for opt-in Single Unified Brain mode (`unified_brain`).
+    Fail-closed False by default for OSS / multi-tenant deployments; trusted friend/team
+    fleets can set `"unified_brain": true` (or a dict) so one bot shares one continuous
+    conversation across DMs & groups with soft privacy rules while keeping Linux sandboxes intact.
+    """
+    with cfg_lock:
+        raw = cfg.get("unified_brain", False)
+    if isinstance(raw, bool):
+        enabled = raw
+        d: dict[str, Any] = {}
+    elif isinstance(raw, dict):
+        enabled = bool(raw.get("enabled", True))
+        d = raw
+    else:
+        enabled = bool(raw)
+        d = {}
+    return {
+        "enabled": enabled,
+        "max_group_delta_msgs": max(5, min(int(d.get("max_group_delta_msgs", 30)), 80)),
+        "max_group_delta_chars": max(600, min(int(d.get("max_group_delta_chars", 4500)), 12000)),
+        "max_dm_delta_groups": max(1, min(int(d.get("max_dm_delta_groups", 3)), 6)),
+        "backup_interval_secs": max(300, min(int(d.get("backup_interval_secs", 3600)), 86400)),
+        "backup_keep_count": max(2, min(int(d.get("backup_keep_count", 6)), 20)),
+    }
+
+
+def is_unified_brain_enabled() -> bool:
+    return bool(get_unified_brain_config()["enabled"])
+
+
+def resolve_conv_storage_key(ctx: RequestContext) -> str:
+    """Return the `sessions.json` key used to persist/resume the underlying CLI conversation ID."""
+    if is_unified_brain_enabled():
+        return UNIFIED_BRAIN_SESSION_KEY
+    return ctx.session_key
+
+
+def resolve_lock_key(chat_id: str, chat_type: str, sender_open_id: str) -> str:
+    """Return the serialization lock key for a turn (global single-brain lock when `unified_brain` is on)."""
+    if is_unified_brain_enabled():
+        return UNIFIED_BRAIN_SESSION_KEY
+    return f"group:{chat_id}" if chat_type == "group" else f"p2p:{sender_open_id}:{chat_id}"
 
 
 _ASCII_WORD_CHAR_RE = re.compile(r"[A-Za-z0-9_]")

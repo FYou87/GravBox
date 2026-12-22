@@ -726,6 +726,8 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
             finally:
                 if not ctx.is_owner_p2p and ctx.chat_type == "group":
                     backend._restore_group_guest_ownership(ctx.workspace_dir)
+                if state.is_unified_brain_enabled():
+                    backend._restore_unified_brain_guest_ownership(backend.name)
             ok, reply, _ = backend.parse_output(rc, out, err, None, is_owner_p2p=True)
         else:
             ready, reason = backend.check_sandbox_ready()

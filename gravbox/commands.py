@@ -306,6 +306,24 @@ def handle_builtin_command(
 
     # 1. Universal core commands available to everyone (Owner, Guest p2p, Group)
     if cmd in ("/new", "/reset", "新对话", "重置对话"):
+        if state.is_unified_brain_enabled():
+            is_boss = ctx.is_owner_p2p or ctx.is_owner_sender or state.is_owner_user(ctx.sender_open_id, chat_type=ctx.chat_type)
+            if not is_boss:
+                return (
+                    True,
+                    "当前机器人处于「单脑软隔离模式」，仅管理员可重置全局主脑会话；日常聊新话题直接说就行。",
+                    "单脑保护",
+                )
+            with state.sessions_lock:
+                s = state.load_sessions()
+                s.pop(state.UNIFIED_BRAIN_SESSION_KEY, None)
+                state.save_sessions(s)
+            group_bus.reset_brain_cursors()
+            return (
+                True,
+                "已重置全局统一主脑会话（`unified_brain`）及群增量游标，下一条消息将开启全新主脑（长期 `MEMORY.md` / `PERSONA.md` / `evolve.db` 不受影响）。",
+                "主脑已重置",
+            )
         with state.sessions_lock:
             s = state.load_sessions()
             s.pop(ctx.session_key, None)
@@ -758,11 +776,12 @@ def handle_builtin_command(
 
     if cmd == "/status":
         up_min = int((time.time() - state.started_at) / 60)
+        conv_key = state.resolve_conv_storage_key(ctx)
         with state.sessions_lock:
             s = state.load_sessions()
             cid = (
-                s.get(ctx.session_key)
-                or (s.get(ctx.legacy_session_key) if ctx.legacy_session_key else None)
+                s.get(conv_key)
+                or (s.get(ctx.legacy_session_key) if (ctx.legacy_session_key and not state.is_unified_brain_enabled()) else None)
                 or "无（下条消息自动新建）"
             )
             total_sessions = len(s)
@@ -804,9 +823,10 @@ def handle_builtin_command(
             active_bg = sum(1 for t in state.bg_tasks.values() if t.status in ("queued", "running"))
         cur_m = models.get_session_model(ctx) or "默认"
         plugin_cnt = len(plugin_manager.list_plugins())
+        brain_mode_txt = "单脑软隔离 (`unified_brain`)" if state.is_unified_brain_enabled() else "多会话隔离"
         msg = (
             f"- 机器人在线时长：**{up_min} 分钟** | 后端：{backend_desc} | 插件：**{plugin_cnt}** 个\n"
-            f"- 当前会话 ID：`{cid}`（全站活跃会话数：{total_sessions}）\n"
+            f"- 记忆模式：{brain_mode_txt} | 当前会话 ID：`{cid}`（全站活跃会话数：{total_sessions}）\n"
             f"- 当前模型：`{cur_m}` | 运行中后台子 Agent：**{active_bg}** 个\n"
             f"- 多用户隔离：已登记 **{u_cnt}** 用户 / **{g_cnt}** 群聊 | 沙箱账号 `{state.GUEST_USER}`：`{guest_auth}`"
             f"{svc_line}"

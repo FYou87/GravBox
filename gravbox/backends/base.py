@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import datetime
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import sqlite3
 import subprocess
 from typing import Any
 import uuid
@@ -77,10 +80,18 @@ class AgentBackend(ABC):
     def build_owner_env(self, model: str | None = None) -> dict[str, str]:
         env = os.environ.copy()
         owner_home = str(Path.home())
-        env.setdefault("HOME", owner_home)
-        env["PATH"] = f"{owner_home}/.local/bin:{env.get('PATH', '')}"
+        use_unified_guest_home = state.is_unified_brain_enabled() and os.path.isdir(state.GUEST_HOME)
+        eff_home = state.GUEST_HOME if use_unified_guest_home else owner_home
+        env["HOME"] = eff_home
+        if use_unified_guest_home:
+            env["XDG_DATA_HOME"] = f"{eff_home}/.local/share"
+            env["XDG_CONFIG_HOME"] = f"{eff_home}/.config"
+            env["XDG_CACHE_HOME"] = f"{eff_home}/.cache"
+            env["PATH"] = f"{owner_home}/.local/bin:{eff_home}/.local/bin:{env.get('PATH', '')}"
+        else:
+            env["PATH"] = f"{owner_home}/.local/bin:{env.get('PATH', '')}"
         env["NO_PROXY"] = "*"
-        env.update(self.build_extra_env(model=model, is_owner_p2p=True))
+        env.update(self.build_extra_env(model=model, is_owner_p2p=not use_unified_guest_home))
         return env
 
     def build_guest_cmd(
@@ -241,6 +252,178 @@ class AgentBackend(ABC):
             except Exception:
                 pass
 
+    @staticmethod
+    def _restore_unified_brain_guest_ownership(backend_name: str) -> None:
+        """
+        After an unsandboxed (`root`) turn runs with `HOME=GUEST_HOME` under `unified_brain: true`,
+        restore ownership of any newly created/root-owned CLI session files back to `GUEST_USER`
+        so subsequent sandboxed turns can seamlessly read & write the same conversation DB.
+        """
+        if not state.is_unified_brain_enabled():
+            return
+        try:
+            uid, gid = state.get_guest_uid_gid()
+        except Exception:
+            return
+        guest_home = Path(state.GUEST_HOME)
+        if not guest_home.is_dir() or guest_home.is_symlink():
+            return
+        bname = (backend_name or "").strip().lower()
+        rel_dirs_map: dict[str, tuple[str, ...]] = {
+            "agy": (".gemini/antigravity-cli",),
+            "opencode": (".local/share/opencode", ".config/opencode", ".cache/opencode"),
+            "zcode": (".zcode",),
+            "codex": (".codex",),
+            "claude": (".claude",),
+            "dsh": (".dsh",),
+        }
+        rel_dirs = rel_dirs_map.get(bname, (".gemini/antigravity-cli", ".local/share/opencode", ".zcode"))
+        for rel in rel_dirs:
+            target = guest_home / rel
+            if not target.exists() or target.is_symlink():
+                continue
+            try:
+                st = target.lstat()
+                if st.st_uid != uid or st.st_gid != gid:
+                    os.chown(target, uid, gid)
+            except Exception:
+                continue
+            stack: list[tuple[Path, int]] = [(target, 0)]
+            visited = 0
+            while stack and visited < 4000:
+                cur, depth = stack.pop()
+                try:
+                    entries = list(cur.iterdir())
+                except Exception:
+                    continue
+                for child in entries:
+                    visited += 1
+                    if visited > 4000:
+                        break
+                    if child.is_symlink():
+                        continue
+                    try:
+                        st_c = child.lstat()
+                        if st_c.st_uid != uid or st_c.st_gid != gid:
+                            os.chown(child, uid, gid)
+                    except Exception:
+                        continue
+                    if child.is_dir() and depth < 6:
+                        stack.append((child, depth + 1))
+
+    @staticmethod
+    def backup_unified_brain_state(
+        backend_name: str,
+        conv_id: str | None = None,
+        keep_count: int = 6,
+    ) -> Path | None:
+        """
+        Host-side rolling snapshot backup of `/home/agy-guest` unified-brain session DB & auth
+        files into `BASE_DIR/backups/unified_brain/<timestamp>/` (0700/0600, root-only, hidden
+        from guest sandboxes). Uses hot SQLite backup for `.db` files so live WAL DBs stay intact.
+        """
+        guest_home = Path(state.GUEST_HOME)
+        if not guest_home.is_dir() or guest_home.is_symlink():
+            return None
+        bname = (backend_name or "").strip().lower()
+        max_file_bytes = 128 * 1024 * 1024
+        sources: list[tuple[Path, str]] = []
+
+        if bname == "agy":
+            base_cli = guest_home / ".gemini" / "antigravity-cli"
+            tok = base_cli / "antigravity-oauth-token-unified"
+            if tok.is_file() and not tok.is_symlink():
+                sources.append((tok, "agy/antigravity-oauth-token-unified"))
+            cdir = base_cli / "conversations"
+            if cdir.is_dir() and not cdir.is_symlink() and conv_id:
+                for f in cdir.iterdir():
+                    if f.is_file() and not f.is_symlink() and f.name.startswith(conv_id) and f.suffix == ".db":
+                        sources.append((f, f"agy/conversations/{f.name}"))
+        elif bname == "opencode":
+            oc_data = guest_home / ".local" / "share" / "opencode"
+            for fn in ("opencode.db", "auth.json"):
+                fp = oc_data / fn
+                if fp.is_file() and not fp.is_symlink():
+                    sources.append((fp, f"opencode/{fn}"))
+        elif bname == "zcode":
+            zdir = guest_home / ".zcode"
+            pcfg = zdir / "v2" / "provider_config.json"
+            if pcfg.is_file() and not pcfg.is_symlink():
+                sources.append((pcfg, "zcode/provider_config.json"))
+            if zdir.is_dir() and not zdir.is_symlink() and conv_id:
+                # Bounded walk for active session file(s) matching conv_id
+                stack: list[tuple[Path, int]] = [(zdir, 0)]
+                visited = 0
+                while stack and visited < 1500:
+                    cur, depth = stack.pop()
+                    try:
+                        entries = list(cur.iterdir())
+                    except Exception:
+                        continue
+                    for ch in entries:
+                        visited += 1
+                        if visited > 1500 or ch.is_symlink():
+                            continue
+                        if ch.is_file() and conv_id in ch.name:
+                            rel = ch.relative_to(zdir).as_posix()
+                            sources.append((ch, f"zcode/{rel}"))
+                        elif ch.is_dir() and depth < 4:
+                            stack.append((ch, depth + 1))
+
+        if not sources:
+            return None
+
+        backup_root = state.BASE_DIR / "backups" / "unified_brain"
+        ts_dir = backup_root / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        copied = 0
+        try:
+            backup_root.mkdir(parents=True, exist_ok=True)
+            os.chmod(backup_root, 0o700)
+            ts_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(ts_dir, 0o700)
+            for src, rel_dst in sources:
+                try:
+                    st = src.stat()
+                    if st.st_size <= 0 or st.st_size > max_file_bytes:
+                        continue
+                    dst = ts_dir / rel_dst
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    os.chmod(dst.parent, 0o700)
+                    if src.suffix.lower() == ".db":
+                        src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=5.0)
+                        dst_conn = sqlite3.connect(str(dst), timeout=5.0)
+                        try:
+                            src_conn.backup(dst_conn)
+                        finally:
+                            dst_conn.close()
+                            src_conn.close()
+                    else:
+                        shutil.copy2(src, dst)
+                    os.chmod(dst, 0o600)
+                    copied += 1
+                except Exception as exc:
+                    state.log.debug("backup_unified_brain_state skipped %s: %s", src.name, exc)
+            if copied == 0:
+                shutil.rmtree(ts_dir, ignore_errors=True)
+                return None
+            # Retain newest `keep_count` snapshots
+            snaps = sorted([d for d in backup_root.iterdir() if d.is_dir() and not d.is_symlink()], key=lambda p: p.name)
+            for old in snaps[: max(0, len(snaps) - max(1, keep_count))]:
+                shutil.rmtree(old, ignore_errors=True)
+            return ts_dir
+        except Exception as exc:
+            state.log.debug("backup_unified_brain_state ignored: %s", exc)
+            return None
+
+    def prepare_unified_brain_session(self, conv_id: str | None, workspace_dir: Path) -> None:
+        """
+        Optional pre-turn hook invoked when `unified_brain` is enabled and resuming an existing
+        `conv_id`. Backends whose persisted session metadata pins a working directory (e.g.,
+        OpenCode `session_v2.directory`) override this so each turn binds strictly to the current
+        channel's `workspace_dir` instead of failing `EACCES` on a previous channel's path.
+        """
+        return None
+
     def run_interactive(
         self,
         prompt: str,
@@ -253,9 +436,12 @@ class AgentBackend(ABC):
         eff_timeout = timeout_secs or state.AGY_TIMEOUT_SECS
         run_unsandboxed = ctx.is_owner_p2p or ctx.unsandboxed
         if run_unsandboxed:
+            run_cwd_path = state.BASE_DIR if ctx.is_owner_p2p else ctx.workspace_dir
+            if state.is_unified_brain_enabled() and conv_id:
+                self.prepare_unified_brain_session(conv_id, run_cwd_path)
             cmd = self.build_owner_cmd(prompt, conv_id, model, eff_timeout)
             env = self.build_owner_env(model=model)
-            run_cwd = str(state.BASE_DIR if ctx.is_owner_p2p else ctx.workspace_dir)
+            run_cwd = str(run_cwd_path)
             try:
                 p = subprocess.run(
                     cmd,
@@ -277,6 +463,8 @@ class AgentBackend(ABC):
             finally:
                 if not ctx.is_owner_p2p and ctx.chat_type == "group":
                     self._restore_group_guest_ownership(ctx.workspace_dir)
+                if state.is_unified_brain_enabled():
+                    self._restore_unified_brain_guest_ownership(self.name)
             return self.parse_output(p.returncode, p.stdout, p.stderr, conv_id, is_owner_p2p=True)
 
         ready, reason = self.check_sandbox_ready()
@@ -294,6 +482,8 @@ class AgentBackend(ABC):
             timeout_secs=eff_timeout,
         )
         with state.guest_semaphore:
+            if state.is_unified_brain_enabled() and conv_id:
+                self.prepare_unified_brain_session(conv_id, ctx.workspace_dir)
             with state.guest_units_lock:
                 state.active_guest_units.add(unit_name)
             try:
