@@ -3,7 +3,6 @@ package com.gravbox.mobile.data
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +51,24 @@ data class LocalNodeState(
     val error: String = "",
 )
 
+data class LocalServerConfig(
+    val sandboxMode: String = "local",
+    val backend: String = "agy",
+    val appId: String = "",
+    val hasAppSecret: Boolean = false,
+    val unifiedBrain: Boolean = false,
+    val ownerOpenIds: List<String> = emptyList(),
+    val androidGatewayEnabled: Boolean = false,
+    val androidGatewayPort: Int = 8766,
+    val androidGatewayPublicWsUrl: String = "",
+)
+
+data class LocalServerConfigResult(
+    val ok: Boolean,
+    val config: LocalServerConfig = LocalServerConfig(),
+    val error: String = "",
+)
+
 data class LocalServerActionResult(
     val ok: Boolean,
     val message: String = "",
@@ -75,8 +92,8 @@ sealed class TermuxLaunchResult {
 }
 
 /**
- * Loopback HTTP bridge (127.0.0.1:8765) and Termux RUN_COMMAND launcher for Mode B
- * (local GravBox server + Mobile PWA daemon running inside Termux on the same phone).
+ * Loopback HTTP bridge (127.0.0.1:8765) and Termux RUN_COMMAND launcher for Phone Server mode
+ * (local GravBox Feishu server & control daemon running inside Termux on the same phone).
  */
 object LocalServerClient {
     const val DEFAULT_HOST = "127.0.0.1"
@@ -97,6 +114,9 @@ object LocalServerClient {
         "mkdir -p ~/.termux && grep -q '^allow-external-apps' ~/.termux/termux.properties 2>/dev/null || echo 'allow-external-apps = true' >> ~/.termux/termux.properties && termux-reload-settings"
 
     val VALID_MODES: Set<String> = setOf("peripheral", "server", "dual")
+    val VALID_BACKENDS: List<String> = listOf("agy", "opencode", "claude", "codex", "zcode", "dsh")
+
+    private val OWNER_SPLIT_REGEX = Regex("[\\s,;，；]+")
 
     private val jsonMediaType by lazy { "application/json; charset=utf-8".toMediaType() }
 
@@ -118,7 +138,7 @@ object LocalServerClient {
     }
 
     /**
-     * Strictly allows only loopback GravBox Mobile PWA URLs (`http://127.0.0.1:8765` or
+     * Strictly allows only loopback GravBox local engine URLs (`http://127.0.0.1:8765` or
      * paths under `http://127.0.0.1:8765/`), rejecting external hosts, HTTPS/custom schemes,
      * non-8765 ports, userinfo spoofing (`127.0.0.1:8765@evil.com`), and malformed URIs.
      */
@@ -139,6 +159,12 @@ object LocalServerClient {
             false
         }
     }
+
+    fun parseOwnerOpenIds(raw: String): List<String> =
+        raw.split(OWNER_SPLIT_REGEX)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
 
     fun parseStateJson(rawJson: String): LocalNodeState {
         val obj = try {
@@ -170,6 +196,99 @@ object LocalServerClient {
             recentLogs = parseStringList(obj.optJSONArray("recent_logs")),
             error = optCleanString(obj, "last_error", ""),
         )
+    }
+
+    fun parseConfigJson(rawJson: String): LocalServerConfigResult {
+        val obj = try {
+            JSONObject(rawJson)
+        } catch (_: Exception) {
+            return LocalServerConfigResult(ok = false, error = "invalid_json")
+        }
+        if (obj.has("ok") && !obj.optBoolean("ok", true)) {
+            val err = optCleanString(obj, "error", "").ifBlank {
+                optCleanString(obj, "message", "config_error")
+            }
+            return LocalServerConfigResult(ok = false, error = err)
+        }
+
+        val cfgObj = obj.optJSONObject("config") ?: obj
+        val agObj = cfgObj.optJSONObject("android_gateway")
+
+        val owners: List<String> = when {
+            cfgObj.optJSONArray("owner_open_ids") != null ->
+                parseStringList(cfgObj.optJSONArray("owner_open_ids"))
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+            cfgObj.has("owner_open_ids") && !cfgObj.isNull("owner_open_ids") ->
+                parseOwnerOpenIds(cfgObj.optString("owner_open_ids", ""))
+            else -> emptyList()
+        }
+
+        val backendRaw = optCleanString(cfgObj, "backend", "agy").trim().lowercase(Locale.US)
+        val backend = if (backendRaw.isBlank()) "agy" else backendRaw
+
+        val agEnabled = when {
+            agObj != null -> agObj.optBoolean("enabled", false)
+            else -> cfgObj.optBoolean("android_gateway_enabled", false)
+        }
+        val agPort = (
+            agObj?.let { optNullableInt(it, "port") }
+                ?: optNullableInt(cfgObj, "android_gateway_port")
+                ?: 8766
+            ).coerceIn(1, 65535)
+        val agPublicWsUrl = agObj?.let { optCleanString(it, "public_ws_url", "").trim() }
+            ?: optCleanString(cfgObj, "android_gateway_public_ws_url", "").trim()
+
+        val parsed = LocalServerConfig(
+            sandboxMode = optCleanString(cfgObj, "sandbox_mode", "local").trim().ifBlank { "local" },
+            backend = backend,
+            appId = optCleanString(cfgObj, "app_id", "").trim(),
+            hasAppSecret = cfgObj.optBoolean("has_app_secret", false),
+            unifiedBrain = cfgObj.optBoolean("unified_brain", false),
+            ownerOpenIds = owners,
+            androidGatewayEnabled = agEnabled,
+            androidGatewayPort = agPort,
+            androidGatewayPublicWsUrl = agPublicWsUrl,
+        )
+        return LocalServerConfigResult(ok = true, config = parsed)
+    }
+
+    fun buildSaveConfigPayload(
+        appId: String,
+        appSecret: String? = null,
+        backend: String = "agy",
+        unifiedBrain: Boolean = false,
+        ownerOpenIds: List<String> = emptyList(),
+        androidGatewayEnabled: Boolean = false,
+        androidGatewayPort: Int = 8766,
+        androidGatewayPublicWsUrl: String = "",
+    ): JSONObject {
+        val normalizedBackend = backend.trim().lowercase(Locale.US).ifBlank { "agy" }
+        val ownersArray = JSONArray()
+        ownerOpenIds.map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .forEach { ownersArray.put(it) }
+
+        val gatewayObj = JSONObject()
+            .put("enabled", androidGatewayEnabled)
+            .put("port", androidGatewayPort.coerceIn(1, 65535))
+            .put("public_ws_url", androidGatewayPublicWsUrl.trim())
+
+        val payload = JSONObject()
+            .put("sandbox_mode", "local")
+            .put("backend", normalizedBackend)
+            .put("app_id", appId.trim())
+            .put("unified_brain", unifiedBrain)
+            .put("owner_open_ids", ownersArray)
+            .put("android_gateway", gatewayObj)
+
+        val trimmedSecret = appSecret?.trim().orEmpty()
+        if (trimmedSecret.isNotEmpty()) {
+            payload.put("app_secret", trimmedSecret)
+        }
+        return payload
     }
 
     fun parseLogsJson(rawJson: String): LocalLogsResult {
@@ -241,9 +360,90 @@ object LocalServerClient {
         }
     }
 
+    suspend fun fetchConfig(
+        baseUrl: String = BASE_URL,
+    ): LocalServerConfigResult = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trimEnd('/')
+        val request = Request.Builder()
+            .url("$cleanBase/api/server/config")
+            .get()
+            .build()
+        try {
+            probeHttpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                val parsed = parseConfigJson(body)
+                if (!resp.isSuccessful) {
+                    return@withContext LocalServerConfigResult(
+                        ok = false,
+                        error = parsed.error.ifBlank { "http_${resp.code}" },
+                    )
+                }
+                parsed
+            }
+        } catch (e: Exception) {
+            LocalServerConfigResult(
+                ok = false,
+                error = e.message?.take(120) ?: e.javaClass.simpleName,
+            )
+        }
+    }
+
+    suspend fun saveConfig(
+        appId: String,
+        appSecret: String? = null,
+        backend: String = "agy",
+        unifiedBrain: Boolean = false,
+        ownerOpenIds: List<String> = emptyList(),
+        androidGatewayEnabled: Boolean = false,
+        androidGatewayPort: Int = 8766,
+        androidGatewayPublicWsUrl: String = "",
+        baseUrl: String = BASE_URL,
+    ): LocalServerConfigResult = withContext(Dispatchers.IO) {
+        val normalizedBackend = backend.trim().lowercase(Locale.US)
+        if (normalizedBackend !in VALID_BACKENDS) {
+            return@withContext LocalServerConfigResult(
+                ok = false,
+                error = "invalid_backend:$normalizedBackend",
+            )
+        }
+        val payload = buildSaveConfigPayload(
+            appId = appId,
+            appSecret = appSecret,
+            backend = normalizedBackend,
+            unifiedBrain = unifiedBrain,
+            ownerOpenIds = ownerOpenIds,
+            androidGatewayEnabled = androidGatewayEnabled,
+            androidGatewayPort = androidGatewayPort,
+            androidGatewayPublicWsUrl = androidGatewayPublicWsUrl,
+        )
+        val cleanBase = baseUrl.trimEnd('/')
+        val request = Request.Builder()
+            .url("$cleanBase/api/server/config")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        try {
+            actionHttpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                val parsed = parseConfigJson(body)
+                if (!resp.isSuccessful) {
+                    return@withContext LocalServerConfigResult(
+                        ok = false,
+                        error = parsed.error.ifBlank { "http_${resp.code}" },
+                    )
+                }
+                parsed
+            }
+        } catch (e: Exception) {
+            LocalServerConfigResult(
+                ok = false,
+                error = e.message?.take(120) ?: e.javaClass.simpleName,
+            )
+        }
+    }
+
     suspend fun fetchLogs(
         baseUrl: String = BASE_URL,
-        limit: Int = 60,
+        limit: Int = 120,
     ): LocalLogsResult = withContext(Dispatchers.IO) {
         val cleanBase = baseUrl.trimEnd('/')
         val safeLimit = limit.coerceIn(1, 200)
@@ -370,12 +570,6 @@ object LocalServerClient {
             ?: return false
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching { context.startActivity(launchIntent) }.isSuccess
-    }
-
-    fun openLocalConsoleInBrowser(context: Context, url: String = BASE_URL): Boolean {
-        if (!isAllowedLocalConsoleUrl(url)) return false
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return runCatching { context.startActivity(intent) }.isSuccess
     }
 
     private fun parseBotStatus(obj: JSONObject?): LocalBotStatus {

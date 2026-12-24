@@ -472,4 +472,126 @@ class GravBoxProtocolTest {
         assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("data:text/html,<h1>x</h1>"))
         assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("http://127.0.0.1:8765/path with spaces"))
     }
+
+    @Test
+    fun parsesLocalServerConfigJsonAndBuildsSavePayloadSafely() {
+        // 1. Standard wrapped response from GET/POST /api/server/config in gravbox/mobile_node.py
+        val wrappedJson = """
+            {
+              "ok": true,
+              "config": {
+                "sandbox_mode": "local",
+                "backend": "agy",
+                "app_id": "cli_test_app_123",
+                "has_app_secret": true,
+                "unified_brain": true,
+                "owner_open_ids": ["ou_owner_1", "ou_owner_2"],
+                "android_gateway": {
+                  "enabled": true,
+                  "host": "127.0.0.1",
+                  "port": 8766,
+                  "rpc_port": 8767,
+                  "public_ws_url": "wss://gw.example.com/ws",
+                  "data_dir": ""
+                }
+              }
+            }
+        """.trimIndent()
+
+        val wrappedRes = LocalServerClient.parseConfigJson(wrappedJson)
+        assertTrue(wrappedRes.ok)
+        assertEquals("", wrappedRes.error)
+        assertEquals("local", wrappedRes.config.sandboxMode)
+        assertEquals("agy", wrappedRes.config.backend)
+        assertEquals("cli_test_app_123", wrappedRes.config.appId)
+        assertTrue(wrappedRes.config.hasAppSecret)
+        assertTrue(wrappedRes.config.unifiedBrain)
+        assertEquals(listOf("ou_owner_1", "ou_owner_2"), wrappedRes.config.ownerOpenIds)
+        assertTrue(wrappedRes.config.androidGatewayEnabled)
+        assertEquals(8766, wrappedRes.config.androidGatewayPort)
+        assertEquals("wss://gw.example.com/ws", wrappedRes.config.androidGatewayPublicWsUrl)
+
+        // 2. Direct unwrapped config keys + string owner_open_ids
+        val directJson = """
+            {
+              "sandbox_mode": "local",
+              "backend": "CLAUDE",
+              "app_id": "cli_direct_999",
+              "has_app_secret": false,
+              "unified_brain": false,
+              "owner_open_ids": "ou_a, ou_b; ou_a",
+              "android_gateway": {
+                "enabled": false,
+                "port": 9001,
+                "public_ws_url": ""
+              }
+            }
+        """.trimIndent()
+
+        val directRes = LocalServerClient.parseConfigJson(directJson)
+        assertTrue(directRes.ok)
+        assertEquals("claude", directRes.config.backend)
+        assertEquals("cli_direct_999", directRes.config.appId)
+        assertFalse(directRes.config.hasAppSecret)
+        assertFalse(directRes.config.unifiedBrain)
+        assertEquals(listOf("ou_a", "ou_b"), directRes.config.ownerOpenIds)
+        assertFalse(directRes.config.androidGatewayEnabled)
+        assertEquals(9001, directRes.config.androidGatewayPort)
+
+        // 3. Empty config object yields clean defaults
+        val emptyRes = LocalServerClient.parseConfigJson("""{"ok":true,"config":{}}""")
+        assertTrue(emptyRes.ok)
+        assertEquals("local", emptyRes.config.sandboxMode)
+        assertEquals("agy", emptyRes.config.backend)
+        assertEquals("", emptyRes.config.appId)
+        assertFalse(emptyRes.config.hasAppSecret)
+        assertFalse(emptyRes.config.unifiedBrain)
+        assertEquals(emptyList<String>(), emptyRes.config.ownerOpenIds)
+        assertFalse(emptyRes.config.androidGatewayEnabled)
+        assertEquals(8766, emptyRes.config.androidGatewayPort)
+        assertEquals("", emptyRes.config.androidGatewayPublicWsUrl)
+
+        // 4. Error responses & invalid JSON
+        val errRes = LocalServerClient.parseConfigJson("""{"ok":false,"error":"invalid_backend:unknown"}""")
+        assertFalse(errRes.ok)
+        assertEquals("invalid_backend:unknown", errRes.error)
+
+        val badJson = LocalServerClient.parseConfigJson("not valid json")
+        assertFalse(badJson.ok)
+        assertEquals("invalid_json", badJson.error)
+
+        // 5. Owner Open ID parser handles English/Chinese delimiters & deduplicates
+        assertEquals(
+            listOf("ou_1", "ou_2", "ou_3"),
+            LocalServerClient.parseOwnerOpenIds(" ou_1, ou_2，ou_3; ou_1 \n ou_2 "),
+        )
+
+        // 6. Save payload omits blank secret to preserve existing secret, includes non-blank secret
+        val keepSecretPayload = LocalServerClient.buildSaveConfigPayload(
+            appId = " cli_keep ",
+            appSecret = "   ",
+            backend = "opencode",
+            unifiedBrain = true,
+            ownerOpenIds = listOf("ou_x", "ou_y"),
+            androidGatewayEnabled = true,
+            androidGatewayPort = 8766,
+            androidGatewayPublicWsUrl = "wss://gw.example.com/ws",
+        )
+        assertEquals("local", keepSecretPayload.getString("sandbox_mode"))
+        assertEquals("opencode", keepSecretPayload.getString("backend"))
+        assertEquals("cli_keep", keepSecretPayload.getString("app_id"))
+        assertFalse(keepSecretPayload.has("app_secret"))
+        assertTrue(keepSecretPayload.getBoolean("unified_brain"))
+        assertEquals(2, keepSecretPayload.getJSONArray("owner_open_ids").length())
+        assertTrue(keepSecretPayload.getJSONObject("android_gateway").getBoolean("enabled"))
+        assertEquals(8766, keepSecretPayload.getJSONObject("android_gateway").getInt("port"))
+
+        val updateSecretPayload = LocalServerClient.buildSaveConfigPayload(
+            appId = "cli_new",
+            appSecret = " secret_placeholder_val ",
+            backend = "codex",
+        )
+        assertEquals("secret_placeholder_val", updateSecretPayload.getString("app_secret"))
+        assertEquals("codex", updateSecretPayload.getString("backend"))
+    }
 }
