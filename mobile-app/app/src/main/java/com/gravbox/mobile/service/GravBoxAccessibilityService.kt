@@ -433,8 +433,9 @@ class GravBoxAccessibilityService : AccessibilityService() {
 
                         override fun onFailure(errorCode: Int) {
                             val reason = when (errorCode) {
-                                ERROR_TAKE_SCREENSHOT_INTERVAL_RESTRICTION -> "screenshot_rate_limited"
+                                ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "screenshot_internal_error"
                                 ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "screenshot_no_accessibility_access"
+                                ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "screenshot_rate_limited"
                                 ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> "screenshot_invalid_display"
                                 else -> "screenshot_failed_code_$errorCode"
                             }
