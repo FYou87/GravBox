@@ -37,7 +37,18 @@ def is_android_termux() -> bool:
 
 
 def get_temp_dir() -> Path:
-    """Return the active OS temporary directory (e.g. `$TMPDIR` on Termux or `/tmp` on Linux)."""
+    """Return the active OS temporary directory (e.g. `$PREFIX/tmp` on Termux or `/tmp` on Linux)."""
+    env_tmp = (os.environ.get("TMPDIR") or "").strip()
+    if env_tmp:
+        return Path(env_tmp)
+    if is_android_termux():
+        prefix = (os.environ.get("PREFIX") or "/data/data/com.termux/files/usr").strip()
+        tdir = Path(prefix) / "tmp"
+        try:
+            tdir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        return tdir
     return Path(tempfile.gettempdir())
 
 

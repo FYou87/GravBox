@@ -104,11 +104,16 @@ class AgentBackend(ABC):
             env["XDG_CACHE_HOME"] = f"{eff_home}/.cache"
             path_parts.append(f"{eff_home}/.local/bin")
         prefix = (os.environ.get("PREFIX") or "").strip()
+        if not prefix and state.is_android_termux():
+            prefix = "/data/data/com.termux/files/usr"
+            env["PREFIX"] = prefix
         if prefix:
             path_parts.append(f"{prefix}/bin")
         if env.get("PATH"):
             path_parts.append(env["PATH"])
         env["PATH"] = os.pathsep.join(path_parts)
+        if not env.get("TMPDIR") and state.is_android_termux():
+            env["TMPDIR"] = str(state.get_temp_dir())
         env["NO_PROXY"] = "*"
         env.update(self.build_extra_env(model=model, is_owner_p2p=not use_unified_guest_home))
         return env

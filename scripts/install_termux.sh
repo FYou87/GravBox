@@ -85,7 +85,10 @@ fi
 echo ""
 echo "[2/6] Configuring PATH (~/.local/bin & \$PREFIX/bin) & Termux external-apps bridge..."
 mkdir -p "${HOME}/.local/bin"
-export PATH="${HOME}/.local/bin:${PREFIX:-/usr}/bin:${PATH}"
+export PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+export TMPDIR="${TMPDIR:-${PREFIX}/tmp}"
+mkdir -p "${TMPDIR}" 2>/dev/null || true
+export PATH="${HOME}/.local/bin:${PREFIX}/bin:${PATH}"
 PROFILE_LINE='export PATH="$HOME/.local/bin:$PREFIX/bin:$PATH"'
 for rc in "${HOME}/.bashrc" "${HOME}/.profile"; do
   if [[ -f "${rc}" ]]; then
@@ -166,8 +169,10 @@ case "${BACKEND}" in
     install_npm_if_needed && npm install -g @openai/codex
     ;;
   opencode)
-    echo "  -> Installing OpenCode CLI..."
-    if ! curl -fsSL https://opencode.ai/install | bash; then
+    echo "  -> Installing OpenCode CLI (native Termux package preferred)..."
+    if command -v pkg >/dev/null 2>&1 && [[ "${SKIP_PKG}" -ne 1 ]] && pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" opencode; then
+      echo "  -> Installed native Termux opencode package."
+    elif ! curl -fsSL https://opencode.ai/install | bash; then
       echo "  ! Direct installer failed; trying npm fallback..."
       install_npm_if_needed && npm install -g opencode-ai
     fi
@@ -236,7 +241,10 @@ for arg in "$@"; do
   esac
 done
 
-export PATH="${HOME}/.local/bin:${PREFIX:-/usr}/bin:${PATH}"
+export PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+export TMPDIR="${TMPDIR:-${PREFIX}/tmp}"
+mkdir -p "${TMPDIR}" 2>/dev/null || true
+export PATH="${HOME}/.local/bin:${PREFIX}/bin:${PATH}"
 export GRAVBOX_SANDBOX_MODE="local"
 export GRAVBOX_BASE_DIR="${GRAVBOX_BASE_DIR:-${SCRIPT_DIR}}"
 export GRAVBOX_SPACES_DIR="${GRAVBOX_SPACES_DIR:-${SCRIPT_DIR}/spaces}"

@@ -294,6 +294,8 @@ class OpenCodeBackend(AgentBackend):
         try:
             env = os.environ.copy()
             env.setdefault("HOME", str(Path.home()))
+            if not env.get("TMPDIR") and state.is_android_termux():
+                env["TMPDIR"] = str(state.get_temp_dir())
             env["NO_PROXY"] = "*"
             p = subprocess.run(
                 [bin_path, "--standalone", "models"],
