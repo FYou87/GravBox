@@ -2,7 +2,7 @@
 # GravBox One-Click Installer for Android Termux (Mode B: Local Server + Optional PWA Node)
 #
 # Usage:
-#   bash scripts/install_termux.sh [--backend agy|claude|codex|opencode|zcode|dsh|skip] [--skip-pkg] [--force]
+#   bash scripts/install_termux.sh [--backend agy|claude|codex|opencode|zcode|dsh|skip] [--pip-index-url URL] [--skip-pkg] [--force]
 #
 # Notes:
 #   - Install Termux & Termux:API from F-Droid or official GitHub releases (NOT Google Play).
@@ -27,6 +27,10 @@ while [[ $# -gt 0 ]]; do
       VENV_DIR="${2:-}"
       shift 2
       ;;
+    --pip-index-url)
+      export PIP_INDEX_URL="${2:-}"
+      shift 2
+      ;;
     --skip-pkg)
       SKIP_PKG=1
       shift
@@ -36,7 +40,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --help|-h)
-      echo "Usage: bash scripts/install_termux.sh [--backend agy|claude|codex|opencode|zcode|dsh|skip] [--venv DIR] [--skip-pkg] [--force]"
+      echo "Usage: bash scripts/install_termux.sh [--backend agy|claude|codex|opencode|zcode|dsh|skip] [--venv DIR] [--pip-index-url URL] [--skip-pkg] [--force]"
       exit 0
       ;;
     *)
@@ -68,14 +72,18 @@ echo "[1/6] Installing Termux system packages..."
 if [[ "${SKIP_PKG}" -eq 1 ]]; then
   echo "  -> Skipped pkg install (--skip-pkg)"
 elif command -v pkg >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  DPKG_OPTS=(-o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold")
   pkg update -y
-  pkg install -y python git curl openssl android-tools termux-api
+  pkg upgrade -y "${DPKG_OPTS[@]}"
+  # `clang` is included so `pycryptodome` (required by `lark-oapi`) compiles cleanly on android_arm64.
+  pkg install -y "${DPKG_OPTS[@]}" python git curl openssl clang android-tools termux-api
 else
-  echo "  -> 'pkg' command not found; ensure python, git, curl, openssl, adb are installed."
+  echo "  -> 'pkg' command not found; ensure python, git, curl, openssl, clang, adb are installed."
 fi
 
 echo ""
-echo "[2/6] Configuring PATH (~/.local/bin & \$PREFIX/bin)..."
+echo "[2/6] Configuring PATH (~/.local/bin & \$PREFIX/bin) & Termux external-apps bridge..."
 mkdir -p "${HOME}/.local/bin"
 export PATH="${HOME}/.local/bin:${PREFIX:-/usr}/bin:${PATH}"
 PROFILE_LINE='export PATH="$HOME/.local/bin:$PREFIX/bin:$PATH"'
@@ -88,6 +96,20 @@ for rc in "${HOME}/.bashrc" "${HOME}/.profile"; do
 done
 if [[ ! -f "${HOME}/.bashrc" ]]; then
   printf '%s\n' "${PROFILE_LINE}" > "${HOME}/.bashrc"
+fi
+if [[ "${IS_TERMUX}" -eq 1 ]]; then
+  mkdir -p "${HOME}/.termux"
+  TERMUX_PROPS="${HOME}/.termux/termux.properties"
+  touch "${TERMUX_PROPS}"
+  if grep -qE '^[# ]*allow-external-apps' "${TERMUX_PROPS}" 2>/dev/null; then
+    sed -i 's/^[# ]*allow-external-apps.*/allow-external-apps = true/' "${TERMUX_PROPS}"
+  else
+    printf '\nallow-external-apps = true\n' >> "${TERMUX_PROPS}"
+  fi
+  if command -v termux-reload-settings >/dev/null 2>&1; then
+    termux-reload-settings || true
+  fi
+  echo "  -> Enabled allow-external-apps = true in ${TERMUX_PROPS} (for GravBox APK one-tap launch)"
 fi
 
 echo ""
@@ -168,8 +190,17 @@ esac
 echo ""
 echo "[4/6] Creating Python virtual environment & installing dependencies..."
 python3 -m venv "${VENV_DIR}"
-"${VENV_DIR}/bin/pip" install --upgrade pip
-"${VENV_DIR}/bin/pip" install -r "${REPO_DIR}/requirements.txt"
+PIP_ARGS=()
+if [[ -n "${PIP_INDEX_URL:-}" ]]; then
+  PIP_ARGS+=(-i "${PIP_INDEX_URL}")
+fi
+"${VENV_DIR}/bin/pip" install --upgrade pip "${PIP_ARGS[@]}" || true
+if ! "${VENV_DIR}/bin/pip" install -r "${REPO_DIR}/requirements.txt" "${PIP_ARGS[@]}"; then
+  echo "  ! pip install failed (pycryptodome compiles from source on android_arm64)." >&2
+  echo "  ! If pypi.org is slow/unreachable on your network, retry with a PyPI mirror:" >&2
+  echo "    PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple bash scripts/install_termux.sh --skip-pkg --backend skip" >&2
+  exit 1
+fi
 
 echo ""
 echo "[5/6] Generating Termux launcher script: ${REPO_DIR}/start_termux.sh ..."
@@ -179,7 +210,8 @@ cat > "${START_SCRIPT}" <<'EOF'
 # GravBox Android Termux Launcher (Mode B + Optional Mobile PWA Node)
 # Usage:
 #   bash start_termux.sh              # Start GravBox Feishu bot server (Mode B)
-#   bash start_termux.sh --with-pwa   # Also start local PWA control panel on 127.0.0.1:8765
+#   bash start_termux.sh --with-pwa   # Start PWA control panel (127.0.0.1:8765) + supervise bot.py if config.json exists
+#   bash start_termux.sh --pwa-only   # Start PWA control panel only (configure/start bot.py from UI)
 
 set -euo pipefail
 
@@ -190,13 +222,15 @@ if [[ ! -x "${VENV_PY}" ]]; then
 fi
 
 ENABLE_PWA="${GRAVBOX_ENABLE_PWA:-0}"
+PWA_ONLY=0
 PWA_PORT="${GRAVBOX_PWA_PORT:-8765}"
 
 for arg in "$@"; do
   case "${arg}" in
     --with-pwa) ENABLE_PWA=1 ;;
+    --pwa-only) ENABLE_PWA=1; PWA_ONLY=1 ;;
     --help|-h)
-      echo "Usage: bash start_termux.sh [--with-pwa]"
+      echo "Usage: bash start_termux.sh [--with-pwa|--pwa-only]"
       exit 0
       ;;
   esac
@@ -208,13 +242,8 @@ export GRAVBOX_BASE_DIR="${GRAVBOX_BASE_DIR:-${SCRIPT_DIR}}"
 export GRAVBOX_SPACES_DIR="${GRAVBOX_SPACES_DIR:-${SCRIPT_DIR}/spaces}"
 
 WAKE_LOCKED=0
-PWA_PID=""
 
 cleanup() {
-  if [[ -n "${PWA_PID}" ]] && kill -0 "${PWA_PID}" 2>/dev/null; then
-    kill "${PWA_PID}" 2>/dev/null || true
-    wait "${PWA_PID}" 2>/dev/null || true
-  fi
   if [[ "${WAKE_LOCKED}" -eq 1 ]] && command -v termux-wake-unlock >/dev/null 2>&1; then
     termux-wake-unlock || true
   fi
@@ -229,15 +258,29 @@ fi
 cd "${SCRIPT_DIR}"
 
 if [[ "${ENABLE_PWA}" == "1" ]]; then
-  echo "[GravBox] Starting local Mobile PWA node at http://127.0.0.1:${PWA_PORT} ..."
-  "${VENV_PY}" -m gravbox.mobile_node --host 127.0.0.1 --port "${PWA_PORT}" --base-dir "${SCRIPT_DIR}" &
-  PWA_PID=$!
+  if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 1 "http://127.0.0.1:${PWA_PORT}/api/state" >/dev/null 2>&1; then
+    echo "[GravBox] Local Mobile PWA node already running at http://127.0.0.1:${PWA_PORT}"
+    exit 0
+  fi
+  PWA_CMD=("${VENV_PY}" -m gravbox.mobile_node --host 127.0.0.1 --port "${PWA_PORT}" --base-dir "${SCRIPT_DIR}")
+  if [[ "${PWA_ONLY}" -eq 0 && -f "${SCRIPT_DIR}/config.json" ]]; then
+    PWA_CMD+=(--auto-start-server)
+    echo "[GravBox] Starting local Mobile PWA supervisor + GravBox server at http://127.0.0.1:${PWA_PORT} ..."
+  else
+    echo "[GravBox] Starting local Mobile PWA node at http://127.0.0.1:${PWA_PORT} (configure & start bot.py in UI)..."
+  fi
+  "${PWA_CMD[@]}"
+else
+  echo "[GravBox] Starting GravBox server (sandbox_mode=local)..."
+  "${VENV_PY}" "${SCRIPT_DIR}/bot.py"
 fi
-
-echo "[GravBox] Starting GravBox server (sandbox_mode=local)..."
-"${VENV_PY}" "${SCRIPT_DIR}/bot.py"
 EOF
 chmod +x "${START_SCRIPT}"
+if command -v termux-fix-shebang >/dev/null 2>&1; then
+  termux-fix-shebang "${START_SCRIPT}"
+elif [[ "${IS_TERMUX}" -eq 1 && -n "${PREFIX:-}" && -x "${PREFIX}/bin/bash" ]]; then
+  sed -i "1s|^#!/usr/bin/env bash$|#!${PREFIX}/bin/bash|" "${START_SCRIPT}"
+fi
 
 echo ""
 echo "[6/6] Initialization & Android 12+ Keep-Alive Reminders"

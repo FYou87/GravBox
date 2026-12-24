@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 from typing import Any
@@ -269,9 +270,34 @@ class LocalAndroidDriver:
         t_bat = shutil.which("termux-battery-status")
         if t_bat:
             try:
-                proc = subprocess.run([t_bat], capture_output=True, text=True, timeout=5.0)
-                if proc.returncode == 0 and proc.stdout.strip():
-                    data = json.loads(proc.stdout)
+                popen_kwargs: dict[str, Any] = {
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.PIPE,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                }
+                if os.name == "posix":
+                    popen_kwargs["start_new_session"] = True
+                proc = subprocess.Popen([t_bat], **popen_kwargs)
+                try:
+                    stdout, _ = proc.communicate(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        if os.name == "posix" and hasattr(os, "killpg"):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.communicate(timeout=1.0)
+                    except Exception:
+                        pass
+                    stdout = ""
+                if proc.returncode == 0 and (stdout or "").strip():
+                    data = json.loads(stdout)
                     if isinstance(data, dict):
                         status_str = str(data.get("status") or "").upper()
                         return {

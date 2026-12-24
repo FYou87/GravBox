@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
@@ -104,6 +105,7 @@ import com.gravbox.mobile.service.NodeRuntimeStatus
 import com.gravbox.mobile.ui.GravBoxColors
 import com.gravbox.mobile.ui.GravBoxTheme
 import com.gravbox.mobile.ui.LocalTr
+import com.gravbox.mobile.ui.ServerTab
 import com.gravbox.mobile.ui.Tr
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -126,15 +128,17 @@ class MainActivity : ComponentActivity() {
 private enum class MainTab(val icon: ImageVector) {
     DASHBOARD(Icons.Rounded.Dashboard),
     PERMISSIONS(Icons.Rounded.Security),
+    SERVER(Icons.Rounded.Dns),
     AUDIT(Icons.Rounded.History),
     SETTINGS(Icons.Rounded.Settings),
 }
 
 private fun MainTab.label(tr: Tr): String = when (this) {
-    MainTab.DASHBOARD -> tr.t("Dashboard", "仪表盘")
-    MainTab.PERMISSIONS -> tr.t("Permissions", "权限控制")
-    MainTab.AUDIT -> tr.t("Audit Log", "操作审计")
-    MainTab.SETTINGS -> tr.t("Settings", "设置")
+    MainTab.DASHBOARD -> tr.tabHome
+    MainTab.PERMISSIONS -> tr.tabPerms
+    MainTab.SERVER -> tr.tabServer
+    MainTab.AUDIT -> tr.tabAudit
+    MainTab.SETTINGS -> tr.tabSettings
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -206,7 +210,15 @@ private fun GravBoxMainScreen() {
                             selected = selectedTabIndex == index,
                             onClick = { selectedTabIndex = index },
                             icon = { Icon(tab.icon, contentDescription = label) },
-                            label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            label = {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
                         )
                     }
                 }
@@ -217,7 +229,7 @@ private fun GravBoxMainScreen() {
                     .fillMaxSize()
                     .padding(innerPadding),
             ) {
-                when (tabs[selectedTabIndex]) {
+                when (tabs[selectedTabIndex.coerceIn(0, tabs.lastIndex)]) {
                     MainTab.DASHBOARD -> DashboardTab(
                         context = context,
                         config = config,
@@ -248,6 +260,19 @@ private fun GravBoxMainScreen() {
                                 code = 200,
                             )
                             GravBoxNodeService.pushStatusUpdate(context)
+                        },
+                    )
+
+                    MainTab.SERVER -> ServerTab(
+                        context = context,
+                        onAudit = { action, summary, status, code, detail ->
+                            app.auditStore.record(
+                                action = action,
+                                summary = summary,
+                                status = status,
+                                code = code,
+                                detail = detail,
+                            )
                         },
                     )
 

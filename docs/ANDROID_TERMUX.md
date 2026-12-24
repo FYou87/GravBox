@@ -91,13 +91,14 @@ bash scripts/install_termux.sh
 ```
 
 安装脚本会自动完成以下工作：
-- 安装 `python`、`git`、`curl`、`openssl`、`android-tools`（ADB）、`termux-api`。
+- 非交互式安装 `python`、`git`、`curl`、`openssl`、`clang`（用于构建 `lark-oapi` 依赖的 `pycryptodome` ARM64 扩展）、`android-tools`（ADB）、`termux-api`。
+- 自动在 `~/.termux/termux.properties` 写入 `allow-external-apps = true`，支持原生 **GravBox Mobile APK**「服务端 / Server」页一键拉起本地节点。
 - 引导安装 CLI Agent 引擎：
   - **推荐 `agy`（Google Antigravity CLI）**：Google 官方提供原生 Android ARM64 Bionic 可执行文件，直接执行 `curl -fsSL https://antigravity.google/cli/install.sh | bash` 即可零容器、零 proot 原生运行。
   - 也支持 `claude`、`codex`、`opencode`、`zcode`、`dsh`。
-- 创建 Python 虚拟环境并安装 `requirements.txt`。
+- 创建 Python 虚拟环境并安装 `requirements.txt`（若 `pypi.org` 较慢或超时，可设置 `PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple` 后重试）。
 - 自动检测 Termux 环境，将 `sandbox_mode` 设为 `"local"`（无需 root、无需 `systemd-run`、无需 `agy-guest` 系统用户，工作区默认位于 `<BASE_DIR>/spaces`）。
-- 生成一键启动脚本 `start_termux.sh`。
+- 生成一键启动脚本 `start_termux.sh`（支持 `--with-pwa` 由 PWA 托管 `bot.py` 或 `--pwa-only` 仅启控制台）。
 
 ### 3. 完成账号授权并启动服务
 
@@ -155,5 +156,6 @@ Android 12 及以上系统默认启用 **虚幻进程杀手（Phantom Process Ki
 ## 常见问题排查
 
 - **找不到 `agy` / `claude` / `opencode` 命令**：确认 `echo "$PATH"` 包含 `$HOME/.local/bin` 与 `$PREFIX/bin`，或执行 `source ~/.bashrc`；GravBox 的 `state.resolve_cli_bin()` 也会自动按配置路径 → `~/.local/bin` → `$PREFIX/bin` → `PATH` 顺序定位二进制。
-- **中文输入乱码或无效**：请安装 F-Droid 版 **Termux:API** 应用并授予必要权限，`android_driver.py` 会自动对非 ASCII 文本走 `termux-clipboard-set` + `KEYCODE_PASTE (279)` 通道。
+- **中文输入乱码或无效 / `termux-battery-status` 无响应**：请安装 GitHub Releases / F-Droid 版 **Termux:API** 应用并授予必要权限；在小米 MIUI / HyperOS、OPPO ColorOS、vivo OriginOS 上，还需在系统应用设置中为 **Termux:API** 开启 **「自启动」** 与 **「无限制电池策略」**，否则后台广播可能被拦截。`android_driver.py` 会自动对非 ASCII 文本走 `termux-clipboard-set` + `KEYCODE_PASTE (279)` 通道。
+- **MIUI / HyperOS 下 `pip install` 构建 `pycryptodome` 慢或超时**：`lark-oapi` 依赖的 `pycryptodome` 会在 ARM64 上通过 `clang` 编译原生 wheel；如直连 `pypi.org` 超时，可运行 `PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple bash scripts/install_termux.sh --skip-pkg --backend skip`。
 - **Linux 生产服务器升级后是否受影响**：完全不受影响。在 Linux root 且存在 `/usr/bin/systemd-run` 的宿主机上，`sandbox_mode: "auto"` 会自动选择 `"systemd"` 内核沙箱，100% 兼容原有部署。

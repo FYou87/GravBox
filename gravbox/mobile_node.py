@@ -300,9 +300,10 @@ def probe_environment() -> dict[str, Any]:
         try:
             proc = subprocess.run(
                 [adb_bin, "devices"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=2.0,
+                timeout=4.0,
                 check=False,
             )
             if proc.returncode == 0:
@@ -343,6 +344,45 @@ def probe_environment() -> dict[str, Any]:
     }
 
 
+def _run_cmd_no_leak(cmd: list[str], timeout: float = 2.0) -> tuple[int, str]:
+    """Run a short-lived CLI wrapper and kill its whole process group on timeout.
+
+    Prevents Termux `/usr/bin/termux-*` shell wrappers from leaking orphaned
+    `libexec/termux-api` child processes when Termux:API is blocked by OEM Doze/Autostart,
+    which would otherwise accumulate toward Android 12+ Phantom Process Killer limits.
+    """
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        stdout, _ = proc.communicate(timeout=timeout)
+        return proc.returncode or 0, stdout or ""
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name == "posix" and hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            pass
+        return -1, ""
+
+
 def collect_device_telemetry() -> dict[str, Any]:
     """Best-effort, non-fatal telemetry collection for status_update payloads."""
     battery: int | None = None
@@ -353,15 +393,9 @@ def collect_device_telemetry() -> dict[str, Any]:
     battery_cmd = shutil.which("termux-battery-status")
     if battery_cmd:
         try:
-            proc = subprocess.run(
-                [battery_cmd],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                info = json.loads(proc.stdout)
+            rc, out = _run_cmd_no_leak([battery_cmd], timeout=2.0)
+            if rc == 0 and out.strip():
+                info = json.loads(out)
                 if isinstance(info, dict):
                     pct = info.get("percentage")
                     if isinstance(pct, (int, float)):
@@ -1882,6 +1916,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="",
         help="GravBox repository/base directory containing bot.py and config.json",
     )
+    parser.add_argument(
+        "--auto-start-server",
+        action="store_true",
+        help="Automatically start local Mode B bot.py under LocalServerManager if config.json exists",
+    )
     return parser
 
 
@@ -1907,6 +1946,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     actual_host, actual_port = httpd.server_address[:2]
     log.info("GravBox Mobile PWA running at http://%s:%s (data=%s)", actual_host, actual_port, data_dir)
+
+    if args.auto_start_server and httpd.node.server_mgr.config_path.is_file():
+        ok_srv, msg_srv, _ = httpd.node.server_mgr.start()
+        if ok_srv:
+            log.info("Auto-started local Mode B server (%s)", msg_srv)
+        else:
+            log.warning("Could not auto-start local Mode B server (%s); configure & start via PWA UI", msg_srv)
 
     stop_once = threading.Event()
 

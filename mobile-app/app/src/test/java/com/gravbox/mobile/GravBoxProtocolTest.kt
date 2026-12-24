@@ -2,6 +2,7 @@ package com.gravbox.mobile
 
 import com.gravbox.mobile.data.AuditEntry
 import com.gravbox.mobile.data.AuditStatus
+import com.gravbox.mobile.data.LocalServerClient
 import com.gravbox.mobile.protocol.AppLauncherMatcher
 import com.gravbox.mobile.protocol.CommandGateResult
 import com.gravbox.mobile.protocol.DevicePermissions
@@ -332,5 +333,143 @@ class GravBoxProtocolTest {
         assertEquals("com.ss.android.ugc.aweme.lite", AppLauncherMatcher.pickBestMatch("极速版", apps)?.packageName)
         assertEquals("com.example.chat", AppLauncherMatcher.pickBestMatch("wechat", apps)?.packageName)
         assertEquals(null, AppLauncherMatcher.pickBestMatch("nonexistent", apps))
+    }
+
+    @Test
+    fun parsesLocalServerStateLogsAndActionJsonSafely() {
+        val runningJson = """
+            {
+              "ok": true,
+              "mode": "server",
+              "connection_status": "disconnected",
+              "device_name": "Android-Termux",
+              "paired": false,
+              "paused": false,
+              "app_version": "1.0.0",
+              "platform": "termux-node",
+              "environment": {
+                "is_termux": true,
+                "termux_api_ready": true,
+                "adb_installed": true,
+                "adb_connected": false,
+                "python_version": "3.12.7"
+              },
+              "server": {
+                "running": true,
+                "pid": 24680,
+                "exit_code": null,
+                "uptime_secs": 315,
+                "config_exists": true,
+                "bot_py_exists": true,
+                "has_app_secret": true
+              },
+              "recent_logs": [
+                "[mobile_node] started bot.py (pid=24680)",
+                "Feishu WS ready"
+              ]
+            }
+        """.trimIndent()
+
+        val state = LocalServerClient.parseStateJson(runningJson)
+        assertTrue(state.reachable)
+        assertEquals("server", state.mode)
+        assertEquals("disconnected", state.connectionStatus)
+        assertEquals("Android-Termux", state.deviceName)
+        assertEquals("termux-node", state.platform)
+        assertTrue(state.server.running)
+        assertEquals(24680, state.server.pid)
+        assertEquals(null, state.server.exitCode)
+        assertEquals(315L, state.server.uptimeSecs)
+        assertTrue(state.server.configExists)
+        assertTrue(state.server.botPyExists)
+        assertTrue(state.server.hasAppSecret)
+        assertTrue(state.environment.isTermux)
+        assertTrue(state.environment.termuxApiReady)
+        assertEquals("3.12.7", state.environment.pythonVersion)
+        assertEquals(listOf("[mobile_node] started bot.py (pid=24680)", "Feishu WS ready"), state.recentLogs)
+
+        val stoppedJson = """
+            {
+              "ok": true,
+              "mode": "dual",
+              "server": {
+                "running": false,
+                "pid": null,
+                "exit_code": 0,
+                "uptime_secs": null,
+                "config_exists": false,
+                "bot_py_exists": true,
+                "has_app_secret": false
+              }
+            }
+        """.trimIndent()
+        val stopped = LocalServerClient.parseStateJson(stoppedJson)
+        assertTrue(stopped.reachable)
+        assertEquals("dual", stopped.mode)
+        assertFalse(stopped.server.running)
+        assertEquals(null, stopped.server.pid)
+        assertEquals(0, stopped.server.exitCode)
+        assertEquals(null, stopped.server.uptimeSecs)
+        assertFalse(stopped.server.configExists)
+
+        val errState = LocalServerClient.parseStateJson("""{"ok":false,"error":"node_busy"}""")
+        assertFalse(errState.reachable)
+        assertEquals("node_busy", errState.error)
+
+        val invalidState = LocalServerClient.parseStateJson("not valid json")
+        assertFalse(invalidState.reachable)
+        assertEquals("invalid_json", invalidState.error)
+
+        val logsRes = LocalServerClient.parseLogsJson(
+            """{"ok":true,"running":true,"pid":4321,"logs":["line-1","line-2"]}""",
+        )
+        assertTrue(logsRes.ok)
+        assertTrue(logsRes.running)
+        assertEquals(4321, logsRes.pid)
+        assertEquals(listOf("line-1", "line-2"), logsRes.logs)
+
+        val startRes = LocalServerClient.parseActionJson(
+            """{"ok":true,"message":"started","server":{"running":true,"pid":9999}}""",
+            httpOk = true,
+        )
+        assertTrue(startRes.ok)
+        assertEquals("started", startRes.message)
+        assertEquals(9999, startRes.server?.pid)
+
+        val failRes = LocalServerClient.parseActionJson(
+            """{"ok":false,"message":"config_json_not_found","server":{"running":false,"pid":null}}""",
+            httpOk = false,
+        )
+        assertFalse(failRes.ok)
+        assertEquals("config_json_not_found", failRes.message)
+        assertFalse(failRes.server?.running ?: true)
+    }
+
+    @Test
+    fun localConsoleUrlGuardAllowsOnlyLoopback8765() {
+        // Allowed exact loopback 127.0.0.1:8765 URLs
+        assertTrue(LocalServerClient.isAllowedLocalConsoleUrl("http://127.0.0.1:8765"))
+        assertTrue(LocalServerClient.isAllowedLocalConsoleUrl("http://127.0.0.1:8765/"))
+        assertTrue(LocalServerClient.isAllowedLocalConsoleUrl("http://127.0.0.1:8765/index.html"))
+        assertTrue(LocalServerClient.isAllowedLocalConsoleUrl("http://127.0.0.1:8765/api/state?refresh=1"))
+        assertTrue(LocalServerClient.isAllowedLocalConsoleUrl("http://127.0.0.1:8765/#server"))
+
+        // Rejected external, wrong-port, wrong-scheme, spoofed-userinfo, and dangerous URLs
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl(null))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl(""))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("   "))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("https://127.0.0.1:8765/"))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("http://127.0.0.1:8766/"))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("http://127.0.0.1/"))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("http://localhost:8765/"))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("http://example.com/"))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("https://evil.example.com/127.0.0.1:8765"))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("http://127.0.0.1:8765@evil.example.com/"))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("http://user@127.0.0.1:8765/"))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("http://127.0.0.1.evil.example.com:8765/"))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("javascript:alert(1)"))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("file:///etc/passwd"))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("data:text/html,<h1>x</h1>"))
+        assertFalse(LocalServerClient.isAllowedLocalConsoleUrl("http://127.0.0.1:8765/path with spaces"))
     }
 }
