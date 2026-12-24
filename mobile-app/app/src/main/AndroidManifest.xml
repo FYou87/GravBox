@@ -22,6 +22,22 @@
         android:name="android.hardware.location.gps"
         android:required="false" />
 
+    <!-- Android 11+ package visibility: allow resolving launchable apps & browsers for remote `open` -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="http" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
+
     <application
         android:name=".GravBoxApp"
         android:allowBackup="false"

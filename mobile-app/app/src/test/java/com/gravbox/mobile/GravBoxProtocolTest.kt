@@ -2,9 +2,11 @@ package com.gravbox.mobile
 
 import com.gravbox.mobile.data.AuditEntry
 import com.gravbox.mobile.data.AuditStatus
+import com.gravbox.mobile.protocol.AppLauncherMatcher
 import com.gravbox.mobile.protocol.CommandGateResult
 import com.gravbox.mobile.protocol.DevicePermissions
 import com.gravbox.mobile.protocol.GravBoxProtocol
+import com.gravbox.mobile.protocol.LaunchableAppInfo
 import com.gravbox.mobile.protocol.ServerMessage
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -308,5 +310,27 @@ class GravBoxProtocolTest {
         val line = original.toJsonLine()
         val restored = AuditEntry.fromJsonLine(line)
         assertEquals(original, restored)
+    }
+
+    @Test
+    fun appLauncherMatcherResolvesUrlsPackagesAndLocalizedLabels() {
+        assertTrue(AppLauncherMatcher.isUrlTarget("https://example.com"))
+        assertTrue(AppLauncherMatcher.isUrlTarget("www.example.com"))
+        assertEquals("https://www.example.com", AppLauncherMatcher.normalizeUrl("www.example.com"))
+        assertTrue(AppLauncherMatcher.looksLikePackageName("com.ss.android.ugc.aweme"))
+        assertFalse(AppLauncherMatcher.looksLikePackageName("抖音"))
+
+        val apps = listOf(
+            LaunchableAppInfo("com.ss.android.ugc.aweme.lite", ".Main", "抖音极速版"),
+            LaunchableAppInfo("com.ss.android.ugc.aweme", ".Splash", "抖音"),
+            LaunchableAppInfo("com.tencent.mm", ".LauncherUI", "微信"),
+            LaunchableAppInfo("com.example.chat", ".Main", "WeChat Helper"),
+        )
+        assertEquals("com.ss.android.ugc.aweme", AppLauncherMatcher.pickBestMatch("抖音", apps)?.packageName)
+        assertEquals("com.tencent.mm", AppLauncherMatcher.pickBestMatch("微信", apps)?.packageName)
+        assertEquals("com.ss.android.ugc.aweme", AppLauncherMatcher.pickBestMatch("com.ss.android.ugc.aweme", apps)?.packageName)
+        assertEquals("com.ss.android.ugc.aweme.lite", AppLauncherMatcher.pickBestMatch("极速版", apps)?.packageName)
+        assertEquals("com.example.chat", AppLauncherMatcher.pickBestMatch("wechat", apps)?.packageName)
+        assertEquals(null, AppLauncherMatcher.pickBestMatch("nonexistent", apps))
     }
 }

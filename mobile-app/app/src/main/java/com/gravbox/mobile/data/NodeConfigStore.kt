@@ -7,6 +7,7 @@ import com.gravbox.mobile.protocol.DevicePermissions
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.Locale
 
 data class NodeConfig(
     val serverWsUrl: String = "",
@@ -16,11 +17,24 @@ data class NodeConfig(
     val deviceLabel: String = "",
     val paused: Boolean = false,
     val permissions: DevicePermissions = DevicePermissions.DEFAULT,
+    val language: String = defaultLanguage(),
 ) {
     val isPaired: Boolean
         get() = deviceId.isNotBlank() && deviceToken.isNotBlank() && serverWsUrl.isNotBlank()
 
     companion object {
+        const val LANG_ZH = "zh"
+        const val LANG_EN = "en"
+
+        fun defaultLanguage(): String =
+            if (Locale.getDefault().language.equals("zh", ignoreCase = true)) LANG_ZH else LANG_EN
+
+        fun normalizeLanguage(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            LANG_ZH -> LANG_ZH
+            LANG_EN -> LANG_EN
+            else -> defaultLanguage()
+        }
+
         fun defaultDeviceName(): String {
             val brand = Build.BRAND?.trim().orEmpty()
             val model = Build.MODEL?.trim().orEmpty()
@@ -56,6 +70,10 @@ class NodeConfigStore(context: Context) {
 
     @Synchronized
     fun setPaused(paused: Boolean): NodeConfig = update { it.copy(paused = paused) }
+
+    @Synchronized
+    fun setLanguage(language: String): NodeConfig =
+        update { it.copy(language = NodeConfig.normalizeLanguage(language)) }
 
     @Synchronized
     fun setPermission(key: String, enabled: Boolean): NodeConfig =
@@ -105,6 +123,7 @@ class NodeConfigStore(context: Context) {
                 camera = prefs.getBoolean(KEY_PERM_CAMERA, false),
                 location = prefs.getBoolean(KEY_PERM_LOCATION, false),
             ),
+            language = NodeConfig.normalizeLanguage(prefs.getString(KEY_LANGUAGE, null)),
         )
     }
 
@@ -122,6 +141,7 @@ class NodeConfigStore(context: Context) {
             .putBoolean(KEY_PERM_SMS, cfg.permissions.sms)
             .putBoolean(KEY_PERM_CAMERA, cfg.permissions.camera)
             .putBoolean(KEY_PERM_LOCATION, cfg.permissions.location)
+            .putString(KEY_LANGUAGE, cfg.language)
             .apply()
     }
 
@@ -139,5 +159,6 @@ class NodeConfigStore(context: Context) {
         private const val KEY_PERM_SMS = "perm_sms"
         private const val KEY_PERM_CAMERA = "perm_camera"
         private const val KEY_PERM_LOCATION = "perm_location"
+        private const val KEY_LANGUAGE = "ui_language"
     }
 }

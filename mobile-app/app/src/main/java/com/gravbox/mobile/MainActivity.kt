@@ -44,10 +44,12 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -67,9 +69,11 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -99,6 +103,8 @@ import com.gravbox.mobile.service.GravBoxNotificationService
 import com.gravbox.mobile.service.NodeRuntimeStatus
 import com.gravbox.mobile.ui.GravBoxColors
 import com.gravbox.mobile.ui.GravBoxTheme
+import com.gravbox.mobile.ui.LocalTr
+import com.gravbox.mobile.ui.Tr
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -117,11 +123,18 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class MainTab(val label: String, val icon: ImageVector) {
-    DASHBOARD("Dashboard", Icons.Rounded.Dashboard),
-    PERMISSIONS("Permissions", Icons.Rounded.Security),
-    AUDIT("Audit Log", Icons.Rounded.History),
-    SETTINGS("Settings", Icons.Rounded.Settings),
+private enum class MainTab(val icon: ImageVector) {
+    DASHBOARD(Icons.Rounded.Dashboard),
+    PERMISSIONS(Icons.Rounded.Security),
+    AUDIT(Icons.Rounded.History),
+    SETTINGS(Icons.Rounded.Settings),
+}
+
+private fun MainTab.label(tr: Tr): String = when (this) {
+    MainTab.DASHBOARD -> tr.t("Dashboard", "仪表盘")
+    MainTab.PERMISSIONS -> tr.t("Permissions", "权限控制")
+    MainTab.AUDIT -> tr.t("Audit Log", "操作审计")
+    MainTab.SETTINGS -> tr.t("Settings", "设置")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -135,100 +148,128 @@ private fun GravBoxMainScreen() {
     val accEnabled by GravBoxAccessibilityService.isConnectedFlow.collectAsStateWithLifecycle()
     val notifEnabled by GravBoxNotificationService.isConnectedFlow.collectAsStateWithLifecycle()
 
+    val tr = remember(config.language) { Tr(zh = config.language == NodeConfig.LANG_ZH) }
+    val setLanguage: (String) -> Unit = { lang -> app.configStore.setLanguage(lang) }
+
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
     val tabs = MainTab.entries
 
-    Scaffold(
-        containerColor = GravBoxColors.Background,
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "GravBox Mobile",
-                            fontWeight = FontWeight.Bold,
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        StatusPill(
-                            paused = config.paused,
-                            connectionState = runtime.connectionState,
+    CompositionLocalProvider(LocalTr provides tr) {
+        Scaffold(
+            containerColor = GravBoxColors.Background,
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "GravBox",
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            StatusPill(
+                                paused = config.paused,
+                                connectionState = runtime.connectionState,
+                            )
+                        }
+                    },
+                    actions = {
+                        TextButton(
+                            onClick = {
+                                setLanguage(if (tr.zh) NodeConfig.LANG_EN else NodeConfig.LANG_ZH)
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Translate,
+                                contentDescription = tr.t("Switch language", "切换语言"),
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (tr.zh) "EN" else "中文",
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = GravBoxColors.Surface,
+                        titleContentColor = GravBoxColors.TextPrimary,
+                        actionIconContentColor = GravBoxColors.Primary,
+                    ),
+                )
+            },
+            bottomBar = {
+                NavigationBar(containerColor = GravBoxColors.Surface) {
+                    tabs.forEachIndexed { index, tab ->
+                        val label = tab.label(tr)
+                        NavigationBarItem(
+                            selected = selectedTabIndex == index,
+                            onClick = { selectedTabIndex = index },
+                            icon = { Icon(tab.icon, contentDescription = label) },
+                            label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         )
                     }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = GravBoxColors.Surface,
-                    titleContentColor = GravBoxColors.TextPrimary,
-                ),
-            )
-        },
-        bottomBar = {
-            NavigationBar(containerColor = GravBoxColors.Surface) {
-                tabs.forEachIndexed { index, tab ->
-                    NavigationBarItem(
-                        selected = selectedTabIndex == index,
-                        onClick = { selectedTabIndex = index },
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                }
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                when (tabs[selectedTabIndex]) {
+                    MainTab.DASHBOARD -> DashboardTab(
+                        context = context,
+                        config = config,
+                        runtime = runtime,
+                        accEnabled = accEnabled,
+                        notifEnabled = notifEnabled,
+                        onTogglePause = { nextPaused ->
+                            app.configStore.setPaused(nextPaused)
+                            app.auditStore.record(
+                                action = if (nextPaused) "emergency_stop" else "resume_control",
+                                summary = "toggled from dashboard",
+                                status = AuditStatus.INFO,
+                                code = 200,
+                            )
+                            GravBoxNodeService.pushStatusUpdate(context)
+                        },
+                    )
+
+                    MainTab.PERMISSIONS -> PermissionsTab(
+                        context = context,
+                        config = config,
+                        onTogglePermission = { key, enabled ->
+                            app.configStore.setPermission(key, enabled)
+                            app.auditStore.record(
+                                action = "permission_change",
+                                summary = "$key=$enabled",
+                                status = AuditStatus.INFO,
+                                code = 200,
+                            )
+                            GravBoxNodeService.pushStatusUpdate(context)
+                        },
+                    )
+
+                    MainTab.AUDIT -> AuditTab(
+                        entries = auditEntries,
+                        onClear = { app.auditStore.clear() },
+                    )
+
+                    MainTab.SETTINGS -> SettingsTab(
+                        context = context,
+                        config = config,
+                        runtime = runtime,
+                        accEnabled = accEnabled,
+                        notifEnabled = notifEnabled,
+                        onUpdateDeviceName = { newName ->
+                            app.configStore.update {
+                                it.copy(deviceName = newName.ifBlank { NodeConfig.defaultDeviceName() })
+                            }
+                        },
+                        onSetLanguage = setLanguage,
                     )
                 }
-            }
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            when (tabs[selectedTabIndex]) {
-                MainTab.DASHBOARD -> DashboardTab(
-                    context = context,
-                    config = config,
-                    runtime = runtime,
-                    accEnabled = accEnabled,
-                    notifEnabled = notifEnabled,
-                    onTogglePause = { nextPaused ->
-                        app.configStore.setPaused(nextPaused)
-                        app.auditStore.record(
-                            action = if (nextPaused) "emergency_stop" else "resume_control",
-                            summary = "toggled from dashboard",
-                            status = AuditStatus.INFO,
-                            code = 200,
-                        )
-                        GravBoxNodeService.pushStatusUpdate(context)
-                    },
-                )
-
-                MainTab.PERMISSIONS -> PermissionsTab(
-                    context = context,
-                    config = config,
-                    onTogglePermission = { key, enabled ->
-                        app.configStore.setPermission(key, enabled)
-                        app.auditStore.record(
-                            action = "permission_change",
-                            summary = "$key=$enabled",
-                            status = AuditStatus.INFO,
-                            code = 200,
-                        )
-                        GravBoxNodeService.pushStatusUpdate(context)
-                    },
-                )
-
-                MainTab.AUDIT -> AuditTab(
-                    entries = auditEntries,
-                    onClear = { app.auditStore.clear() },
-                )
-
-                MainTab.SETTINGS -> SettingsTab(
-                    context = context,
-                    config = config,
-                    runtime = runtime,
-                    accEnabled = accEnabled,
-                    notifEnabled = notifEnabled,
-                    onUpdateDeviceName = { newName ->
-                        app.configStore.update { it.copy(deviceName = newName.ifBlank { NodeConfig.defaultDeviceName() }) }
-                    },
-                )
             }
         }
     }
@@ -236,17 +277,18 @@ private fun GravBoxMainScreen() {
 
 @Composable
 private fun StatusPill(paused: Boolean, connectionState: ConnectionState) {
+    val tr = LocalTr.current
     val (label, bgColor, fgColor) = when {
-        paused -> Triple("PAUSED", GravBoxColors.Danger.copy(alpha = 0.22f), GravBoxColors.Danger)
+        paused -> Triple(tr.t("PAUSED", "已急停"), GravBoxColors.Danger.copy(alpha = 0.22f), GravBoxColors.Danger)
         connectionState == ConnectionState.CONNECTED ->
-            Triple("ONLINE", GravBoxColors.Success.copy(alpha = 0.22f), GravBoxColors.Success)
+            Triple(tr.t("ONLINE", "在线"), GravBoxColors.Success.copy(alpha = 0.22f), GravBoxColors.Success)
         connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.PAIRING ->
-            Triple("SYNCING", GravBoxColors.Warning.copy(alpha = 0.22f), GravBoxColors.Warning)
+            Triple(tr.t("SYNCING", "连接中"), GravBoxColors.Warning.copy(alpha = 0.22f), GravBoxColors.Warning)
         connectionState == ConnectionState.REVOKED ->
-            Triple("REVOKED", GravBoxColors.Danger.copy(alpha = 0.22f), GravBoxColors.Danger)
+            Triple(tr.t("REVOKED", "已吊销"), GravBoxColors.Danger.copy(alpha = 0.22f), GravBoxColors.Danger)
         connectionState == ConnectionState.ERROR ->
-            Triple("ERROR", GravBoxColors.Warning.copy(alpha = 0.22f), GravBoxColors.Warning)
-        else -> Triple("OFFLINE", GravBoxColors.SurfaceVariant, GravBoxColors.TextSecondary)
+            Triple(tr.t("ERROR", "异常"), GravBoxColors.Warning.copy(alpha = 0.22f), GravBoxColors.Warning)
+        else -> Triple(tr.t("OFFLINE", "离线"), GravBoxColors.SurfaceVariant, GravBoxColors.TextSecondary)
     }
 
     Surface(
@@ -283,6 +325,7 @@ private fun DashboardTab(
     notifEnabled: Boolean,
     onTogglePause: (Boolean) -> Unit,
 ) {
+    val tr = LocalTr.current
     var serverUrlInput by rememberSaveable(config.serverWsUrl) {
         mutableStateOf(config.serverWsUrl.ifBlank { "wss://" })
     }
@@ -326,29 +369,31 @@ private fun DashboardTab(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (config.paused) "Emergency Stop Active" else "Peripheral Control Armed",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = if (config.paused) GravBoxColors.Danger else GravBoxColors.TextPrimary,
+                Text(
+                    text = if (config.paused) {
+                        tr.t("Emergency Stop Active", "急停已生效")
+                    } else {
+                        tr.t("Peripheral Control Armed", "远程控制已就绪")
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = if (config.paused) GravBoxColors.Danger else GravBoxColors.TextPrimary,
+                )
+                Text(
+                    text = if (config.paused) {
+                        tr.t(
+                            "All remote commands are immediately rejected with 403 paused_by_device.",
+                            "所有远程指令都会被立即拒绝（403 paused_by_device）。",
                         )
-                        Text(
-                            text = if (config.paused) {
-                                "All remote commands are immediately rejected with 403 paused_by_device."
-                            } else {
-                                "Tap below at any time to instantly block all remote commands."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = GravBoxColors.TextSecondary,
+                    } else {
+                        tr.t(
+                            "Tap below at any time to instantly block all remote commands.",
+                            "随时点击下方按钮，立即拦截所有远程指令。",
                         )
-                    }
-                }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = GravBoxColors.TextSecondary,
+                )
 
                 Button(
                     onClick = { onTogglePause(!config.paused) },
@@ -368,7 +413,11 @@ private fun DashboardTab(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = if (config.paused) "RESUME REMOTE CONTROL" else "EMERGENCY STOP",
+                        text = if (config.paused) {
+                            tr.t("RESUME REMOTE CONTROL", "恢复远程控制")
+                        } else {
+                            tr.t("EMERGENCY STOP", "一键急停")
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.ExtraBold,
                     )
@@ -376,7 +425,7 @@ private fun DashboardTab(
             }
         }
 
-        // System Permissions Quick Jumps Card
+        // System Bridges Card
         Card(
             colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
             border = BorderStroke(1.dp, GravBoxColors.Outline),
@@ -387,7 +436,7 @@ private fun DashboardTab(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = "Android System Bridges",
+                    text = tr.t("Android System Bridges", "安卓系统授权"),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = GravBoxColors.TextPrimary,
@@ -395,10 +444,13 @@ private fun DashboardTab(
 
                 SystemBridgeRow(
                     icon = Icons.Rounded.AccessibilityNew,
-                    title = "Accessibility Service",
-                    subtitle = "Required for screen view, UI tree, tap, swipe, and text input",
+                    title = tr.t("Accessibility Service", "无障碍服务"),
+                    subtitle = tr.t(
+                        "Required for screen view, UI tree, tap, swipe, and text input",
+                        "用于截屏、读取界面结构、点击、滑动与文字输入",
+                    ),
                     enabled = accEnabled,
-                    buttonText = "Open Settings",
+                    buttonText = tr.t("Open", "去开启"),
                     onClick = { openSystemSettings(context, Settings.ACTION_ACCESSIBILITY_SETTINGS) },
                 )
 
@@ -406,21 +458,42 @@ private fun DashboardTab(
 
                 SystemBridgeRow(
                     icon = Icons.Rounded.Notifications,
-                    title = "Notification Listener",
-                    subtitle = "Required for reading recent notifications (ring buffer of 50)",
+                    title = tr.t("Notification Listener", "通知读取"),
+                    subtitle = tr.t(
+                        "Required for reading recent notifications (ring buffer of 50)",
+                        "用于读取最近通知（内存最多保留 50 条）",
+                    ),
                     enabled = notifEnabled,
-                    buttonText = "Open Settings",
+                    buttonText = tr.t("Open", "去开启"),
                     onClick = { openSystemSettings(context, Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
+                )
+
+                HorizontalDivider(color = GravBoxColors.Outline)
+
+                SystemBridgeRow(
+                    icon = Icons.Rounded.PhoneAndroid,
+                    title = tr.t("Background Pop-ups (Xiaomi/OPPO/vivo)", "后台弹出界面（小米/OPPO/vivo）"),
+                    subtitle = tr.t(
+                        "On MIUI/HyperOS, ColorOS and OriginOS, allow 'Display pop-up windows while running in the background' so remote open() can launch apps from the home screen.",
+                        "在 MIUI/HyperOS、ColorOS、OriginOS 上请开启「后台弹出界面」权限，远程 open() 才能从桌面直接拉起应用。",
+                    ),
+                    enabled = false,
+                    showStatus = false,
+                    buttonText = tr.t("App Info", "去设置"),
+                    onClick = { openOemPopupPermissionSettings(context) },
                 )
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !postNotifGranted) {
                     HorizontalDivider(color = GravBoxColors.Outline)
                     SystemBridgeRow(
                         icon = Icons.Rounded.Info,
-                        title = "Status Notification Permission",
-                        subtitle = "Allows persistent Quick Pause notification on Android 13+",
+                        title = tr.t("Status Notification Permission", "状态通知权限"),
+                        subtitle = tr.t(
+                            "Allows persistent Quick Pause notification on Android 13+",
+                            "Android 13+ 需授权才能显示常驻「一键暂停」通知",
+                        ),
                         enabled = false,
-                        buttonText = "Grant",
+                        buttonText = tr.t("Grant", "授权"),
                         onClick = {
                             postNotifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         },
@@ -440,7 +513,11 @@ private fun DashboardTab(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = if (config.isPaired) "Gateway Connection" else "Pair with GravBox Gateway",
+                    text = if (config.isPaired) {
+                        tr.t("Gateway Connection", "网关连接")
+                    } else {
+                        tr.t("Pair with GravBox Gateway", "配对 GravBox 网关")
+                    },
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = GravBoxColors.TextPrimary,
@@ -474,13 +551,13 @@ private fun DashboardTab(
                 }
 
                 if (config.isPaired) {
-                    KeyValueLine("Gateway", config.serverWsUrl)
-                    KeyValueLine("Device ID", config.deviceId)
+                    KeyValueLine(tr.t("Gateway", "网关地址"), config.serverWsUrl)
+                    KeyValueLine(tr.t("Device ID", "设备 ID"), config.deviceId)
                     if (config.deviceLabel.isNotBlank()) {
-                        KeyValueLine("Label", config.deviceLabel)
+                        KeyValueLine(tr.t("Label", "标签"), config.deviceLabel)
                     }
-                    KeyValueLine("Device Name", config.deviceName)
-                    KeyValueLine("Auth Token", "Stored privately (redacted)")
+                    KeyValueLine(tr.t("Device Name", "设备名称"), config.deviceName)
+                    KeyValueLine(tr.t("Auth Token", "认证令牌"), tr.t("Stored privately (redacted)", "已私密保存（不显示）"))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -505,7 +582,9 @@ private fun DashboardTab(
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (isConnectedOrBusy) "Disconnect" else "Connect")
+                            Text(
+                                if (isConnectedOrBusy) tr.t("Disconnect", "断开") else tr.t("Connect", "连接"),
+                            )
                         }
 
                         OutlinedButton(
@@ -515,12 +594,15 @@ private fun DashboardTab(
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = GravBoxColors.Danger),
                             border = BorderStroke(1.dp, GravBoxColors.Danger.copy(alpha = 0.6f)),
                         ) {
-                            Text("Unpair")
+                            Text(tr.t("Unpair", "解除配对"))
                         }
                     }
                 } else {
                     Text(
-                        text = "Run /phone pair in Feishu to generate a 5-minute pair code (GB-XXXX-XXXX).",
+                        text = tr.t(
+                            "Run /phone pair in Feishu to generate a 5-minute pair code (GB-XXXX-XXXX).",
+                            "在飞书中发送 /phone pair 生成 5 分钟有效的配对码（GB-XXXX-XXXX）。",
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = GravBoxColors.TextSecondary,
                     )
@@ -528,7 +610,7 @@ private fun DashboardTab(
                     OutlinedTextField(
                         value = serverUrlInput,
                         onValueChange = { serverUrlInput = it },
-                        label = { Text("Gateway WebSocket URL") },
+                        label = { Text(tr.t("Gateway WebSocket URL", "网关 WebSocket 地址")) },
                         placeholder = { Text("wss://your-gateway.example/ws") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
@@ -536,7 +618,10 @@ private fun DashboardTab(
 
                     if (GravBoxProtocol.isCleartextNonLocal(serverUrlInput)) {
                         Text(
-                            text = "Warning: ws:// is unencrypted. Use wss:// over TLS outside localhost/VPN.",
+                            text = tr.t(
+                                "Warning: ws:// is unencrypted. Use wss:// over TLS outside localhost/VPN.",
+                                "警告：ws:// 未加密。非本机/VPN 环境请使用 TLS 加密的 wss://。",
+                            ),
                             style = MaterialTheme.typography.labelSmall,
                             color = GravBoxColors.Warning,
                         )
@@ -545,7 +630,7 @@ private fun DashboardTab(
                     OutlinedTextField(
                         value = pairCodeInput,
                         onValueChange = { pairCodeInput = it.uppercase(Locale.US) },
-                        label = { Text("Pair Code") },
+                        label = { Text(tr.t("Pair Code", "配对码")) },
                         placeholder = { Text("GB-XXXX-XXXX") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
@@ -554,7 +639,7 @@ private fun DashboardTab(
                     OutlinedTextField(
                         value = deviceNameInput,
                         onValueChange = { deviceNameInput = it },
-                        label = { Text("Device Name") },
+                        label = { Text(tr.t("Device Name", "设备名称")) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -579,9 +664,9 @@ private fun DashboardTab(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = if (runtime.connectionState == ConnectionState.PAIRING) {
-                                "Pairing..."
+                                tr.t("Pairing...", "配对中…")
                             } else {
-                                "Pair & Connect"
+                                tr.t("Pair & Connect", "配对并连接")
                             },
                             fontWeight = FontWeight.Bold,
                         )
@@ -600,7 +685,13 @@ private fun SystemBridgeRow(
     enabled: Boolean,
     buttonText: String,
     onClick: () -> Unit,
+    showStatus: Boolean = true,
 ) {
+    val accent = when {
+        !showStatus -> GravBoxColors.Primary
+        enabled -> GravBoxColors.Success
+        else -> GravBoxColors.Warning
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -609,7 +700,7 @@ private fun SystemBridgeRow(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = if (enabled) GravBoxColors.Success else GravBoxColors.Warning,
+            tint = accent,
             modifier = Modifier.size(24.dp),
         )
         Column(modifier = Modifier.weight(1f)) {
@@ -620,13 +711,15 @@ private fun SystemBridgeRow(
                     fontWeight = FontWeight.SemiBold,
                     color = GravBoxColors.TextPrimary,
                 )
-                Spacer(modifier = Modifier.width(6.dp))
-                Icon(
-                    imageVector = if (enabled) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
-                    contentDescription = null,
-                    tint = if (enabled) GravBoxColors.Success else GravBoxColors.Warning,
-                    modifier = Modifier.size(14.dp),
-                )
+                if (showStatus) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(
+                        imageVector = if (enabled) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
             }
             Text(
                 text = subtitle,
@@ -649,6 +742,7 @@ private fun PermissionsTab(
     config: NodeConfig,
     onTogglePermission: (String, Boolean) -> Unit,
 ) {
+    val tr = LocalTr.current
     var smsRuntimeGranted by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) ==
@@ -686,61 +780,90 @@ private fun PermissionsTab(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            text = "Granular Capability Controls",
+            text = tr.t("Granular Capability Controls", "精细化权限控制"),
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold,
             color = GravBoxColors.TextPrimary,
         )
         Text(
-            text = "Every remote command is verified locally on this device before execution. Disabling a toggle blocks those commands with 403 immediately.",
+            text = tr.t(
+                "Every remote command is verified locally on this device before execution. Disabling a toggle blocks those commands with 403 immediately.",
+                "每条远程指令执行前都会在本机校验。关闭某项开关后，对应指令会被立即以 403 拦截。",
+            ),
             style = MaterialTheme.typography.bodySmall,
             color = GravBoxColors.TextSecondary,
         )
 
         PermissionCard(
-            title = "Screen View (screen)",
-            description = "Allows screenshots (shot, Android 11+) and UI hierarchy inspection (ui). Sensitive password/payment screens automatically attach warnings.",
+            title = tr.t("Screen View (screen)", "屏幕查看（screen）"),
+            description = tr.t(
+                "Allows screenshots (shot, Android 11+) and UI hierarchy inspection (ui). Sensitive password/payment screens automatically attach warnings.",
+                "允许截屏（shot，需 Android 11+）与读取界面结构（ui）。遇到密码/支付等敏感页面会自动附带告警。",
+            ),
             checked = perms.screen,
             onCheckedChange = { onTogglePermission("screen", it) },
         )
 
         PermissionCard(
-            title = "Touch & Input (input)",
-            description = "Allows tap, swipe, Unicode/Chinese text typing, navigation keys, opening apps/URLs, and setting clipboard.",
+            title = tr.t("Touch & Input (input)", "模拟点击与输入（input）"),
+            description = tr.t(
+                "Allows tap, swipe, Unicode/Chinese text typing, navigation keys, opening apps/URLs, and setting clipboard.",
+                "允许点击、滑动、中文/Unicode 文字输入、导航按键、打开应用/网址以及写入剪贴板。",
+            ),
             checked = perms.input,
             onCheckedChange = { onTogglePermission("input", it) },
         )
 
         PermissionCard(
-            title = "Notifications & Clipboard Read (notify)",
-            description = "Allows reading the in-memory ring buffer of recent notifications (max 50) and reading clipboard text.",
+            title = tr.t("Notifications & Clipboard Read (notify)", "通知与剪贴板读取（notify）"),
+            description = tr.t(
+                "Allows reading the in-memory ring buffer of recent notifications (max 50) and reading clipboard text.",
+                "允许读取内存中最近的通知（最多 50 条）以及剪贴板文字。",
+            ),
             checked = perms.notify,
             onCheckedChange = { onTogglePermission("notify", it) },
         )
 
         PermissionCard(
-            title = "SMS Inbox (sms)",
-            description = "High sensitivity: disabled by default. Allows reading recent SMS inbox entries only if both this toggle and Android READ_SMS permission are enabled.",
+            title = tr.t("SMS Inbox (sms)", "短信读取（sms）"),
+            description = tr.t(
+                "High sensitivity: disabled by default. Allows reading recent SMS inbox entries only if both this toggle and Android READ_SMS permission are enabled.",
+                "高敏感权限，默认关闭。仅当本开关与安卓 READ_SMS 运行时权限同时开启时，才允许读取最近短信。",
+            ),
             checked = perms.sms,
             highSensitivity = true,
             onCheckedChange = { onTogglePermission("sms", it) },
-            extraActionLabel = if (perms.sms && !smsRuntimeGranted) "Grant READ_SMS Permission" else null,
+            extraActionLabel = if (perms.sms && !smsRuntimeGranted) {
+                tr.t("Grant READ_SMS Permission", "授予短信读取权限")
+            } else {
+                null
+            },
             onExtraAction = { smsPermissionLauncher.launch(Manifest.permission.READ_SMS) },
         )
 
         PermissionCard(
-            title = "Camera (camera)",
-            description = "Disabled by default. Background headless photo capture is unsupported in this peripheral service and returns 501 safely.",
+            title = tr.t("Camera (camera)", "相机拍照（camera）"),
+            description = tr.t(
+                "Disabled by default. Background headless photo capture is unsupported in this peripheral service and returns 501 safely.",
+                "默认关闭。后台服务暂不支持无界面拍照，会安全返回 501。",
+            ),
             checked = perms.camera,
             onCheckedChange = { onTogglePermission("camera", it) },
         )
 
         PermissionCard(
-            title = "Location (location)",
-            description = "Disabled by default. Returns last known device coordinates only when both this toggle and Android Location permission are granted.",
+            title = tr.t("Location (location)", "GPS 定位（location）"),
+            description = tr.t(
+                "Disabled by default. Returns cached coordinates, or actively requests one fresh fix (Android 11+), only when both this toggle and Android Location permission are granted.",
+                "默认关闭。仅当本开关与安卓定位权限同时开启时，返回缓存坐标或主动获取一次最新定位（Android 11+）。",
+            ),
             checked = perms.location,
             onCheckedChange = { onTogglePermission("location", it) },
-            extraActionLabel = if (perms.location && !locRuntimeGranted) "Grant Location Permission" else null,
+            extraActionLabel = if (perms.location && !locRuntimeGranted) {
+                tr.t("Grant Location Permission", "授予定位权限")
+            } else {
+                null
+            },
             onExtraAction = { locPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION) },
         )
     }
@@ -756,6 +879,7 @@ private fun PermissionCard(
     extraActionLabel: String? = null,
     onExtraAction: (() -> Unit)? = null,
 ) {
+    val tr = LocalTr.current
     Card(
         colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
         border = BorderStroke(
@@ -773,7 +897,11 @@ private fun PermissionCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 10.dp),
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = title,
@@ -788,7 +916,7 @@ private fun PermissionCard(
                                 shape = RoundedCornerShape(6.dp),
                             ) {
                                 Text(
-                                    text = "SENSITIVE",
+                                    text = tr.t("SENSITIVE", "高敏"),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = GravBoxColors.Danger,
                                     fontWeight = FontWeight.Bold,
@@ -827,6 +955,7 @@ private fun AuditTab(
     entries: List<AuditEntry>,
     onClear: () -> Unit,
 ) {
+    val tr = LocalTr.current
     val formatter = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -839,13 +968,16 @@ private fun AuditTab(
         ) {
             Column {
                 Text(
-                    text = "Live Audit Log",
+                    text = tr.t("Live Audit Log", "实时操作审计"),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = GravBoxColors.TextPrimary,
                 )
                 Text(
-                    text = "${entries.size} entries (ring cap 500)",
+                    text = tr.t(
+                        "${entries.size} entries (ring cap 500)",
+                        "共 ${entries.size} 条（最多保留 500 条）",
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = GravBoxColors.TextSecondary,
                 )
@@ -853,7 +985,7 @@ private fun AuditTab(
             IconButton(onClick = onClear, enabled = entries.isNotEmpty()) {
                 Icon(
                     Icons.Rounded.DeleteOutline,
-                    contentDescription = "Clear audit log",
+                    contentDescription = tr.t("Clear audit log", "清空审计日志"),
                     tint = if (entries.isNotEmpty()) GravBoxColors.Danger else GravBoxColors.TextSecondary,
                 )
             }
@@ -865,7 +997,7 @@ private fun AuditTab(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "No commands recorded yet.",
+                    text = tr.t("No commands recorded yet.", "暂无操作记录。"),
                     style = MaterialTheme.typography.bodyMedium,
                     color = GravBoxColors.TextSecondary,
                 )
@@ -886,11 +1018,18 @@ private fun AuditTab(
 
 @Composable
 private fun AuditEntryCard(entry: AuditEntry, timeText: String) {
+    val tr = LocalTr.current
     val badgeColor = when (entry.status) {
         AuditStatus.ALLOWED -> GravBoxColors.Success
         AuditStatus.BLOCKED -> GravBoxColors.Danger
         AuditStatus.FAILED -> GravBoxColors.Warning
         AuditStatus.INFO -> GravBoxColors.Primary
+    }
+    val statusText = when (entry.status) {
+        AuditStatus.ALLOWED -> tr.t("ALLOWED", "允许")
+        AuditStatus.BLOCKED -> tr.t("BLOCKED", "已拦截")
+        AuditStatus.FAILED -> tr.t("FAILED", "失败")
+        AuditStatus.INFO -> tr.t("INFO", "信息")
     }
 
     Card(
@@ -931,7 +1070,7 @@ private fun AuditEntryCard(entry: AuditEntry, timeText: String) {
                     shape = RoundedCornerShape(6.dp),
                 ) {
                     Text(
-                        text = "${entry.status.name} ${if (entry.code > 0) entry.code else ""}".trim(),
+                        text = "$statusText ${if (entry.code > 0) entry.code else ""}".trim(),
                         style = MaterialTheme.typography.labelSmall,
                         color = badgeColor,
                         fontWeight = FontWeight.Bold,
@@ -977,7 +1116,9 @@ private fun SettingsTab(
     accEnabled: Boolean,
     notifEnabled: Boolean,
     onUpdateDeviceName: (String) -> Unit,
+    onSetLanguage: (String) -> Unit,
 ) {
+    val tr = LocalTr.current
     var nameDraft by rememberSaveable(config.deviceName) { mutableStateOf(config.deviceName) }
 
     Column(
@@ -987,6 +1128,7 @@ private fun SettingsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        // Language
         Card(
             colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
             border = BorderStroke(1.dp, GravBoxColors.Outline),
@@ -997,14 +1139,49 @@ private fun SettingsTab(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = "Device Identity",
+                    text = tr.t("Language / 语言", "语言 / Language"),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    LanguageOptionButton(
+                        text = "中文",
+                        selected = tr.zh,
+                        onClick = { onSetLanguage(NodeConfig.LANG_ZH) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    LanguageOptionButton(
+                        text = "English",
+                        selected = !tr.zh,
+                        onClick = { onSetLanguage(NodeConfig.LANG_EN) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        // Device identity
+        Card(
+            colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
+            border = BorderStroke(1.dp, GravBoxColors.Outline),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = tr.t("Device Identity", "设备信息"),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                 )
                 OutlinedTextField(
                     value = nameDraft,
                     onValueChange = { nameDraft = it },
-                    label = { Text("Display Name") },
+                    label = { Text(tr.t("Display Name", "显示名称")) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1012,11 +1189,12 @@ private fun SettingsTab(
                     onClick = { onUpdateDeviceName(nameDraft.trim()) },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Save Device Name")
+                    Text(tr.t("Save Device Name", "保存设备名称"))
                 }
             }
         }
 
+        // Diagnostics
         Card(
             colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
             border = BorderStroke(1.dp, GravBoxColors.Outline),
@@ -1027,34 +1205,49 @@ private fun SettingsTab(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = "Diagnostics",
+                    text = tr.t("Diagnostics", "运行诊断"),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                 )
-                KeyValueLine("Platform", GravBoxProtocol.PLATFORM)
-                KeyValueLine("App Version", GravBoxProtocol.APP_VERSION)
-                KeyValueLine("Android API", "API ${Build.VERSION.SDK_INT} (Android ${Build.VERSION.RELEASE})")
+                KeyValueLine(tr.t("Platform", "平台"), GravBoxProtocol.PLATFORM)
+                KeyValueLine(tr.t("App Version", "应用版本"), GravBoxProtocol.APP_VERSION)
                 KeyValueLine(
-                    "Screenshot API (30+)",
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "Supported" else "Unsupported (returns 501)",
+                    tr.t("Android API", "安卓版本"),
+                    "API ${Build.VERSION.SDK_INT} (Android ${Build.VERSION.RELEASE})",
                 )
-                KeyValueLine("Foreground Service", if (runtime.serviceRunning) "Running" else "Stopped")
-                KeyValueLine("Accessibility Bridge", if (accEnabled) "Connected" else "Disabled")
                 KeyValueLine(
-                    "Notification Bridge",
-                    if (notifEnabled) {
-                        "Connected (${GravBoxNotificationService.bufferedCount()}/${GravBoxNotificationService.MAX_BUFFER_SIZE})"
+                    tr.t("Screenshot API (30+)", "截屏能力（API 30+）"),
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        tr.t("Supported", "支持")
                     } else {
-                        "Disabled"
+                        tr.t("Unsupported (returns 501)", "不支持（返回 501）")
                     },
                 )
                 KeyValueLine(
-                    "Last Gateway Pong",
-                    if (runtime.lastPongTs > 0L) runtime.lastPongTs.toString() else "None yet",
+                    tr.t("Foreground Service", "前台服务"),
+                    if (runtime.serviceRunning) tr.t("Running", "运行中") else tr.t("Stopped", "已停止"),
+                )
+                KeyValueLine(
+                    tr.t("Accessibility Bridge", "无障碍桥接"),
+                    if (accEnabled) tr.t("Connected", "已连接") else tr.t("Disabled", "未开启"),
+                )
+                KeyValueLine(
+                    tr.t("Notification Bridge", "通知桥接"),
+                    if (notifEnabled) {
+                        tr.t("Connected", "已连接") +
+                            " (${GravBoxNotificationService.bufferedCount()}/${GravBoxNotificationService.MAX_BUFFER_SIZE})"
+                    } else {
+                        tr.t("Disabled", "未开启")
+                    },
+                )
+                KeyValueLine(
+                    tr.t("Last Gateway Pong", "最近心跳"),
+                    if (runtime.lastPongTs > 0L) runtime.lastPongTs.toString() else tr.t("None yet", "暂无"),
                 )
             }
         }
 
+        // OEM / sideload helper
         Card(
             colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
             border = BorderStroke(1.dp, GravBoxColors.Outline),
@@ -1065,24 +1258,74 @@ private fun SettingsTab(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = "Android 13–15 Sideload Helper",
+                    text = tr.t("OEM & Sideload Helper", "厂商系统与侧载助手"),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "If Android grays out the Accessibility or Notification Listener switch for a sideloaded APK, open App Info, tap the top-right menu (⋮), and choose 'Allow restricted settings'.",
+                    text = tr.t(
+                        "• Android 13–15: if the Accessibility or Notification switch is grayed out for this sideloaded APK, open App Info → top-right menu (⋮) → 'Allow restricted settings'.",
+                        "• Android 13–15：若无障碍或通知读取开关呈灰色无法开启，请进入「应用信息」→ 右上角菜单（⋮）→「允许受限制的设置」。",
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = GravBoxColors.TextSecondary,
                 )
-                OutlinedButton(
-                    onClick = { openAppDetailsSettings(context) },
+                Text(
+                    text = tr.t(
+                        "• Xiaomi/OPPO/vivo: enable 'Background Pop-ups' (Display pop-up windows while running in the background) so remote open() can launch apps from the home screen.",
+                        "• 小米/OPPO/vivo：请开启「后台弹出界面」权限，远程 open() 才能从桌面直接拉起其他应用。",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = GravBoxColors.TextSecondary,
+                )
+                Row(
                     modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Open App Info Settings")
+                    OutlinedButton(
+                        onClick = { openAppDetailsSettings(context) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(tr.t("App Info", "应用信息"), maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { openOemPopupPermissionSettings(context) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Rounded.PhoneAndroid, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(tr.t("Pop-ups", "后台弹出"), maxLines = 1)
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun LanguageOptionButton(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (selected) {
+        Button(
+            onClick = onClick,
+            modifier = modifier,
+            shape = RoundedCornerShape(12.dp),
+        ) {
+            Text(text, fontWeight = FontWeight.Bold)
+        }
+    } else {
+        OutlinedButton(
+            onClick = onClick,
+            modifier = modifier,
+            shape = RoundedCornerShape(12.dp),
+        ) {
+            Text(text)
         }
     }
 }
@@ -1132,4 +1375,25 @@ private fun openAppDetailsSettings(context: Context) {
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(intent)
     }
+}
+
+/**
+ * Opens the OEM per-app permission editor where "Background pop-ups" lives (MIUI/HyperOS),
+ * falling back to the standard App Info screen on other vendors or if the OEM screen is unavailable.
+ */
+private fun openOemPopupPermissionSettings(context: Context) {
+    val manufacturer = Build.MANUFACTURER.orEmpty().lowercase(Locale.ROOT)
+    val isXiaomiFamily = listOf("xiaomi", "redmi", "poco").any { manufacturer.contains(it) }
+    if (isXiaomiFamily) {
+        val miuiIntent = Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+            setClassName(
+                "com.miui.securitycenter",
+                "com.miui.permcenter.permissions.PermissionsEditorActivity",
+            )
+            putExtra("extra_pkgname", context.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { context.startActivity(miuiIntent) }.isSuccess) return
+    }
+    openAppDetailsSettings(context)
 }

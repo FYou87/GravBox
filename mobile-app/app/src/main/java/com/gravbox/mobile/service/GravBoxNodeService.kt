@@ -20,9 +20,11 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.IBinder
 import android.provider.Telephony
 import android.view.WindowManager
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -31,8 +33,10 @@ import com.gravbox.mobile.MainActivity
 import com.gravbox.mobile.R
 import com.gravbox.mobile.data.AuditStatus
 import com.gravbox.mobile.data.NodeConfig
+import com.gravbox.mobile.protocol.AppLauncherMatcher
 import com.gravbox.mobile.protocol.CommandGateResult
 import com.gravbox.mobile.protocol.GravBoxProtocol
+import com.gravbox.mobile.protocol.LaunchableAppInfo
 import com.gravbox.mobile.protocol.ServerMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,7 +50,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -56,6 +62,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 enum class ConnectionState {
     DISCONNECTED,
@@ -768,7 +775,7 @@ class GravBoxNodeService : Service() {
 
             "sms" -> readRecentSms(params.optInt("limit", 10))
 
-            "location" -> readLastKnownLocation()
+            "location" -> readLocation()
 
             "photo" -> CommandExecOutcome.Error(
                 code = 501,
@@ -779,27 +786,85 @@ class GravBoxNodeService : Service() {
         }
     }
 
+    /**
+     * Opens a URL, an exact package name, or a localized launcher label (e.g. "抖音", "微信", "WeChat").
+     * Activities are started from the bound AccessibilityService context when available, which is
+     * exempt from Android 10+ background-activity-start restrictions.
+     */
     private fun openTarget(target: String): CommandExecOutcome {
-        val low = target.lowercase(Locale.US)
+        val trimmed = target.trim()
+        val low = trimmed.lowercase(Locale.ROOT)
         if (FORBIDDEN_URL_SCHEMES.any { low.startsWith(it) }) {
             return CommandExecOutcome.Error(400, "forbidden_url_scheme")
         }
+        val launcherContext: Context = GravBoxAccessibilityService.instance ?: this
         return try {
-            val isUrl = target.contains("://") || low.startsWith("www.")
-            val resolvedTarget = if (isUrl && !target.contains("://")) "https://$target" else target
-            val intent = if (isUrl) {
-                Intent(Intent.ACTION_VIEW, Uri.parse(resolvedTarget)).apply {
+            if (AppLauncherMatcher.isUrlTarget(trimmed)) {
+                val url = AppLauncherMatcher.normalizeUrl(trimmed)
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-            } else {
-                packageManager.getLaunchIntentForPackage(resolvedTarget)?.apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                } ?: return CommandExecOutcome.Error(404, "package_not_found:$resolvedTarget")
+                launcherContext.startActivity(intent)
+                return CommandExecOutcome.Success(
+                    data = JSONObject().apply {
+                        put("target", url)
+                        put("method", "url")
+                    },
+                )
             }
-            startActivity(intent)
-            CommandExecOutcome.Success(data = JSONObject().put("target", resolvedTarget))
+
+            if (AppLauncherMatcher.looksLikePackageName(trimmed)) {
+                val pkgIntent = packageManager.getLaunchIntentForPackage(trimmed)
+                if (pkgIntent != null) {
+                    pkgIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                    launcherContext.startActivity(pkgIntent)
+                    return CommandExecOutcome.Success(
+                        data = JSONObject().apply {
+                            put("target", trimmed)
+                            put("package", trimmed)
+                            put("method", "package")
+                        },
+                    )
+                }
+            }
+
+            val match = AppLauncherMatcher.pickBestMatch(trimmed, queryLaunchableApps())
+                ?: return CommandExecOutcome.Error(404, "app_not_found:$trimmed")
+            val launchIntent = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                setClassName(match.packageName, match.activityName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            }
+            launcherContext.startActivity(launchIntent)
+            CommandExecOutcome.Success(
+                data = JSONObject().apply {
+                    put("target", trimmed)
+                    put("package", match.packageName)
+                    put("label", match.label)
+                    put("method", "launcher_label")
+                },
+            )
         } catch (e: Exception) {
             CommandExecOutcome.Error(500, "open_failed:${e.message.orEmpty().take(80)}")
+        }
+    }
+
+    private fun queryLaunchableApps(): List<LaunchableAppInfo> {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val infos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.queryIntentActivities(intent, 0)
+        }
+        return infos.mapNotNull { ri ->
+            val ai = ri.activityInfo ?: return@mapNotNull null
+            val label = runCatching { ri.loadLabel(packageManager).toString().trim() }.getOrDefault("")
+            LaunchableAppInfo(
+                packageName = ai.packageName,
+                activityName = ai.name,
+                label = label,
+            )
         }
     }
 
@@ -848,7 +913,7 @@ class GravBoxNodeService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun readLastKnownLocation(): CommandExecOutcome {
+    private suspend fun readLocation(): CommandExecOutcome {
         val hasFine = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.ACCESS_FINE_LOCATION,
@@ -862,25 +927,85 @@ class GravBoxNodeService : Service() {
         }
         val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
             ?: return CommandExecOutcome.Error(501, "location_manager_unavailable")
-        val providers = lm.getProviders(true)
+
+        // 1) Cached fix across all enabled providers (instant, no battery cost)
+        val enabledProviders = runCatching { lm.getProviders(true) }.getOrDefault(emptyList())
         var best: Location? = null
-        for (provider in providers) {
+        for (provider in enabledProviders) {
             val loc = runCatching { lm.getLastKnownLocation(provider) }.getOrNull() ?: continue
-            if (best == null || loc.time > best.time) {
+            val currentBest = best
+            if (currentBest == null || loc.time > currentBest.time) {
                 best = loc
             }
         }
-        val loc = best ?: return CommandExecOutcome.Error(501, "last_known_location_unavailable")
-        return CommandExecOutcome.Success(
+        best?.let { return locationSuccess(it, source = "last_known") }
+
+        // 2) Active single fresh fix on API 30+ (fused -> network -> gps, 8s timeout each)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val candidates = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    add(LocationManager.FUSED_PROVIDER)
+                }
+                add(LocationManager.NETWORK_PROVIDER)
+                add(LocationManager.GPS_PROVIDER)
+            }.filter { provider ->
+                runCatching { lm.isProviderEnabled(provider) }.getOrDefault(false)
+            }
+            if (candidates.isEmpty()) {
+                return CommandExecOutcome.Error(501, "location_providers_disabled")
+            }
+            for (provider in candidates) {
+                val fresh = requestCurrentLocationApi30(lm, provider, CURRENT_LOCATION_TIMEOUT_MS)
+                if (fresh != null) {
+                    return locationSuccess(fresh, source = "current_fix")
+                }
+            }
+            return CommandExecOutcome.Error(504, "location_fix_timeout")
+        }
+        return CommandExecOutcome.Error(501, "last_known_location_unavailable")
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    @SuppressLint("MissingPermission")
+    private suspend fun requestCurrentLocationApi30(
+        lm: LocationManager,
+        provider: String,
+        timeoutMs: Long,
+    ): Location? {
+        val signal = CancellationSignal()
+        return try {
+            withTimeoutOrNull(timeoutMs) {
+                suspendCancellableCoroutine<Location?> { cont ->
+                    cont.invokeOnCancellation { runCatching { signal.cancel() } }
+                    try {
+                        lm.getCurrentLocation(
+                            provider,
+                            signal,
+                            ContextCompat.getMainExecutor(this@GravBoxNodeService),
+                        ) { loc ->
+                            if (cont.isActive) cont.resume(loc)
+                        }
+                    } catch (_: Exception) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            }
+        } finally {
+            runCatching { signal.cancel() }
+        }
+    }
+
+    private fun locationSuccess(loc: Location, source: String): CommandExecOutcome =
+        CommandExecOutcome.Success(
             data = JSONObject().apply {
                 put("latitude", loc.latitude)
                 put("longitude", loc.longitude)
                 put("accuracy", loc.accuracy.toDouble())
                 put("provider", loc.provider.orEmpty())
                 put("time_ms", loc.time)
+                put("source", source)
             },
         )
-    }
 
     private fun startHeartbeatLoop() {
         heartbeatJob?.cancel()
@@ -1010,14 +1135,17 @@ class GravBoxNodeService : Service() {
         val cfg = configStore.current
         val runtime = _runtimeStatus.value
 
+        val zh = cfg.language == "zh"
+        fun loc(resId: Int, zhText: String): String = if (zh) zhText else getString(resId)
+
         val statusLabel = when {
-            cfg.paused -> getString(R.string.notif_status_paused)
-            runtime.connectionState == ConnectionState.CONNECTED -> getString(R.string.notif_status_connected)
-            runtime.connectionState == ConnectionState.CONNECTING -> getString(R.string.notif_status_connecting)
-            runtime.connectionState == ConnectionState.PAIRING -> getString(R.string.notif_status_pairing)
-            runtime.connectionState == ConnectionState.REVOKED -> getString(R.string.notif_status_revoked)
-            runtime.connectionState == ConnectionState.ERROR -> getString(R.string.notif_status_error)
-            else -> getString(R.string.notif_status_disconnected)
+            cfg.paused -> loc(R.string.notif_status_paused, "已急停（远程控制已暂停）")
+            runtime.connectionState == ConnectionState.CONNECTED -> loc(R.string.notif_status_connected, "已连接")
+            runtime.connectionState == ConnectionState.CONNECTING -> loc(R.string.notif_status_connecting, "连接中…")
+            runtime.connectionState == ConnectionState.PAIRING -> loc(R.string.notif_status_pairing, "配对中…")
+            runtime.connectionState == ConnectionState.REVOKED -> loc(R.string.notif_status_revoked, "已被网关吊销")
+            runtime.connectionState == ConnectionState.ERROR -> loc(R.string.notif_status_error, "连接异常")
+            else -> loc(R.string.notif_status_disconnected, "未连接")
         }
 
         val subtitle = buildString {
@@ -1048,9 +1176,9 @@ class GravBoxNodeService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val pauseActionLabel = if (cfg.paused) {
-            getString(R.string.notif_action_resume)
+            loc(R.string.notif_action_resume, "恢复控制")
         } else {
-            getString(R.string.notif_action_pause)
+            loc(R.string.notif_action_pause, "一键暂停")
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -1070,6 +1198,7 @@ class GravBoxNodeService : Service() {
         private const val HEARTBEAT_INTERVAL_MS = 20_000L
         private const val INITIAL_BACKOFF_MS = 1_000L
         private const val MAX_BACKOFF_MS = 30_000L
+        private const val CURRENT_LOCATION_TIMEOUT_MS = 8_000L
         private val FORBIDDEN_URL_SCHEMES = listOf(
             "javascript:",
             "file:",
