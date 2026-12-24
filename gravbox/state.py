@@ -11,8 +11,10 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -25,12 +27,39 @@ except ImportError:  # pragma: no cover (non-Unix dev hosts)
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_DIR = PACKAGE_DIR.parent
 
+def is_android_termux() -> bool:
+    """Return True when running inside an Android Termux environment."""
+    if (os.environ.get("TERMUX_VERSION") or "").strip():
+        return True
+    if "com.termux" in (os.environ.get("PREFIX") or ""):
+        return True
+    return os.path.exists("/data/data/com.termux")
+
+
+def get_temp_dir() -> Path:
+    """Return the active OS temporary directory (e.g. `$TMPDIR` on Termux or `/tmp` on Linux)."""
+    return Path(tempfile.gettempdir())
+
+
+def _resolve_default_spaces_dir() -> Path:
+    env_spaces = (os.environ.get("GRAVBOX_SPACES_DIR") or os.environ.get("FEISHU_AGY_SPACES_DIR") or "").strip()
+    if env_spaces:
+        return Path(env_spaces)
+    if is_android_termux():
+        return BASE_DIR / "spaces"
+    return Path("/opt/feishu-agy-spaces")
+
+
+def _dedupe_roots(*roots: str) -> tuple[str, ...]:
+    out: list[str] = []
+    for r in roots:
+        if r and r not in out:
+            out.append(r)
+    return tuple(out)
+
+
 BASE_DIR = Path(os.environ.get("GRAVBOX_BASE_DIR") or os.environ.get("FEISHU_AGY_BASE_DIR") or str(REPO_DIR))
-SPACES_DIR = Path(
-    os.environ.get("GRAVBOX_SPACES_DIR")
-    or os.environ.get("FEISHU_AGY_SPACES_DIR")
-    or "/opt/feishu-agy-spaces"
-)
+SPACES_DIR = _resolve_default_spaces_dir()
 USERS_SPACES_DIR = SPACES_DIR / "users"
 GROUPS_SPACES_DIR = SPACES_DIR / "groups"
 
@@ -102,8 +131,9 @@ STATIC_INACCESSIBLE_PATHS = (
     "/opt/gravbox-bus",
 )
 
-OWNER_IMAGE_ALLOWED_ROOTS = (f"{BASE_DIR}/", f"{Path.home()}/.gemini/", "/tmp/")
-OWNER_FILE_ALLOWED_ROOTS = (f"{BASE_DIR}/media/", "/tmp/")
+_TEMP_ROOT = tempfile.gettempdir().rstrip("/\\") + "/"
+OWNER_IMAGE_ALLOWED_ROOTS = _dedupe_roots(f"{BASE_DIR}/", f"{Path.home()}/.gemini/", "/tmp/", _TEMP_ROOT)
+OWNER_FILE_ALLOWED_ROOTS = _dedupe_roots(f"{BASE_DIR}/media/", "/tmp/", _TEMP_ROOT)
 
 OWNER_ONLY_CMDS: set[str] = {
     "/status",
@@ -275,8 +305,58 @@ def short_id(raw_id: str) -> str:
     return s[-6:] if len(s) >= 6 else (s or "unknown")
 
 
+def get_sandbox_mode() -> str:
+    """
+    Resolve effective sandbox mode: `"systemd"` (Linux root kernel sandbox) or `"local"`
+    (Android Termux / non-root / non-systemd direct process execution).
+    Reads `cfg.get("sandbox_mode")` or env `GRAVBOX_SANDBOX_MODE` (`"auto"` | `"systemd"` | `"local"`).
+    """
+    with cfg_lock:
+        raw_cfg = str(cfg.get("sandbox_mode") or "").strip().lower()
+    raw_env = str(os.environ.get("GRAVBOX_SANDBOX_MODE") or "").strip().lower()
+    if raw_cfg in ("systemd", "local"):
+        return raw_cfg
+    if raw_env in ("systemd", "local"):
+        return raw_env
+    if (
+        os.name == "posix"
+        and hasattr(os, "geteuid")
+        and os.geteuid() == 0
+        and os.path.isfile(SYSTEMD_RUN_BIN)
+        and not is_android_termux()
+    ):
+        return "systemd"
+    return "local"
+
+
+def is_local_sandbox_mode() -> bool:
+    """Return True when GravBox runs guest/group turns in local (non-systemd) mode."""
+    return get_sandbox_mode() == "local"
+
+
+def resolve_cli_bin(configured: str, cmd_name: str) -> str:
+    """Resolve a CLI executable path, checking configured path, `~/.local/bin`, `$PREFIX/bin`, and `PATH`."""
+    if configured and os.path.isfile(configured):
+        return configured
+    candidates: list[Path] = [Path.home() / ".local" / "bin" / cmd_name]
+    prefix = (os.environ.get("PREFIX") or "").strip()
+    if prefix:
+        candidates.append(Path(prefix) / "bin" / cmd_name)
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return str(cand)
+    found = shutil.which(cmd_name)
+    if found:
+        return found
+    return configured
+
+
 def get_guest_uid_gid() -> tuple[int, int]:
     global guest_uid_gid
+    if is_local_sandbox_mode():
+        if os.name == "posix" and hasattr(os, "getuid") and hasattr(os, "getgid"):
+            return (os.getuid(), os.getgid())
+        return (0, 0)
     if guest_uid_gid is not None:
         return guest_uid_gid
     if pwd is None:
@@ -284,6 +364,19 @@ def get_guest_uid_gid() -> tuple[int, int]:
     pw = pwd.getpwnam(GUEST_USER)
     guest_uid_gid = (pw.pw_uid, pw.pw_gid)
     return guest_uid_gid
+
+
+def safe_chown_guest(path: Path) -> None:
+    """Chown a non-symlink path to `GUEST_USER` in root systemd mode; no-op in local or non-root mode."""
+    if is_local_sandbox_mode():
+        return
+    if os.name != "posix" or not hasattr(os, "geteuid") or os.geteuid() != 0 or not hasattr(os, "chown"):
+        return
+    p = path if isinstance(path, Path) else Path(path)
+    if p.is_symlink() or not p.exists():
+        return
+    uid, gid = get_guest_uid_gid()
+    os.chown(p, uid, gid)
 
 
 def load_config() -> dict[str, Any]:
@@ -312,6 +405,8 @@ def load_config() -> dict[str, Any]:
         data["owner_backend"] = os.environ["GRAVBOX_OWNER_BACKEND"].strip().lower()
     if os.environ.get("GRAVBOX_GUEST_BACKEND"):
         data["guest_backend"] = os.environ["GRAVBOX_GUEST_BACKEND"].strip().lower()
+    if os.environ.get("GRAVBOX_SANDBOX_MODE"):
+        data["sandbox_mode"] = os.environ["GRAVBOX_SANDBOX_MODE"].strip().lower()
 
     if not data.get("app_id") or not data.get("app_secret"):
         raise ValueError("Config must contain non-empty app_id and app_secret")

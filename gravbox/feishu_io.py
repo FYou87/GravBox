@@ -1138,7 +1138,12 @@ def download_message_image(
         ext = media.guess_image_ext(data, getattr(resp, "file_name", None))
         safe_key = re.sub(r"[^a-zA-Z0-9_-]", "", image_key)[-12:] or "img"
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_path = media.write_inbox_bytes(inbox_dir, f"rx_{ts}_{safe_key}{ext}", data, chown_guest=chown_guest)
+        out_path = media.write_inbox_bytes(
+            inbox_dir,
+            f"rx_{ts}_{safe_key}{ext}",
+            data,
+            chown_guest=chown_guest and not state.is_local_sandbox_mode(),
+        )
         return str(out_path), ""
     except Exception as exc:
         state.log.warning("download_message_image error (%s): %s", image_key[:16], exc)
@@ -1183,7 +1188,7 @@ def download_message_file(
             inbox_dir,
             f"rx_{ts}_{safe_key}_{safe_name}",
             data,
-            chown_guest=chown_guest,
+            chown_guest=chown_guest and not state.is_local_sandbox_mode(),
         )
         return str(out_path), ""
     except Exception as exc:

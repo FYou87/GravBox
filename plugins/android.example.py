@@ -1,0 +1,247 @@
+"""
+GravBox Owner-Only Android Phone Control Plugin (`/phone`).
+
+Enable it by:
+  1. Enabling `android_gateway.enabled: true` in `config.json` (for Mode A remote phones)
+     or running GravBox natively on Android Termux (Mode B local control).
+  2. Copying this example into `plugins/android.py`:
+       cp plugins/android.example.py plugins/android.py
+       sudo systemctl restart feishu-agy.service
+
+Security:
+  - Strictly `scope = "owner"` (fail-closed): NEVER callable by Guest p2p or Group chats,
+    and neither `agent_instructions` nor `on_before_prompt` will ever leak into non-owner prompts.
+  - All screenshots are saved under `<tempdir>/gravbox-android-shots/` (Owner-only allowed root).
+  - Embedded safety guardrails require pausing immediately on payment/bank/password/2FA/CAPTCHA screens.
+"""
+
+from __future__ import annotations
+
+from gravbox.plugins import GravBoxPlugin, PluginAPI
+from gravbox.state import RequestContext
+
+_ANDROID_AGENT_INSTRUCTIONS = (
+    "仅管理员私聊可用：通过 `python3 tools/android_ctl.py <子命令>` 或 `/phone <子命令>` 操控已配对的 Android 手机"
+    "（支持 `status`、`devices`、`pair [备注]`、`revoke <设备>`、`shot [--grid]`、`ui`、`tap <x> <y>`、"
+    "`swipe <x1> <y1> <x2> <y2> [ms]`、`type <文本> [--enter]`、`key <home|back|enter|recents|...>`、"
+    "`open <URL或包名>`、`notify`、`sms [--limit N]`、`clip [文本]`、`photo [--camera back|front]`、`location`）。\n"
+    "安全红线：1) 如需向管理员展示手机画面，在回复中附 `[[IMAGE:<截图路径>]]`；"
+    "2) 遇到支付/转账/银行/密码输入/二次验证(2FA)/图形或短信验证码(CAPTCHA)页面，或收到敏感页面告警时，"
+    "**必须立刻暂停自动化操作**，将当前截图回传并通知管理员人工接管，严禁自主确认任何资金交易或尝试绕过验证。"
+)
+
+_OWNER_ANDROID_PROMPT_HINT = f"""[Android 手机操控能力（仅管理员私聊可用）]
+{_ANDROID_AGENT_INSTRUCTIONS}
+[/Android 手机操控能力]"""
+
+_PHONE_USAGE = (
+    "**Android 手机控制用法（仅管理员私聊）**\n"
+    "- `/phone status` · `/phone devices` · `/phone pair [备注名]` · `/phone revoke <设备ID或名称>`\n"
+    "- `/phone shot [grid]` · `/phone ui` · `/phone tap <x> <y>` · `/phone swipe <x1> <y1> <x2> <y2> [ms]`\n"
+    "- `/phone type <文本> [--enter]` · `/phone key <home|back|enter|recents|volup|voldown>` · `/phone open <URL或包名>`\n"
+    "- `/phone notify` · `/phone sms [条数]` · `/phone clip [写入文本]` · `/phone photo [back|front]` · `/phone location`\n"
+    "- 多台手机时可附加 `--device <设备ID或名称>`（例如 `/phone shot grid --device dev_1234abcd`）。"
+)
+
+
+def _extract_device_flag(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Extract optional `--device <val>` or `-d <val>` from argument tokens."""
+    clean: list[str] = []
+    dev_args: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("--device", "-d") and i + 1 < len(tokens):
+            dev_args = ["--device", tokens[i + 1]]
+            i += 2
+            continue
+        if tok.startswith("--device=") and len(tok) > len("--device="):
+            dev_args = ["--device", tok.split("=", 1)[1]]
+            i += 1
+            continue
+        clean.append(tok)
+        i += 1
+    return clean, dev_args
+
+
+def _extract_subcommand_remainder(raw_text: str, subcmd: str) -> str:
+    """Extract raw text after `/phone <subcmd>` preserving internal spaces and Unicode."""
+    s = (raw_text or "").strip()
+    split1 = s.split(None, 1)
+    if len(split1) < 2:
+        return ""
+    after_cmd = split1[1].lstrip()
+    if after_cmd.lower().startswith(subcmd.lower()):
+        return after_cmd[len(subcmd):].strip()
+    return ""
+
+
+class AndroidControlPlugin(GravBoxPlugin):
+    name = "android"
+    version = "1.0.0"
+    description = "Owner-only Android phone remote/local control & pairing (/phone)"
+    scope = "owner"  # CRITICAL: NEVER change to "all" — controls Owner's personal Android device!
+    commands = {"/phone"}
+    lock_free_commands: set[str] = set()
+    agent_instructions = _ANDROID_AGENT_INSTRUCTIONS
+    help_lines = [
+        "- **`/phone pair [备注]` · `/phone devices` · `/phone revoke <设备>`**：配对与管理 Android 手机外设",
+        "- **`/phone shot [grid]` · `/phone ui` · `/phone tap|swipe|type|key|open`**：查看屏幕/控件并操控手机",
+        "- **`/phone notify` · `/phone sms` · `/phone clip` · `/phone photo` · `/phone location`**：读取通知/剪贴板/拍照/定位",
+    ]
+
+    def on_before_prompt(self, ctx: RequestContext, prompt: str, api: PluginAPI) -> str:
+        # Defense-in-depth: double-check Owner p2p even though PluginManager enforces scope="owner"
+        if not ctx.is_owner_p2p:
+            return prompt
+        cfg = api.get_plugin_config(self.name)
+        if cfg.get("inject_prompt_hint", True) is False:
+            return prompt
+        # Avoid duplicate injection if PluginManager.build_agent_plugins_context already included it
+        if "tools/android_ctl.py" in prompt or "[Android 手机操控能力" in prompt:
+            return prompt
+        return f"{_OWNER_ANDROID_PROMPT_HINT}\n\n{prompt}"
+
+    def handle_command(
+        self,
+        ctx: RequestContext,
+        cmd: str,
+        parts: list[str],
+        raw_text: str,
+        api: PluginAPI,
+    ) -> tuple[bool, str, str | None]:
+        if not ctx.is_owner_p2p or cmd != "/phone":
+            return False, "", None
+
+        if len(parts) < 2:
+            out = api.run_tool_script("android_ctl.py", ["status"], timeout=20)
+            return True, f"{out}\n\n{_PHONE_USAGE}", "Android 手机控制"
+
+        sub = parts[1].strip().lower()
+        rest_tokens, dev_args = _extract_device_flag(parts[2:])
+
+        if sub in ("help", "-h", "--help"):
+            return True, _PHONE_USAGE, "Android 手机控制帮助"
+
+        if sub == "status":
+            out = api.run_tool_script("android_ctl.py", ["status"] + dev_args, timeout=20)
+            return True, out, "Android 状态"
+
+        if sub == "devices":
+            out = api.run_tool_script("android_ctl.py", ["devices"], timeout=15)
+            return True, out, "Android 设备列表"
+
+        if sub == "pair":
+            label = _extract_subcommand_remainder(raw_text, "pair")
+            args = ["pair"] + ([label] if label else [])
+            out = api.run_tool_script("android_ctl.py", args, timeout=15)
+            return True, out, "Android 配对码"
+
+        if sub == "revoke":
+            if not rest_tokens:
+                return True, "用法：`/phone revoke <设备ID或备注名>`（先发 `/phone devices` 查看列表）。", "参数提示"
+            out = api.run_tool_script("android_ctl.py", ["revoke", " ".join(rest_tokens)], timeout=15)
+            return True, out, "吊销 Android 设备"
+
+        if sub == "shot":
+            args = ["shot"]
+            if any(t.lower() in ("grid", "--grid") for t in rest_tokens):
+                args.append("--grid")
+            out = api.run_tool_script("android_ctl.py", args + dev_args, timeout=30)
+            return True, out, "Android 截屏"
+
+        if sub == "ui":
+            out = api.run_tool_script("android_ctl.py", ["ui"] + dev_args, timeout=30)
+            return True, out, "Android UI 控件树"
+
+        if sub == "tap":
+            if len(rest_tokens) < 2 or not (rest_tokens[0].isdigit() and rest_tokens[1].isdigit()):
+                return True, "用法：`/phone tap <x> <y>`（可先发 `/phone shot grid` 查看坐标网格）。", "参数提示"
+            out = api.run_tool_script("android_ctl.py", ["tap", rest_tokens[0], rest_tokens[1]] + dev_args, timeout=20)
+            return True, out, "Android 点击"
+
+        if sub == "swipe":
+            if len(rest_tokens) < 4 or not all(t.isdigit() for t in rest_tokens[:4]):
+                return True, "用法：`/phone swipe <x1> <y1> <x2> <y2> [耗时ms]`。", "参数提示"
+            args = ["swipe", rest_tokens[0], rest_tokens[1], rest_tokens[2], rest_tokens[3]]
+            if len(rest_tokens) >= 5 and rest_tokens[4].isdigit():
+                args.append(rest_tokens[4])
+            out = api.run_tool_script("android_ctl.py", args + dev_args, timeout=20)
+            return True, out, "Android 滑动"
+
+        if sub == "type":
+            rem = _extract_subcommand_remainder(raw_text, "type")
+            enter_flag = False
+            # Support optional --device and --enter while preserving raw Unicode/spaces in text
+            if dev_args:
+                dev_val = dev_args[1]
+                for pat in (f"--device {dev_val}", f"-d {dev_val}", f"--device={dev_val}"):
+                    if pat in rem:
+                        rem = rem.replace(pat, "", 1).strip()
+            if rem.endswith(" --enter"):
+                enter_flag = True
+                rem = rem[: -len(" --enter")].strip()
+            elif rem.startswith("--enter "):
+                enter_flag = True
+                rem = rem[len("--enter "):].strip()
+            if not rem:
+                return True, "用法：`/phone type <要输入的文本> [--enter]`（支持中文自动剪贴板粘贴）。", "参数提示"
+            args = ["type", rem]
+            if enter_flag:
+                args.append("--enter")
+            out = api.run_tool_script("android_ctl.py", args + dev_args, timeout=25)
+            return True, out, "Android 输入"
+
+        if sub == "key":
+            if not rest_tokens:
+                return True, "用法：`/phone key <home|back|enter|recents|power|volup|voldown>`。", "参数提示"
+            out = api.run_tool_script("android_ctl.py", ["key", rest_tokens[0]] + dev_args, timeout=20)
+            return True, out, "Android 按键"
+
+        if sub == "open":
+            if not rest_tokens:
+                return True, "用法：`/phone open <URL 或 Android 包名>`。", "参数提示"
+            out = api.run_tool_script("android_ctl.py", ["open", rest_tokens[0]] + dev_args, timeout=25)
+            return True, out, "Android 打开目标"
+
+        if sub == "notify":
+            args = ["notify"]
+            if rest_tokens and rest_tokens[0].isdigit():
+                args.extend(["--limit", rest_tokens[0]])
+            out = api.run_tool_script("android_ctl.py", args + dev_args, timeout=20)
+            return True, out, "Android 通知"
+
+        if sub == "sms":
+            args = ["sms"]
+            if rest_tokens:
+                if rest_tokens[0].isdigit():
+                    args.extend(["--limit", rest_tokens[0]])
+                elif rest_tokens[0] == "--limit" and len(rest_tokens) >= 2 and rest_tokens[1].isdigit():
+                    args.extend(["--limit", rest_tokens[1]])
+            out = api.run_tool_script("android_ctl.py", args + dev_args, timeout=25)
+            return True, out, "Android 短信"
+
+        if sub == "clip":
+            rem = _extract_subcommand_remainder(raw_text, "clip")
+            if dev_args:
+                dev_val = dev_args[1]
+                for pat in (f"--device {dev_val}", f"-d {dev_val}", f"--device={dev_val}"):
+                    if pat in rem:
+                        rem = rem.replace(pat, "", 1).strip()
+            args = ["clip"] + ([rem] if rem else [])
+            out = api.run_tool_script("android_ctl.py", args + dev_args, timeout=20)
+            return True, out, "Android 剪贴板"
+
+        if sub == "photo":
+            cam = "front" if any(t.lower() in ("front", "1") for t in rest_tokens) else "back"
+            out = api.run_tool_script("android_ctl.py", ["photo", "--camera", cam] + dev_args, timeout=35)
+            return True, out, "Android 拍照"
+
+        if sub == "location":
+            out = api.run_tool_script("android_ctl.py", ["location"] + dev_args, timeout=35)
+            return True, out, "Android 定位"
+
+        return True, f"未知 `/phone` 子命令：`{sub}`\n\n{_PHONE_USAGE}", "参数提示"
+
+
+PLUGIN = AndroidControlPlugin()

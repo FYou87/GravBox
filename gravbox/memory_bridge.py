@@ -494,13 +494,11 @@ def write_user_profile(ctx: state.RequestContext, content: str) -> tuple[bool, s
         tmp.write_text(body, encoding="utf-8")
         os.chmod(tmp, 0o600)
         if chown_guest:
-            uid, gid = state.get_guest_uid_gid()
-            os.chown(tmp, uid, gid)
+            state.safe_chown_guest(tmp)
         os.replace(tmp, target)
         os.chmod(target, 0o600)
         if chown_guest:
-            uid, gid = state.get_guest_uid_gid()
-            os.chown(target, uid, gid)
+            state.safe_chown_guest(target)
     except Exception as exc:
         return False, f"写入 `PROFILE.md` 失败：{exc}"
 

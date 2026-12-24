@@ -205,8 +205,6 @@ def resolve_and_record_acl(
 
 def ensure_isolated_workspace(workspace_dir: Path, is_group: bool) -> None:
     """Create and seed an isolated guest/group workspace owned by GUEST_USER (0700)."""
-    uid, gid = state.get_guest_uid_gid()
-
     with state.workspace_lock:
         for parent in (state.SPACES_DIR, state.USERS_SPACES_DIR, state.GROUPS_SPACES_DIR):
             parent.mkdir(parents=True, exist_ok=True)
@@ -224,15 +222,21 @@ def ensure_isolated_workspace(workspace_dir: Path, is_group: bool) -> None:
             if d.is_symlink():
                 raise RuntimeError(f"Refusing symlink workspace dir: {d}")
             d.mkdir(parents=True, exist_ok=True)
-            os.chown(d, uid, gid)
-            os.chmod(d, 0o700)
+            state.safe_chown_guest(d)
+            try:
+                os.chmod(d, 0o700)
+            except Exception:
+                pass
 
         for instr_name in ("GEMINI.md", "AGENTS.md", "CLAUDE.md"):
             instr_md = workspace_dir / instr_name
             if not instr_md.exists():
                 instr_md.write_text(render_workspace_instructions(is_group, instr_name), encoding="utf-8")
-                os.chown(instr_md, uid, gid)
-                os.chmod(instr_md, 0o600)
+                state.safe_chown_guest(instr_md)
+                try:
+                    os.chmod(instr_md, 0o600)
+                except Exception:
+                    pass
 
         memory_md = workspace_dir / "MEMORY.md"
         if not memory_md.exists():
@@ -240,8 +244,11 @@ def ensure_isolated_workspace(workspace_dir: Path, is_group: bool) -> None:
                 GROUP_MEMORY_TEMPLATE if is_group else GUEST_P2P_MEMORY_TEMPLATE,
                 encoding="utf-8",
             )
-            os.chown(memory_md, uid, gid)
-            os.chmod(memory_md, 0o600)
+            state.safe_chown_guest(memory_md)
+            try:
+                os.chmod(memory_md, 0o600)
+            except Exception:
+                pass
 
 
 def build_request_context(

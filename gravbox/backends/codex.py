@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import subprocess
 
-from .. import state
+from .. import sandbox, state
 from .base import AgentBackend
 
 _CODEX_INVALID_CONV_PHRASES = (
@@ -81,7 +82,8 @@ class CodexBackend(AgentBackend):
         model: str | None,
         timeout_secs: int,
     ) -> list[str]:
-        return self._build_exec_cmd(state.OWNER_CODEX_BIN, prompt, conv_id, model, is_owner=True)
+        bin_path = self._resolve_owner_bin(state.OWNER_CODEX_BIN, "codex")
+        return self._build_exec_cmd(bin_path, prompt, conv_id, model, is_owner=True)
 
     def build_guest_inner_cmd(
         self,
@@ -90,9 +92,15 @@ class CodexBackend(AgentBackend):
         model: str | None,
         timeout_secs: int,
     ) -> list[str]:
-        return self._build_exec_cmd(state.GUEST_CODEX_BIN, prompt, conv_id, model, is_owner=False)
+        bin_path = self._resolve_guest_bin(state.GUEST_CODEX_BIN, state.OWNER_CODEX_BIN, "codex")
+        return self._build_exec_cmd(bin_path, prompt, conv_id, model, is_owner=False)
 
     def check_sandbox_ready(self) -> tuple[bool, str]:
+        if state.is_local_sandbox_mode():
+            bin_path = self._resolve_guest_bin(state.GUEST_CODEX_BIN, state.OWNER_CODEX_BIN, "codex")
+            if not os.path.isfile(bin_path):
+                return False, f"local guest_codex={bin_path}"
+            return True, ""
         if not os.path.isfile(state.SYSTEMD_RUN_BIN) or not os.path.isfile(state.GUEST_CODEX_BIN):
             return (
                 False,
@@ -210,6 +218,24 @@ class CodexBackend(AgentBackend):
     def check_guest_auth(self) -> str:
         # Check either `codex login status` or presence of guest auth.json / guest env file
         try:
+            if state.is_local_sandbox_mode():
+                auth_file = os.path.join(str(Path.home()), ".codex", "auth.json")
+                if os.path.isfile(auth_file):
+                    return "已登录 (.codex/auth.json)"
+                if (os.environ.get("OPENAI_API_KEY") or "").strip():
+                    return "已配置 API Key"
+                bin_path = self._resolve_guest_bin(state.GUEST_CODEX_BIN, state.OWNER_CODEX_BIN, "codex")
+                if not os.path.isfile(bin_path):
+                    return "未就绪"
+                p = subprocess.run(
+                    [bin_path, "login", "status"],
+                    env=sandbox.build_local_sandbox_env(),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                return "已登录" if p.returncode == 0 else "未登录"
             env_file = os.path.join(state.GUEST_HOME, ".gravbox_guest.env")
             auth_file = os.path.join(state.GUEST_HOME, ".codex", "auth.json")
             if os.path.isfile(auth_file):

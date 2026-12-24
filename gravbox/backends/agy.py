@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from .. import state
+from .. import sandbox, state
 from .base import AgentBackend
 
 
@@ -29,8 +29,9 @@ class AgyBackend(AgentBackend):
         model: str | None,
         timeout_secs: int,
     ) -> list[str]:
+        bin_path = self._resolve_owner_bin(state.OWNER_AGY_BIN, "agy")
         cmd = [
-            state.OWNER_AGY_BIN,
+            bin_path,
             "-p",
             prompt,
             "--output-format",
@@ -52,8 +53,9 @@ class AgyBackend(AgentBackend):
         model: str | None,
         timeout_secs: int,
     ) -> list[str]:
+        bin_path = self._resolve_guest_bin(state.GUEST_AGY_BIN, state.OWNER_AGY_BIN, "agy")
         cmd = [
-            state.GUEST_AGY_BIN,
+            bin_path,
             "-p",
             prompt,
             "--output-format",
@@ -70,6 +72,11 @@ class AgyBackend(AgentBackend):
         return cmd
 
     def check_sandbox_ready(self) -> tuple[bool, str]:
+        if state.is_local_sandbox_mode():
+            bin_path = self._resolve_guest_bin(state.GUEST_AGY_BIN, state.OWNER_AGY_BIN, "agy")
+            if not os.path.isfile(bin_path):
+                return False, f"local guest_agy={bin_path}"
+            return True, ""
         if not os.path.isfile(state.SYSTEMD_RUN_BIN) or not os.path.isfile(state.GUEST_AGY_BIN):
             return (
                 False,
@@ -142,7 +149,8 @@ class AgyBackend(AgentBackend):
 
     def list_models(self) -> list[tuple[str, str]]:
         parsed: list[tuple[str, str]] = []
-        bin_path = state.OWNER_AGY_BIN if os.path.isfile(state.OWNER_AGY_BIN) else state.GUEST_AGY_BIN
+        raw_bin = state.OWNER_AGY_BIN if os.path.isfile(state.OWNER_AGY_BIN) else state.GUEST_AGY_BIN
+        bin_path = state.resolve_cli_bin(raw_bin, "agy")
         if not os.path.isfile(bin_path):
             return parsed
         try:
@@ -173,6 +181,19 @@ class AgyBackend(AgentBackend):
 
     def check_guest_auth(self) -> str:
         try:
+            if state.is_local_sandbox_mode():
+                bin_path = self._resolve_guest_bin(state.GUEST_AGY_BIN, state.OWNER_AGY_BIN, "agy")
+                if not os.path.isfile(bin_path):
+                    return "未就绪"
+                p = subprocess.run(
+                    [bin_path, "login", "--status"],
+                    env=sandbox.build_local_sandbox_env(),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                return "已登录" if p.returncode == 0 else "未登录"
             p = subprocess.run(
                 [
                     state.SYSTEMD_RUN_BIN,

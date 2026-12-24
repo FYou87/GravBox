@@ -66,7 +66,7 @@ def _normalize_media_path(
         return None
     if not _is_under_allowed_roots(p, allowed_roots):
         return None
-    if require_uid is not None:
+    if require_uid is not None and os.name == "posix":
         try:
             if p.stat().st_uid != require_uid:
                 return None
@@ -217,9 +217,11 @@ def write_inbox_bytes(inbox_dir: Path, filename: str, data: bytes, chown_guest: 
     if out_path.is_symlink():
         raise RuntimeError(f"Refusing symlink target: {out_path}")
     out_path.write_bytes(data)
-    os.chmod(out_path, 0o600)
+    try:
+        os.chmod(out_path, 0o600)
+    except Exception:
+        pass
     if chown_guest:
-        uid, gid = state.get_guest_uid_gid()
-        os.chown(out_path, uid, gid)
+        state.safe_chown_guest(out_path)
     prune_inbox(inbox_dir)
     return out_path

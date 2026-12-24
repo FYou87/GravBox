@@ -595,7 +595,7 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
                     sandbox.stop_guest_unit(task.unit_name)
                 try:
                     if use_pg:
-                        os.killpg(proc.pid, signal.SIGTERM)
+                        sandbox.terminate_process_group(proc, force=False)
                     else:
                         proc.terminate()
                 except Exception:
@@ -661,7 +661,7 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
                     sandbox.stop_guest_unit(task.unit_name)
                 try:
                     if use_pg:
-                        os.killpg(proc.pid, signal.SIGTERM)
+                        sandbox.terminate_process_group(proc, force=False)
                     else:
                         proc.terminate()
                 except Exception:
@@ -670,7 +670,10 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
                     proc.wait(timeout=5)
                 except Exception:
                     try:
-                        proc.kill()
+                        if use_pg:
+                            sandbox.terminate_process_group(proc, force=True)
+                        else:
+                            proc.kill()
                     except Exception:
                         pass
                 t_out.join(timeout=2)
@@ -690,7 +693,7 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
                 sandbox.stop_guest_unit(task.unit_name)
             try:
                 if use_pg:
-                    os.killpg(proc.pid, signal.SIGTERM)
+                    sandbox.terminate_process_group(proc, force=False)
                 else:
                     proc.terminate()
             except Exception:
@@ -703,7 +706,11 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
 
     run_unsandboxed = ctx.is_owner_p2p or ctx.unsandboxed
     if ctx.chat_type == "group" and group_bus.is_enabled():
-        group_bus.pull_group_shared_files(ctx.chat_id, ctx.workspace_dir, chown_guest=not run_unsandboxed)
+        group_bus.pull_group_shared_files(
+            ctx.chat_id,
+            ctx.workspace_dir,
+            chown_guest=(not run_unsandboxed) and (not state.is_local_sandbox_mode()),
+        )
     try:
         if run_unsandboxed:
             with state.bg_tasks_lock:
@@ -745,6 +752,7 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
                 )
                 return
 
+            use_local = state.is_local_sandbox_mode()
             with state.guest_bg_semaphore:
                 with state.bg_tasks_lock:
                     if task.cancelled:
@@ -753,23 +761,39 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
                         return
                     task.status = "running"
                     task.started_at = time.time()
-                    task.unit_name = f"feishu-agy-bg-{task.task_id}"
-                with state.guest_units_lock:
-                    state.active_guest_units.add(task.unit_name)
+                    task.unit_name = "" if use_local else f"feishu-agy-bg-{task.task_id}"
+                if task.unit_name:
+                    with state.guest_units_lock:
+                        state.active_guest_units.add(task.unit_name)
                 try:
-                    cmd = backend.build_guest_cmd(
-                        prompt=sub_prompt,
-                        conv_id=None,
-                        workspace_dir=ctx.workspace_dir,
-                        unit_name=task.unit_name,
-                        model_override=eff_model,
-                        timeout_secs=state.BG_TASK_TIMEOUT_SECS,
-                    )
-                    rc, out, err = _exec_proc(cmd, None, None, use_pg=False)
+                    if use_local:
+                        cfg_m = state.cfg.get("guest_model") or state.cfg.get("model")
+                        local_model = eff_model or (str(cfg_m) if cfg_m else None)
+                        cmd = backend.build_guest_inner_cmd(
+                            prompt=sub_prompt,
+                            conv_id=None,
+                            model=local_model,
+                            timeout_secs=state.BG_TASK_TIMEOUT_SECS,
+                        )
+                        env = sandbox.build_local_sandbox_env(
+                            extra_env=backend.build_extra_env(model=local_model, is_owner_p2p=False),
+                        )
+                        rc, out, err = _exec_proc(cmd, str(ctx.workspace_dir), env, use_pg=True)
+                    else:
+                        cmd = backend.build_guest_cmd(
+                            prompt=sub_prompt,
+                            conv_id=None,
+                            workspace_dir=ctx.workspace_dir,
+                            unit_name=task.unit_name,
+                            model_override=eff_model,
+                            timeout_secs=state.BG_TASK_TIMEOUT_SECS,
+                        )
+                        rc, out, err = _exec_proc(cmd, None, None, use_pg=False)
                     ok, reply, _ = backend.parse_output(rc, out, err, None, is_owner_p2p=False)
                 finally:
-                    with state.guest_units_lock:
-                        state.active_guest_units.discard(task.unit_name)
+                    if task.unit_name:
+                        with state.guest_units_lock:
+                            state.active_guest_units.discard(task.unit_name)
     except subprocess.TimeoutExpired:
         with state.bg_tasks_lock:
             if task.cancelled:
@@ -894,7 +918,7 @@ def _run_background_subagent(task: state.BackgroundTask, ctx: state.RequestConte
                 ctx.chat_id,
                 ctx.workspace_dir,
                 extra_paths=out_imgs + out_files,
-                chown_guest=not run_unsandboxed,
+                chown_guest=(not run_unsandboxed) and (not state.is_local_sandbox_mode()),
             )
 
         # 2. Support trailing [[HANDOFF:@bot:...]] from completed background subagent
@@ -1076,8 +1100,8 @@ def cancel_background_subagent(ctx: state.RequestContext, raw_task_id: str) -> t
         sandbox.stop_guest_unit(unit)
     if proc and proc.poll() is None:
         try:
-            if is_owner:
-                os.killpg(proc.pid, signal.SIGTERM)
+            if is_owner or not unit:
+                sandbox.terminate_process_group(proc, force=False)
             else:
                 proc.terminate()
         except Exception:

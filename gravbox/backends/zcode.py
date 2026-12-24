@@ -82,23 +82,22 @@ class ZCodeBackend(AgentBackend):
             tmp.write_text(json.dumps(cloned, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             os.chmod(tmp, 0o600)
             if chown_guest:
-                uid, gid = state.get_guest_uid_gid()
-                os.chown(tmp, uid, gid)
+                state.safe_chown_guest(tmp)
             os.replace(tmp, out_path)
             os.chmod(out_path, 0o600)
             if chown_guest:
-                uid, gid = state.get_guest_uid_gid()
-                os.chown(out_path, uid, gid)
+                state.safe_chown_guest(out_path)
             return str(out_path)
         except Exception as exc:
             state.log.warning("ZCode model override file failed (%s): %s", model, exc)
             return None
 
     def build_extra_env(self, model: str | None, is_owner_p2p: bool) -> dict[str, str]:
-        home_dir = Path.home() if is_owner_p2p else Path(state.GUEST_HOME)
+        use_host_home = is_owner_p2p or (state.is_local_sandbox_mode() and not os.path.isdir(state.GUEST_HOME))
+        home_dir = Path.home() if use_host_home else Path(state.GUEST_HOME)
         env: dict[str, str] = {"ZCODE_DATA_BASE_DIR": str(home_dir)}
         if model:
-            override = self._prepare_model_override_file(home_dir, str(model).strip(), chown_guest=not is_owner_p2p)
+            override = self._prepare_model_override_file(home_dir, str(model).strip(), chown_guest=not use_host_home)
             if override:
                 env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"] = override
         return env
@@ -139,7 +138,8 @@ class ZCodeBackend(AgentBackend):
         model: str | None,
         timeout_secs: int,
     ) -> list[str]:
-        return self._build_prompt_cmd(state.OWNER_ZCODE_BIN, prompt, conv_id)
+        bin_path = self._resolve_owner_bin(state.OWNER_ZCODE_BIN, "zcode")
+        return self._build_prompt_cmd(bin_path, prompt, conv_id)
 
     def build_guest_inner_cmd(
         self,
@@ -148,9 +148,15 @@ class ZCodeBackend(AgentBackend):
         model: str | None,
         timeout_secs: int,
     ) -> list[str]:
-        return self._build_prompt_cmd(state.GUEST_ZCODE_BIN, prompt, conv_id)
+        bin_path = self._resolve_guest_bin(state.GUEST_ZCODE_BIN, state.OWNER_ZCODE_BIN, "zcode")
+        return self._build_prompt_cmd(bin_path, prompt, conv_id)
 
     def check_sandbox_ready(self) -> tuple[bool, str]:
+        if state.is_local_sandbox_mode():
+            bin_path = self._resolve_guest_bin(state.GUEST_ZCODE_BIN, state.OWNER_ZCODE_BIN, "zcode")
+            if not os.path.isfile(bin_path):
+                return False, f"local guest_zcode={bin_path}"
+            return True, ""
         if not os.path.isfile(state.SYSTEMD_RUN_BIN) or not os.path.isfile(state.GUEST_ZCODE_BIN):
             return (
                 False,
@@ -305,6 +311,18 @@ class ZCodeBackend(AgentBackend):
 
     def check_guest_auth(self) -> str:
         try:
+            if state.is_local_sandbox_mode():
+                if any((os.environ.get(k) or "").strip() for k in ("ZCODE_API_KEY", "ZAI_API_KEY", "ZHIPU_API_KEY")):
+                    return "已配置 API Key"
+                home_dir = str(Path.home())
+                cred_candidates = (
+                    os.path.join(home_dir, ".zcode", "v2", "provider_config.json"),
+                    os.path.join(home_dir, ".zcode", "v2", "credentials.json"),
+                    os.path.join(home_dir, ".zcode", "credentials.json"),
+                )
+                if any(os.path.isfile(p) for p in cred_candidates):
+                    return "已配置 (.zcode)"
+                return "未登录"
             env_file = os.path.join(state.GUEST_HOME, ".gravbox_guest.env")
             if os.path.isfile(env_file):
                 with open(env_file, encoding="utf-8", errors="ignore") as f:

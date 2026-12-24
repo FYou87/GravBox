@@ -1,0 +1,143 @@
+package com.gravbox.mobile.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.os.Build
+import com.gravbox.mobile.protocol.DevicePermissions
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+data class NodeConfig(
+    val serverWsUrl: String = "",
+    val deviceName: String = defaultDeviceName(),
+    val deviceId: String = "",
+    val deviceToken: String = "",
+    val deviceLabel: String = "",
+    val paused: Boolean = false,
+    val permissions: DevicePermissions = DevicePermissions.DEFAULT,
+) {
+    val isPaired: Boolean
+        get() = deviceId.isNotBlank() && deviceToken.isNotBlank() && serverWsUrl.isNotBlank()
+
+    companion object {
+        fun defaultDeviceName(): String {
+            val brand = Build.BRAND?.trim().orEmpty()
+            val model = Build.MODEL?.trim().orEmpty()
+            val combined = when {
+                model.isBlank() -> "Android Device"
+                brand.isBlank() || model.startsWith(brand, ignoreCase = true) -> model
+                else -> "$brand $model"
+            }
+            return combined.take(48)
+        }
+    }
+}
+
+class NodeConfigStore(context: Context) {
+    private val prefs: SharedPreferences = context.applicationContext.getSharedPreferences(
+        PREFS_NAME,
+        Context.MODE_PRIVATE,
+    )
+
+    private val _config = MutableStateFlow(loadFromPrefs())
+    val config: StateFlow<NodeConfig> = _config.asStateFlow()
+
+    val current: NodeConfig
+        get() = _config.value
+
+    @Synchronized
+    fun update(transform: (NodeConfig) -> NodeConfig): NodeConfig {
+        val next = transform(_config.value)
+        saveToPrefs(next)
+        _config.value = next
+        return next
+    }
+
+    @Synchronized
+    fun setPaused(paused: Boolean): NodeConfig = update { it.copy(paused = paused) }
+
+    @Synchronized
+    fun setPermission(key: String, enabled: Boolean): NodeConfig =
+        update { it.copy(permissions = it.permissions.withToggle(key, enabled)) }
+
+    @Synchronized
+    fun savePairing(
+        serverWsUrl: String,
+        deviceName: String,
+        deviceId: String,
+        deviceToken: String,
+        label: String,
+    ): NodeConfig = update {
+        it.copy(
+            serverWsUrl = serverWsUrl,
+            deviceName = deviceName,
+            deviceId = deviceId,
+            deviceToken = deviceToken,
+            deviceLabel = label,
+        )
+    }
+
+    @Synchronized
+    fun clearPairing(): NodeConfig = update {
+        it.copy(
+            deviceId = "",
+            deviceToken = "",
+            deviceLabel = "",
+        )
+    }
+
+    private fun loadFromPrefs(): NodeConfig {
+        val defaultName = NodeConfig.defaultDeviceName()
+        return NodeConfig(
+            serverWsUrl = prefs.getString(KEY_SERVER_WS_URL, "") ?: "",
+            deviceName = prefs.getString(KEY_DEVICE_NAME, defaultName)?.ifBlank { defaultName }
+                ?: defaultName,
+            deviceId = prefs.getString(KEY_DEVICE_ID, "") ?: "",
+            deviceToken = prefs.getString(KEY_DEVICE_TOKEN, "") ?: "",
+            deviceLabel = prefs.getString(KEY_DEVICE_LABEL, "") ?: "",
+            paused = prefs.getBoolean(KEY_PAUSED, false),
+            permissions = DevicePermissions(
+                screen = prefs.getBoolean(KEY_PERM_SCREEN, true),
+                input = prefs.getBoolean(KEY_PERM_INPUT, true),
+                notify = prefs.getBoolean(KEY_PERM_NOTIFY, true),
+                sms = prefs.getBoolean(KEY_PERM_SMS, false),
+                camera = prefs.getBoolean(KEY_PERM_CAMERA, false),
+                location = prefs.getBoolean(KEY_PERM_LOCATION, false),
+            ),
+        )
+    }
+
+    private fun saveToPrefs(cfg: NodeConfig) {
+        prefs.edit()
+            .putString(KEY_SERVER_WS_URL, cfg.serverWsUrl)
+            .putString(KEY_DEVICE_NAME, cfg.deviceName)
+            .putString(KEY_DEVICE_ID, cfg.deviceId)
+            .putString(KEY_DEVICE_TOKEN, cfg.deviceToken)
+            .putString(KEY_DEVICE_LABEL, cfg.deviceLabel)
+            .putBoolean(KEY_PAUSED, cfg.paused)
+            .putBoolean(KEY_PERM_SCREEN, cfg.permissions.screen)
+            .putBoolean(KEY_PERM_INPUT, cfg.permissions.input)
+            .putBoolean(KEY_PERM_NOTIFY, cfg.permissions.notify)
+            .putBoolean(KEY_PERM_SMS, cfg.permissions.sms)
+            .putBoolean(KEY_PERM_CAMERA, cfg.permissions.camera)
+            .putBoolean(KEY_PERM_LOCATION, cfg.permissions.location)
+            .apply()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "gravbox_mobile_node_prefs"
+        private const val KEY_SERVER_WS_URL = "server_ws_url"
+        private const val KEY_DEVICE_NAME = "device_name"
+        private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_DEVICE_TOKEN = "device_token"
+        private const val KEY_DEVICE_LABEL = "device_label"
+        private const val KEY_PAUSED = "paused"
+        private const val KEY_PERM_SCREEN = "perm_screen"
+        private const val KEY_PERM_INPUT = "perm_input"
+        private const val KEY_PERM_NOTIFY = "perm_notify"
+        private const val KEY_PERM_SMS = "perm_sms"
+        private const val KEY_PERM_CAMERA = "perm_camera"
+        private const val KEY_PERM_LOCATION = "perm_location"
+    }
+}

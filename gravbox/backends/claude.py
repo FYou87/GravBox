@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import subprocess
 
-from .. import state
+from .. import sandbox, state
 from .base import AgentBackend
 
 _CLAUDE_INVALID_CONV_PHRASES = (
@@ -67,7 +68,8 @@ class ClaudeBackend(AgentBackend):
         model: str | None,
         timeout_secs: int,
     ) -> list[str]:
-        return self._build_print_cmd(state.OWNER_CLAUDE_BIN, prompt, conv_id, model)
+        bin_path = self._resolve_owner_bin(state.OWNER_CLAUDE_BIN, "claude")
+        return self._build_print_cmd(bin_path, prompt, conv_id, model)
 
     def build_guest_inner_cmd(
         self,
@@ -76,9 +78,15 @@ class ClaudeBackend(AgentBackend):
         model: str | None,
         timeout_secs: int,
     ) -> list[str]:
-        return self._build_print_cmd(state.GUEST_CLAUDE_BIN, prompt, conv_id, model)
+        bin_path = self._resolve_guest_bin(state.GUEST_CLAUDE_BIN, state.OWNER_CLAUDE_BIN, "claude")
+        return self._build_print_cmd(bin_path, prompt, conv_id, model)
 
     def check_sandbox_ready(self) -> tuple[bool, str]:
+        if state.is_local_sandbox_mode():
+            bin_path = self._resolve_guest_bin(state.GUEST_CLAUDE_BIN, state.OWNER_CLAUDE_BIN, "claude")
+            if not os.path.isfile(bin_path):
+                return False, f"local guest_claude={bin_path}"
+            return True, ""
         if not os.path.isfile(state.SYSTEMD_RUN_BIN) or not os.path.isfile(state.GUEST_CLAUDE_BIN):
             return (
                 False,
@@ -166,6 +174,28 @@ class ClaudeBackend(AgentBackend):
 
     def check_guest_auth(self) -> str:
         try:
+            if state.is_local_sandbox_mode():
+                if (os.environ.get("ANTHROPIC_API_KEY") or "").strip():
+                    return "已配置 API Key"
+                home_dir = str(Path.home())
+                cred_candidates = (
+                    os.path.join(home_dir, ".claude", ".credentials.json"),
+                    os.path.join(home_dir, ".claude.json"),
+                )
+                if any(os.path.isfile(p) for p in cred_candidates):
+                    return "已登录 (.claude)"
+                bin_path = self._resolve_guest_bin(state.GUEST_CLAUDE_BIN, state.OWNER_CLAUDE_BIN, "claude")
+                if not os.path.isfile(bin_path):
+                    return "未就绪"
+                p = subprocess.run(
+                    [bin_path, "auth", "status"],
+                    env=sandbox.build_local_sandbox_env(),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                return "已登录" if p.returncode == 0 else "未登录"
             env_file = os.path.join(state.GUEST_HOME, ".gravbox_guest.env")
             if os.path.isfile(env_file):
                 with open(env_file, encoding="utf-8", errors="ignore") as f:

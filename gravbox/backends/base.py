@@ -77,19 +77,38 @@ class AgentBackend(ABC):
         """Optional per-invocation extra environment variables (e.g., per-model config overrides)."""
         return {}
 
+    @staticmethod
+    def _resolve_owner_bin(configured: str, cmd_name: str) -> str:
+        return state.resolve_cli_bin(configured, cmd_name)
+
+    @staticmethod
+    def _resolve_guest_bin(guest_configured: str, owner_configured: str, cmd_name: str) -> str:
+        if state.is_local_sandbox_mode():
+            if guest_configured and os.path.isfile(guest_configured):
+                return guest_configured
+            if owner_configured and os.path.isfile(owner_configured):
+                return owner_configured
+            return state.resolve_cli_bin(guest_configured, cmd_name)
+        return guest_configured
+
     def build_owner_env(self, model: str | None = None) -> dict[str, str]:
         env = os.environ.copy()
         owner_home = str(Path.home())
         use_unified_guest_home = state.is_unified_brain_enabled() and os.path.isdir(state.GUEST_HOME)
         eff_home = state.GUEST_HOME if use_unified_guest_home else owner_home
         env["HOME"] = eff_home
+        path_parts = [f"{owner_home}/.local/bin"]
         if use_unified_guest_home:
             env["XDG_DATA_HOME"] = f"{eff_home}/.local/share"
             env["XDG_CONFIG_HOME"] = f"{eff_home}/.config"
             env["XDG_CACHE_HOME"] = f"{eff_home}/.cache"
-            env["PATH"] = f"{owner_home}/.local/bin:{eff_home}/.local/bin:{env.get('PATH', '')}"
-        else:
-            env["PATH"] = f"{owner_home}/.local/bin:{env.get('PATH', '')}"
+            path_parts.append(f"{eff_home}/.local/bin")
+        prefix = (os.environ.get("PREFIX") or "").strip()
+        if prefix:
+            path_parts.append(f"{prefix}/bin")
+        if env.get("PATH"):
+            path_parts.append(env["PATH"])
+        env["PATH"] = os.pathsep.join(path_parts)
         env["NO_PROXY"] = "*"
         env.update(self.build_extra_env(model=model, is_owner_p2p=not use_unified_guest_home))
         return env
@@ -126,6 +145,8 @@ class AgentBackend(ABC):
         )
 
     def check_sandbox_ready(self) -> tuple[bool, str]:
+        if state.is_local_sandbox_mode():
+            return True, ""
         if not os.path.isfile(state.SYSTEMD_RUN_BIN):
             return False, f"missing systemd-run binary: {state.SYSTEMD_RUN_BIN}"
         return True, ""
@@ -218,9 +239,7 @@ class AgentBackend(ABC):
     @staticmethod
     def _restore_group_guest_ownership(workspace_dir: Path) -> None:
         """Best-effort keep shared group MEMORY.md, shared/, & media writable by GUEST_USER after an unsandboxed owner turn."""
-        try:
-            uid, gid = state.get_guest_uid_gid()
-        except Exception:
+        if state.is_local_sandbox_mode():
             return
         targets = [
             workspace_dir / "MEMORY.md",
@@ -230,8 +249,7 @@ class AgentBackend(ABC):
         ]
         for t in targets:
             try:
-                if t.exists() and not t.is_symlink():
-                    os.chown(t, uid, gid)
+                state.safe_chown_guest(t)
             except Exception:
                 pass
         for sub in (workspace_dir / "shared", workspace_dir / "media" / "out"):
@@ -245,9 +263,9 @@ class AgentBackend(ABC):
                         if child.is_symlink():
                             continue
                         if child.is_file():
-                            os.chown(child, uid, gid)
+                            state.safe_chown_guest(child)
                         elif child.is_dir() and depth < 6 and child.name not in (".git", "node_modules", "__pycache__"):
-                            os.chown(child, uid, gid)
+                            state.safe_chown_guest(child)
                             stack.append((child, depth + 1))
             except Exception:
                 pass
@@ -259,7 +277,7 @@ class AgentBackend(ABC):
         restore ownership of any newly created/root-owned CLI session files back to `GUEST_USER`
         so subsequent sandboxed turns can seamlessly read & write the same conversation DB.
         """
-        if not state.is_unified_brain_enabled():
+        if not state.is_unified_brain_enabled() or state.is_local_sandbox_mode():
             return
         try:
             uid, gid = state.get_guest_uid_gid()
@@ -285,7 +303,7 @@ class AgentBackend(ABC):
             try:
                 st = target.lstat()
                 if st.st_uid != uid or st.st_gid != gid:
-                    os.chown(target, uid, gid)
+                    state.safe_chown_guest(target)
             except Exception:
                 continue
             stack: list[tuple[Path, int]] = [(target, 0)]
@@ -305,7 +323,7 @@ class AgentBackend(ABC):
                     try:
                         st_c = child.lstat()
                         if st_c.st_uid != uid or st_c.st_gid != gid:
-                            os.chown(child, uid, gid)
+                            state.safe_chown_guest(child)
                     except Exception:
                         continue
                     if child.is_dir() and depth < 6:
@@ -471,6 +489,57 @@ class AgentBackend(ABC):
         if not ready:
             state.log.error("Sandbox not ready (%s): %s", self.name, reason)
             return False, "⚠️ 沙箱运行环境未就绪，请联系管理员检查。", conv_id
+
+        if state.is_local_sandbox_mode():
+            cfg_model = state.cfg.get("guest_model") or state.cfg.get("model")
+            eff_model = str(model) if model else (str(cfg_model) if cfg_model else None)
+            inner_cmd = self.build_guest_inner_cmd(
+                prompt=prompt,
+                conv_id=conv_id,
+                model=eff_model,
+                timeout_secs=eff_timeout,
+            )
+            env = sandbox.build_local_sandbox_env(
+                extra_env=self.build_extra_env(model=eff_model, is_owner_p2p=False),
+            )
+            with state.guest_semaphore:
+                if state.is_unified_brain_enabled() and conv_id:
+                    self.prepare_unified_brain_session(conv_id, ctx.workspace_dir)
+                proc: subprocess.Popen | None = None
+                try:
+                    proc = subprocess.Popen(
+                        inner_cmd,
+                        cwd=str(ctx.workspace_dir),
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        start_new_session=True,
+                    )
+                    out, err = proc.communicate(timeout=eff_timeout + 10)
+                except subprocess.TimeoutExpired:
+                    sandbox.terminate_process_group(proc, force=False)
+                    if proc is not None:
+                        try:
+                            proc.communicate(timeout=5)
+                        except Exception:
+                            sandbox.terminate_process_group(proc, force=True)
+                            try:
+                                proc.communicate(timeout=2)
+                            except Exception:
+                                pass
+                    return (
+                        False,
+                        f"⏱️ 本轮处理超过 {eff_timeout // 60} 分钟暂未完成（已保留当前会话上下文）。可直接回复「继续」接着跑，或发 `/task <任务>` 转后台子 Agent（上限 {state.BG_TASK_TIMEOUT_SECS // 60} 分钟且不阻塞对话）。",
+                        conv_id,
+                    )
+                except Exception as exc:
+                    if proc is not None and proc.poll() is None:
+                        sandbox.terminate_process_group(proc, force=True)
+                    state.log.error("guest local sandbox failed (%s): %s", self.name, exc)
+                    return False, "⚠️ AI 助手服务调用失败，请稍后重试。", conv_id
+            return self.parse_output(proc.returncode, out or "", err or "", conv_id, is_owner_p2p=False)
 
         unit_name = f"feishu-agy-g-{uuid.uuid4().hex[:12]}"
         cmd = self.build_guest_cmd(

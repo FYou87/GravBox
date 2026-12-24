@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GravBox Mobile</string>
+    <string name="accessibility_service_label">GravBox Control Bridge</string>
+    <string name="accessibility_service_description">Allows your paired GravBox gateway to inspect UI structure, perform touch/text actions, and take screenshots on Android 11+ while respecting your Emergency Stop and per-capability permission toggles.</string>
+    <string name="notification_listener_label">GravBox Notification Bridge</string>
+    <string name="notification_channel_name">GravBox Peripheral Node</string>
+    <string name="notification_channel_desc">Shows live connection state to your GravBox gateway and provides a one-tap Quick Pause action.</string>
+    <string name="notif_status_connected">Connected</string>
+    <string name="notif_status_connecting">Connecting...</string>
+    <string name="notif_status_pairing">Pairing...</string>
+    <string name="notif_status_paused">Paused (Emergency Stop)</string>
+    <string name="notif_status_revoked">Revoked by gateway</string>
+    <string name="notif_status_error">Connection error</string>
+    <string name="notif_status_disconnected">Disconnected</string>
+    <string name="notif_action_pause">Quick Pause</string>
+    <string name="notif_action_resume">Resume</string>
+</resources>

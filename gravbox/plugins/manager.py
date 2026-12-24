@@ -336,6 +336,7 @@ class PluginManager:
                     "commands": sorted(p.commands or ()),
                     "description": p.description,
                     "source": self._sources.get(p.name, "runtime"),
+                    "has_agent_instructions": bool(str(getattr(p, "agent_instructions", "") or "").strip()),
                 }
                 for p in self._plugins
             ]
@@ -383,6 +384,143 @@ class PluginManager:
                 )
                 return True, err_txt, "插件异常"
         return False, "", None
+
+    def build_agent_plugins_context(self, ctx: state.RequestContext) -> str:
+        """
+        Build a compact prompt block advertising authorized loaded plugins for Agent discovery.
+        Strict RBAC: `scope == "owner"` plugins are NEVER exposed outside `ctx.is_owner_p2p`.
+        """
+        with state.cfg_lock:
+            p_cfg = state.cfg.get("plugins")
+        if isinstance(p_cfg, dict) and not bool(p_cfg.get("agent_discovery", True)):
+            return ""
+
+        with self._lock:
+            plugins = list(self._plugins)
+
+        entries: list[str] = []
+        for p in plugins:
+            # Fail-closed RBAC: only `scope == "all"` is visible outside Owner p2p
+            if p.scope != "all" and not ctx.is_owner_p2p:
+                continue
+            cmds = sorted(p.commands or ())
+            instr = str(getattr(p, "agent_instructions", "") or "").strip()
+            if not cmds and not instr:
+                continue
+            desc = str(getattr(p, "description", "") or "").strip()
+            cmds_txt = ", ".join(f"`{c}`" for c in cmds) if cmds else "无指令"
+            header = f"- **{p.name}** ({cmds_txt})"
+            if desc:
+                header += f"：{desc}"
+            if instr:
+                entries.append(f"{header}\n  说明：{instr[:600]}")
+            else:
+                entries.append(header)
+
+        if not entries:
+            return ""
+
+        if ctx.is_owner_p2p:
+            usage_line = (
+                "调用方式：可在回复中输出 `[[PLUGIN:/指令 参数]]`（系统自动按当前权限执行并附回结果），"
+                "也可在宿主机命令行执行 `python3 -m gravbox.plugin_ctl list` / `python3 -m gravbox.plugin_ctl run <指令> [参数...]` "
+                "或各插件说明中注明的工具 CLI。仅在确实需要插件能力时再调用。"
+            )
+        else:
+            usage_line = (
+                "调用方式：如需调用上述授权指令，可在回复中输出 `[[PLUGIN:/指令 参数]]`"
+                "（系统将按当前权限执行并附回结果）。仅在确实需要插件能力时再调用。"
+            )
+
+        body = "\n".join(entries)
+        return (
+            "[当前权限可用的已加载插件能力]\n"
+            f"{body}\n"
+            f"{usage_line}\n"
+            "[/当前权限可用的已加载插件能力]"
+        )
+
+    def run_before_agent_run(
+        self,
+        ctx: state.RequestContext,
+        prompt: str,
+        model: str | None,
+        api: PluginAPI,
+    ) -> tuple[bool, str, str | None, str, str | None]:
+        """
+        Run `on_before_agent_run` hooks across authorized plugins.
+        Returns `(blocked, reply, title, final_prompt, final_model)`.
+        """
+        with self._lock:
+            plugins = list(self._plugins)
+        cur_prompt = prompt
+        cur_model = model
+        for p in plugins:
+            if p.scope != "all" and not ctx.is_owner_p2p:
+                continue
+            try:
+                res = p.on_before_agent_run(ctx, cur_prompt, cur_model, api)
+            except Exception as exc:
+                state.log.exception("Plugin %s on_before_agent_run error: %s", p.name, exc)
+                continue
+            if not isinstance(res, dict):
+                continue
+            if "prompt" in res and isinstance(res["prompt"], str):
+                cur_prompt = res["prompt"]
+            if "model" in res and isinstance(res["model"], str):
+                cur_model = res["model"].strip()
+            if res.get("block"):
+                blk_reply = str(res.get("reply") or "").strip()
+                raw_title = res.get("title")
+                blk_title = str(raw_title).strip() if isinstance(raw_title, str) and raw_title.strip() else None
+                return True, blk_reply, blk_title, cur_prompt, cur_model
+        return False, "", None, cur_prompt, cur_model
+
+    def invoke_plugin_command_for_agent(
+        self,
+        ctx: state.RequestContext,
+        raw_cmd_line: str,
+        api: PluginAPI,
+    ) -> tuple[bool, str, str | None]:
+        """
+        Invoke a loaded plugin command on behalf of an Agent (`[[PLUGIN:/cmd args]]` or `plugin_ctl`).
+        Strictly rejects empty input, core reserved commands, and any owner-scoped plugin outside Owner p2p.
+        """
+        clean = (raw_cmd_line or "").strip()
+        if not clean:
+            return False, "", None
+        parts = clean.split()
+        cmd = parts[0].lower()
+        if cmd in CORE_RESERVED_COMMANDS or cmd in state.OWNER_ONLY_CMDS:
+            state.log.warning(
+                "Rejected agent plugin invocation of reserved command %r (owner_p2p=%s)",
+                cmd,
+                ctx.is_owner_p2p,
+            )
+            return False, "", None
+
+        with self._lock:
+            plugin = self._cmd_map.get(cmd)
+            is_owner_cmd = cmd in self._owner_commands
+            has_legacy = any(isinstance(p, _LegacyCustomCommandsPlugin) for p in self._plugins)
+
+        if plugin is None:
+            if not (ctx.is_owner_p2p and has_legacy):
+                return False, "", None
+            return self.dispatch_command(ctx, cmd, parts, clean, api, scope_filter="owner")
+
+        if (plugin.scope != "all" or is_owner_cmd) and not ctx.is_owner_p2p:
+            state.log.warning(
+                "Blocked unauthorized agent plugin invocation %r (plugin=%s scope=%s owner_p2p=%s)",
+                cmd,
+                plugin.name,
+                plugin.scope,
+                ctx.is_owner_p2p,
+            )
+            return False, "", None
+
+        scope_filter = None if ctx.is_owner_p2p else "all"
+        return self.dispatch_command(ctx, cmd, parts, clean, api, scope_filter=scope_filter)
 
     def run_before_prompt(
         self,

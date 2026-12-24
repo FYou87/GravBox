@@ -64,6 +64,28 @@ BACKENDS: list[tuple[str, str, str, str]] = [
 BACKEND_MAP = {item[0]: item for item in BACKENDS}
 
 
+def _is_android_termux() -> bool:
+    if (os.environ.get("TERMUX_VERSION") or "").strip():
+        return True
+    if "com.termux" in (os.environ.get("PREFIX") or ""):
+        return True
+    return os.path.exists("/data/data/com.termux")
+
+
+def _resolve_sandbox_mode(raw_mode: str | None) -> str:
+    mode = (raw_mode or "auto").strip().lower()
+    if mode not in ("auto", "systemd", "local"):
+        raise ValueError(f"Unsupported sandbox_mode {mode!r}; choose from auto, systemd, local")
+    if mode in ("systemd", "local"):
+        return mode
+    if _is_android_termux():
+        return "local"
+    systemd_bin = os.environ.get("SYSTEMD_RUN_BIN", "/usr/bin/systemd-run")
+    if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() == 0 and os.path.isfile(systemd_bin):
+        return "systemd"
+    return "local"
+
+
 def _prompt(msg: str, default: str = "", secret: bool = False) -> str:
     suffix = f" [{default}]" if default and not secret else ""
     prompt_str = f"{msg}{suffix}: "
@@ -184,6 +206,10 @@ def run_wizard(args: argparse.Namespace) -> dict:
         raw_inacc = _prompt("额外对访客沙箱隐藏的宿主机路径（逗号分隔，可留空）", default="")
         extra_inacc = [x.strip() for x in raw_inacc.split(",") if x.strip()]
 
+    raw_sandbox_mode = getattr(args, "sandbox_mode", None) or "auto"
+    sandbox_mode = _resolve_sandbox_mode(raw_sandbox_mode)
+    is_termux = _is_android_termux()
+
     enable_sysinfo = bool(args.enable_sysinfo)
     if interactive and not args.enable_sysinfo:
         ans_pl = _prompt("是否立即启用示例管理员插件 plugins/sysinfo.py (/ping, /sysinfo)？(y/n)", default="y").lower()
@@ -210,6 +236,10 @@ def run_wizard(args: argparse.Namespace) -> dict:
             "config": {},
         },
     }
+    if sandbox_mode == "local":
+        cfg["sandbox_mode"] = "local"
+    elif str(raw_sandbox_mode).strip().lower() == "systemd":
+        cfg["sandbox_mode"] = "systemd"
     if guest_backend != owner_backend:
         cfg["owner_backend"] = owner_backend
         cfg["guest_backend"] = guest_backend
@@ -235,22 +265,36 @@ def run_wizard(args: argparse.Namespace) -> dict:
 
     print("\n================ GravBox 初始化完成 ================")
     print(f"- 配置文件：  {cfg_path} (权限 0600)")
+    print(f"- 运行模式：  {sandbox_mode}" + (" (Android/Termux)" if is_termux else ""))
     print(f"- 管理员后端：{owner_backend} ({BACKEND_MAP[owner_backend][1]})")
     print(f"- 沙箱后端：  {guest_backend} ({BACKEND_MAP[guest_backend][1]})")
     if seeded:
         print(f"- 已初始化模板：{', '.join(seeded)}")
     print("\n下一步（按顺序执行）：")
-    print(f"  1. 初始化 Linux 沙箱用户与二进制： sudo bash scripts/setup_guest.sh --backend {setup_flag}")
-    print(f"  2. 管理员账号授权：               {owner_auth_hint}")
-    print(f"  3. 沙箱访客账号授权：             {guest_auth_hint}")
-    print("  4. 安装并启动 systemd 服务：      详见 docs/DEPLOYMENT.md")
+    if sandbox_mode == "local":
+        print(f"  1. 完成 CLI 账号授权（无需 root / agy-guest）： {owner_auth_hint}")
+        print("  2. 启动 GravBox（Android Termux 推荐带保活锁）： termux-wake-lock && bash start_termux.sh")
+        print("     或直接运行：                                  python3 bot.py")
+        print("  3. 可选：启动手机控制台 PWA（127.0.0.1:8765）：   python3 -m gravbox.mobile_node")
+        print("  4. Android 12+ 保活与无线 ADB 指南：             详见 docs/ANDROID_TERMUX.md")
+    else:
+        print(f"  1. 初始化 Linux 沙箱用户与二进制： sudo bash scripts/setup_guest.sh --backend {setup_flag}")
+        print(f"  2. 管理员账号授权：               {owner_auth_hint}")
+        print(f"  3. 沙箱访客账号授权：             {guest_auth_hint}")
+        print("  4. 安装并启动 systemd 服务：      详见 docs/DEPLOYMENT.md")
     return cfg
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="GravBox interactive first-time deployment wizard")
-    parser.add_argument("--backend", help="Default / Admin backend: agy, opencode, codex, claude, dsh")
+    parser.add_argument("--backend", help="Default / Admin backend: agy, opencode, codex, claude, dsh, zcode")
     parser.add_argument("--guest-backend", help="Optional separate Guest/Group sandbox backend")
+    parser.add_argument(
+        "--sandbox-mode",
+        choices=("auto", "systemd", "local"),
+        default="auto",
+        help="Sandbox execution mode: auto (default), systemd (Linux root), or local (Android Termux / non-root)",
+    )
     parser.add_argument("--app-id", help="Feishu App ID")
     parser.add_argument("--app-secret", help="Feishu App Secret")
     parser.add_argument("--owner-open-id", help="Comma-separated Owner Feishu open_id(s)")

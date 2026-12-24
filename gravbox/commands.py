@@ -121,9 +121,10 @@ def handle_admin_command(
             for item in loaded:
                 cmds_txt = ", ".join(f"`{c}`" for c in item["commands"]) or "（仅 Hook）"
                 scope_badge = "🔒Owner" if item["scope"] == "owner" else "🌐All"
+                agent_badge = " | 🤖Agent指南" if item.get("has_agent_instructions") else ""
                 desc = f" — {item['description']}" if item["description"] else ""
                 lines.append(
-                    f"- **{item['name']}** `v{item['version']}` | {scope_badge} | 指令：{cmds_txt}{desc} (`{item['source']}`)"
+                    f"- **{item['name']}** `v{item['version']}` | {scope_badge}{agent_badge} | 指令：{cmds_txt}{desc} (`{item['source']}`)"
                 )
         if errors:
             lines.append("\n**加载失败**")
@@ -824,11 +825,17 @@ def handle_builtin_command(
         cur_m = models.get_session_model(ctx) or "默认"
         plugin_cnt = len(plugin_manager.list_plugins())
         brain_mode_txt = "单脑软隔离 (`unified_brain`)" if state.is_unified_brain_enabled() else "多会话隔离"
+        sandbox_mode = getattr(state, "get_sandbox_mode", lambda: "systemd")()
+        sandbox_acct_txt = (
+            f"本地模式（`{sandbox_mode}`）"
+            if sandbox_mode == "local"
+            else f"沙箱账号 `{state.GUEST_USER}`"
+        )
         msg = (
             f"- 机器人在线时长：**{up_min} 分钟** | 后端：{backend_desc} | 插件：**{plugin_cnt}** 个\n"
-            f"- 记忆模式：{brain_mode_txt} | 当前会话 ID：`{cid}`（全站活跃会话数：{total_sessions}）\n"
+            f"- 记忆模式：{brain_mode_txt} | 沙箱模式：`{sandbox_mode}` | 当前会话 ID：`{cid}`（全站活跃会话数：{total_sessions}）\n"
             f"- 当前模型：`{cur_m}` | 运行中后台子 Agent：**{active_bg}** 个\n"
-            f"- 多用户隔离：已登记 **{u_cnt}** 用户 / **{g_cnt}** 群聊 | 沙箱账号 `{state.GUEST_USER}`：`{guest_auth}`"
+            f"- 多用户隔离：已登记 **{u_cnt}** 用户 / **{g_cnt}** 群聊 | {sandbox_acct_txt}：`{guest_auth}`"
             f"{svc_line}"
         )
         return True, msg, "运行状态"

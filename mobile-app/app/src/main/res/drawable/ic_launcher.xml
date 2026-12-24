@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Dark slate rounded background -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M24,6 L84,6 C93.94,6 102,14.06 102,24 L102,84 C102,93.94 93.94,102 84,102 L24,102 C14.06,102 6,93.94 6,84 L6,24 C6,14.06 14.06,6 24,6 Z" />
+
+    <!-- Outer teal frame -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M28,22 L80,22 C83.31,22 86,24.69 86,28 L86,80 C86,83.31 83.31,86 80,86 L28,86 C24.69,86 22,83.31 22,80 L22,28 C22,24.69 24.69,22 28,22 Z"
+        android:strokeWidth="4.5"
+        android:strokeColor="#00D6B9" />
+
+    <!-- Stylized G emblem -->
+    <path
+        android:fillColor="#00D6B9"
+        android:pathData="M54,34 C42.95,34 34,42.95 34,54 C34,65.05 42.95,74 54,74 C63.65,74 71.72,67.17 73.59,58.08 L74,56 L74,52 L54,52 L54,59 L65.2,59 C63.48,63.68 59.1,67 54,67 C46.82,67 41,61.18 41,54 C41,46.82 46.82,41 54,41 C57.8,41 61.22,42.63 63.6,45.23 L68.8,40.4 C65.12,36.46 59.85,34 54,34 Z" />
+</vector>

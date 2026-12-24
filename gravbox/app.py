@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import re
 import signal
 import sys
 import threading
@@ -15,10 +17,57 @@ from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
 
 from . import backends, commands, feishu_io, media, memory_bridge, models, sandbox, state, subagents, workspace
 from .coalescer import MAX_MERGED_FILES, MAX_MERGED_IMAGES, MergedBatch, QueuedMessage, message_coalescer
-from .group_bus import extract_handoff_requests, group_bus
+from .group_bus import extract_handoff_requests, group_bus, is_placeholder_directive_body, iter_balanced_directives
 from .plugins import plugin_manager
 
 _bus_stop_ev = threading.Event()
+_android_gateway: Any = None
+
+
+def _should_chown_guest(is_unsandboxed: bool) -> bool:
+    if is_unsandboxed:
+        return False
+    if getattr(state, "is_local_sandbox_mode", lambda: False)():
+        return False
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def extract_plugin_invocations(text: str) -> tuple[str, list[str]]:
+    """
+    Extract up to 2 genuine `[[PLUGIN:/cmd ...]]` directives outside Markdown fenced code
+    blocks and inline backticks, returning `(cleaned_text, cmd_lines)`.
+    """
+    if not text or "[[PLUGIN:" not in text:
+        return text, []
+    matches = iter_balanced_directives(text, "[[PLUGIN:")
+    if not matches:
+        return text, []
+    found: list[str] = []
+    out_parts: list[str] = []
+    last = 0
+    for start, end, inner in matches:
+        out_parts.append(text[last:start])
+        cmd_line = (inner or "").strip()
+        parts = cmd_line.split()
+        first_tok = parts[0] if parts else ""
+        is_valid = (
+            bool(cmd_line)
+            and not is_placeholder_directive_body(cmd_line)
+            and first_tok.startswith("/")
+            and len(first_tok) > 1
+            and first_tok != "/指令"
+            and "\n" not in cmd_line
+            and "\r" not in cmd_line
+        )
+        if not is_valid:
+            out_parts.append(text[start:end])
+        else:
+            if len(found) < 2:
+                found.append(cmd_line)
+        last = end
+    out_parts.append(text[last:])
+    cleaned = re.sub(r"\n{3,}", "\n\n", "".join(out_parts)).strip()
+    return cleaned, found
 
 
 def run_agent(
@@ -203,7 +252,7 @@ def _process_message_locked(
     eff_api = api or commands.build_plugin_api()
     plugin_manager.ensure_loaded(api=eff_api)
 
-    chown_guest = not ctx.is_owner_p2p
+    chown_guest = _should_chown_guest(ctx.is_owner_p2p)
     eff_img_sources = image_sources if image_sources is not None else [(msg_id, ik) for ik in (image_keys or [])]
     img_paths: list[str] = []
     img_errs: list[str] = []
@@ -306,15 +355,16 @@ def _process_message_locked(
     ub_cfg = state.get_unified_brain_config() if unified_mode else {}
     pending_cursors: list[tuple[str, int, float]] = []
 
+    chown_shared = _should_chown_guest(run_unsandboxed)
     if ctx.chat_type == "group":
         if group_bus.is_enabled():
-            group_bus.pull_group_shared_files(ctx.chat_id, ctx.workspace_dir, chown_guest=not run_unsandboxed)
+            group_bus.pull_group_shared_files(ctx.chat_id, ctx.workspace_dir, chown_guest=chown_shared)
             if img_paths or rx_file_paths:
                 group_bus.push_group_shared_files(
                     ctx.chat_id,
                     ctx.workspace_dir,
                     extra_paths=img_paths + rx_file_paths,
-                    chown_guest=not run_unsandboxed,
+                    chown_guest=chown_shared,
                 )
         shared_ctx_block = memory_bridge.build_group_shared_context_block(ctx.chat_id)
         roster_block = group_bus.format_online_bots_block()
@@ -546,8 +596,33 @@ def _process_message_locked(
         if bg_status_block:
             agent_prompt = f"{bg_status_block}\n\n{agent_prompt}"
 
+    # Inject authorized plugin capabilities for Agent discovery (strictly scoped by plugin.scope)
+    if not is_banter:
+        plugins_ctx_block = plugin_manager.build_agent_plugins_context(ctx)
+        if plugins_ctx_block and "[当前权限可用的已加载插件能力]" not in agent_prompt:
+            agent_prompt = f"{plugins_ctx_block}\n\n{agent_prompt}"
+
     # Plugin pre-prompt middleware (strictly scoped by plugin.scope)
     agent_prompt = plugin_manager.run_before_prompt(ctx, agent_prompt, eff_api)
+
+    # Plugin pre-execution hook (may block turn cleanly or override prompt/model; strictly scoped by plugin.scope)
+    session_model = models.get_session_model(ctx)
+    blocked, blk_reply, blk_title, agent_prompt, model_override = plugin_manager.run_before_agent_run(
+        ctx, agent_prompt, session_model, eff_api
+    )
+    if blocked:
+        feishu_io.send_reply(
+            ctx.chat_id,
+            msg_id if not handoff_meta else "",
+            blk_reply or "⚠️ 本轮请求已被插件拦截。",
+            title=blk_title,
+            template="orange",
+            image_allowed_roots=ctx.image_allowed_roots if ctx.is_owner_p2p else (),
+            file_allowed_roots=ctx.file_allowed_roots if ctx.is_owner_p2p else (),
+            strict_no_symlink=not ctx.is_owner_p2p,
+            base_dir=ctx.workspace_dir,
+        )
+        return True
 
     conv_key = state.resolve_conv_storage_key(ctx)
     with state.sessions_lock:
@@ -590,14 +665,21 @@ def _process_message_locked(
 
     hint_t = threading.Thread(target=_notify_slow, daemon=True)
     hint_t.start()
+    has_model_override = model_override != session_model
     try:
-        ok, reply, new_cid = run_agent(agent_prompt, conv_id, ctx)
+        if has_model_override:
+            ok, reply, new_cid = run_agent(agent_prompt, conv_id, ctx, model_override=model_override)
+        else:
+            ok, reply, new_cid = run_agent(agent_prompt, conv_id, ctx)
 
         # STRICT ALLOWLIST: ONLY retry with a fresh conversation if the error explicitly
         # indicates the saved conversation ID itself does not exist / is corrupted.
         if not ok and conv_id and backend.is_invalid_conversation_error(reply):
             state.log.warning("saved conv=%s invalid (%s), retrying fresh conversation", conv_id[:8], reply[:120])
-            ok, reply, new_cid = run_agent(agent_prompt, None, ctx)
+            if has_model_override:
+                ok, reply, new_cid = run_agent(agent_prompt, None, ctx, model_override=model_override)
+            else:
+                ok, reply, new_cid = run_agent(agent_prompt, None, ctx)
     finally:
         done_ev.set()
 
@@ -655,11 +737,12 @@ def _process_message_locked(
         return False
 
     guest_req_uid: int | None = None
-    if not run_unsandboxed:
-        try:
-            guest_req_uid = state.get_guest_uid_gid()[0]
-        except Exception:
-            guest_req_uid = None
+    if not run_unsandboxed and not getattr(state, "is_local_sandbox_mode", lambda: False)():
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            try:
+                guest_req_uid = state.get_guest_uid_gid()[0]
+            except Exception:
+                guest_req_uid = None
 
     handoff_footer = ""
     out_imgs_for_bus: list[str] = []
@@ -686,6 +769,22 @@ def _process_message_locked(
                     else f"⚠️ 未能自动派发后台任务：{sp_err}"
                 )
 
+        # 1b. Check for Agent-triggered plugin invocations [[PLUGIN:/cmd args]] (strict RBAC)
+        reply, plugin_cmds = extract_plugin_invocations(reply)
+        if plugin_cmds:
+            plg_sections: list[str] = []
+            for cmd_line in plugin_cmds:
+                p_ok, p_out, p_title = plugin_manager.invoke_plugin_command_for_agent(ctx, cmd_line, eff_api)
+                if p_ok and p_out:
+                    p_body = p_out.strip()
+                    if p_title and p_title.strip():
+                        plg_sections.append(f"**{p_title.strip()}**\n{p_body}")
+                    else:
+                        plg_sections.append(p_body)
+            if plg_sections:
+                joined_plg = "\n\n".join(plg_sections)
+                reply = f"{reply}\n\n---\n{joined_plg}" if reply else joined_plg
+
         # 2. Mirror group `./shared/` and verified outbound deliverables BEFORE enqueuing handoffs
         if ctx.chat_type == "group" and group_bus.is_enabled():
             if ctx.image_allowed_roots:
@@ -708,7 +807,7 @@ def _process_message_locked(
                 ctx.chat_id,
                 ctx.workspace_dir,
                 extra_paths=out_imgs_for_bus + out_files_for_bus,
-                chown_guest=not run_unsandboxed,
+                chown_guest=chown_shared,
             )
 
         # 3. Check for multi-bot group handoff directive [[HANDOFF:@bot:task]] (group chats only, skipped in banter)
@@ -1445,15 +1544,25 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
 
 
 def _handle_shutdown(signum, _frame) -> None:
+    global _android_gateway
     state.log.info("Received signal %s, stopping active guest sandbox units...", signum)
     _bus_stop_ev.set()
     _clear_reactions_quiet(message_coalescer.stop())
+    if _android_gateway is not None:
+        try:
+            stop_fn = getattr(_android_gateway, "stop", None)
+            if callable(stop_fn):
+                stop_fn()
+        except Exception as exc:
+            state.log.debug("Android gateway stop ignored: %s", exc)
+        _android_gateway = None
     sandbox.stop_all_active_guest_units()
     plugin_manager.reset()
     sys.exit(0)
 
 
 def main() -> None:
+    global _android_gateway
     signal.signal(signal.SIGTERM, _handle_shutdown)
     signal.signal(signal.SIGINT, _handle_shutdown)
     state.cfg = state.load_config()
@@ -1472,6 +1581,19 @@ def main() -> None:
     owner_backend = backends.get_owner_backend()
     guest_backend = backends.get_guest_backend()
     plugin_manager.load_all(api=commands.build_plugin_api(), force=True)
+
+    agw_cfg = state.cfg.get("android_gateway")
+    if isinstance(agw_cfg, dict) and agw_cfg.get("enabled"):
+        try:
+            from . import android_gateway as _agw_mod
+
+            gw = getattr(_agw_mod, "gateway", None)
+            if gw is not None and callable(getattr(gw, "start", None)):
+                gw.start()
+                _android_gateway = gw
+                state.log.info("Android peripheral gateway started")
+        except Exception as exc:
+            state.log.warning("Failed to start Android peripheral gateway: %s", exc)
 
     if group_bus.is_enabled():
         _bus_stop_ev.clear()
@@ -1510,11 +1632,13 @@ def main() -> None:
         event_handler=event_handler,
         log_level=lark.LogLevel.WARNING,
     )
+    sandbox_mode = getattr(state, "get_sandbox_mode", lambda: "systemd")()
     state.log.info(
-        "Starting GravBox v%s (owner_backend=%s guest_backend=%s bot_handle=@%s plugins=%d guest_user=%s spaces=%s)...",
+        "Starting GravBox v%s (owner_backend=%s guest_backend=%s sandbox=%s bot_handle=@%s plugins=%d guest_user=%s spaces=%s)...",
         "2.0.0",
         owner_backend.name,
         guest_backend.name,
+        sandbox_mode,
         group_bus.get_bot_handle(),
         len(plugin_manager.list_plugins()),
         state.GUEST_USER,

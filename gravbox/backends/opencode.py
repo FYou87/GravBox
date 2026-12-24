@@ -9,7 +9,7 @@ import re
 import sqlite3
 import subprocess
 
-from .. import state
+from .. import sandbox, state
 from .base import AgentBackend
 
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._\-]+/[A-Za-z0-9._\-:#@]{1,100}$")
@@ -63,7 +63,8 @@ class OpenCodeBackend(AgentBackend):
         model: str | None,
         timeout_secs: int,
     ) -> list[str]:
-        return self._build_run_cmd(state.OWNER_OPENCODE_BIN, prompt, conv_id, model)
+        bin_path = self._resolve_owner_bin(state.OWNER_OPENCODE_BIN, "opencode")
+        return self._build_run_cmd(bin_path, prompt, conv_id, model)
 
     def build_guest_inner_cmd(
         self,
@@ -72,9 +73,15 @@ class OpenCodeBackend(AgentBackend):
         model: str | None,
         timeout_secs: int,
     ) -> list[str]:
-        return self._build_run_cmd(state.GUEST_OPENCODE_BIN, prompt, conv_id, model)
+        bin_path = self._resolve_guest_bin(state.GUEST_OPENCODE_BIN, state.OWNER_OPENCODE_BIN, "opencode")
+        return self._build_run_cmd(bin_path, prompt, conv_id, model)
 
     def check_sandbox_ready(self) -> tuple[bool, str]:
+        if state.is_local_sandbox_mode():
+            bin_path = self._resolve_guest_bin(state.GUEST_OPENCODE_BIN, state.OWNER_OPENCODE_BIN, "opencode")
+            if not os.path.isfile(bin_path):
+                return False, f"local guest_opencode={bin_path}"
+            return True, ""
         if not os.path.isfile(state.SYSTEMD_RUN_BIN) or not os.path.isfile(state.GUEST_OPENCODE_BIN):
             return (
                 False,
@@ -92,6 +99,8 @@ class OpenCodeBackend(AgentBackend):
         if not conv_id:
             return
         db_path = Path(state.GUEST_HOME) / ".local" / "share" / "opencode" / "opencode.db"
+        if (not db_path.is_file() or db_path.is_symlink()) and state.is_local_sandbox_mode():
+            db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
         if not db_path.is_file() or db_path.is_symlink():
             return
         try:
@@ -125,13 +134,14 @@ class OpenCodeBackend(AgentBackend):
                 except Exception:
                     pass
             try:
-                uid, gid = state.get_guest_uid_gid()
-                for suffix in ("", "-wal", "-shm"):
-                    fp = db_path.parent / f"{db_path.name}{suffix}"
-                    if fp.exists() and not fp.is_symlink():
-                        st = fp.lstat()
-                        if st.st_uid != uid or st.st_gid != gid:
-                            os.chown(fp, uid, gid)
+                if not state.is_local_sandbox_mode():
+                    uid, gid = state.get_guest_uid_gid()
+                    for suffix in ("", "-wal", "-shm"):
+                        fp = db_path.parent / f"{db_path.name}{suffix}"
+                        if fp.exists() and not fp.is_symlink():
+                            st = fp.lstat()
+                            if st.st_uid != uid or st.st_gid != gid:
+                                state.safe_chown_guest(fp)
             except Exception:
                 pass
 
@@ -273,11 +283,12 @@ class OpenCodeBackend(AgentBackend):
 
     def list_models(self) -> list[tuple[str, str]]:
         parsed: list[tuple[str, str]] = []
-        bin_path = (
+        raw_bin = (
             state.OWNER_OPENCODE_BIN
             if os.path.isfile(state.OWNER_OPENCODE_BIN)
             else state.GUEST_OPENCODE_BIN
         )
+        bin_path = state.resolve_cli_bin(raw_bin, "opencode")
         if not os.path.isfile(bin_path):
             return parsed
         try:
@@ -311,36 +322,49 @@ class OpenCodeBackend(AgentBackend):
 
     def check_guest_auth(self) -> str:
         try:
-            p = subprocess.run(
-                [
-                    state.SYSTEMD_RUN_BIN,
-                    "--pipe",
-                    "--wait",
-                    "--collect",
-                    "--quiet",
-                    "-p",
-                    f"User={state.GUEST_USER}",
-                    "-p",
-                    f"Group={state.GUEST_GROUP}",
-                    "-p",
-                    f"Environment=HOME={state.GUEST_HOME}",
-                    "-p",
-                    f"Environment=USER={state.GUEST_USER}",
-                    "-p",
-                    "ProtectSystem=strict",
-                    "-p",
-                    f"ReadWritePaths={state.GUEST_HOME}",
-                    "--",
-                    state.GUEST_OPENCODE_BIN,
-                    "--standalone",
-                    "auth",
-                    "list",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=12,
-            )
+            if state.is_local_sandbox_mode():
+                bin_path = self._resolve_guest_bin(state.GUEST_OPENCODE_BIN, state.OWNER_OPENCODE_BIN, "opencode")
+                if not os.path.isfile(bin_path):
+                    return "未就绪"
+                p = subprocess.run(
+                    [bin_path, "--standalone", "auth", "list"],
+                    env=sandbox.build_local_sandbox_env(),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                )
+            else:
+                p = subprocess.run(
+                    [
+                        state.SYSTEMD_RUN_BIN,
+                        "--pipe",
+                        "--wait",
+                        "--collect",
+                        "--quiet",
+                        "-p",
+                        f"User={state.GUEST_USER}",
+                        "-p",
+                        f"Group={state.GUEST_GROUP}",
+                        "-p",
+                        f"Environment=HOME={state.GUEST_HOME}",
+                        "-p",
+                        f"Environment=USER={state.GUEST_USER}",
+                        "-p",
+                        "ProtectSystem=strict",
+                        "-p",
+                        f"ReadWritePaths={state.GUEST_HOME}",
+                        "--",
+                        state.GUEST_OPENCODE_BIN,
+                        "--standalone",
+                        "auth",
+                        "list",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                )
             out = (p.stdout or "").strip()
             if p.returncode != 0:
                 return "未就绪"

@@ -41,6 +41,8 @@ class GravBoxPlugin:
         lock_free_commands: Optional subset of `commands` that execute without waiting
             for an in-flight conversational turn on the same session lock.
         help_lines: Markdown bullet lines shown inside `/help` for authorized scopes.
+        agent_instructions: Optional concise guidance telling the AI Agent when and how
+            to use this plugin (injected strictly for authorized scopes only).
     """
 
     name: str = ""
@@ -50,6 +52,7 @@ class GravBoxPlugin:
     commands: set[str] | tuple[str, ...] = ()
     lock_free_commands: set[str] | tuple[str, ...] = ()
     help_lines: list[str] | tuple[str, ...] = ()
+    agent_instructions: str = ""
 
     def on_load(self, api: PluginAPI) -> None:
         """Called once when the plugin is loaded."""
@@ -76,6 +79,17 @@ class GravBoxPlugin:
     ) -> str:
         """Optional middleware to transform or enrich the prompt before sending to the backend."""
         return prompt
+
+    def on_before_agent_run(
+        self,
+        ctx: state.RequestContext,
+        prompt: str,
+        model: str | None,
+        api: PluginAPI,
+    ) -> dict[str, Any] | None:
+        """Optional pre-execution hook. Return None to pass through unchanged, or a dict with any of:
+        {'block': True, 'reply': '...', 'title': '...'}, {'model': '<override>'}, {'prompt': '<new_prompt>'}."""
+        return None
 
     def on_after_reply(
         self,

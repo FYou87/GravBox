@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Exclude device pairing tokens and local audit logs from cloud backups -->
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="file" path="gravbox_audit_log.jsonl" />
+</full-backup-content>

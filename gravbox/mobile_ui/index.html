@@ -1,0 +1,1681 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0f17">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>GravBox Mobile</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0f17'/%3E%3Cpath d='M32 12L50 22V42L32 52L14 42V22L32 12Z' fill='none' stroke='%2338bdf8' stroke-width='4' stroke-linejoin='round'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%2310b981'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --bg-elev: #121826;
+      --bg-card: #161f30;
+      --bg-input: #0e1420;
+      --border: rgba(148, 163, 184, 0.14);
+      --border-strong: rgba(148, 163, 184, 0.24);
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --text-dim: #64748b;
+      --accent: #38bdf8;
+      --accent-strong: #2563eb;
+      --green: #10b981;
+      --green-bg: rgba(16, 185, 129, 0.14);
+      --red: #ef4444;
+      --red-dark: #b91c1c;
+      --red-bg: rgba(239, 68, 68, 0.16);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.16);
+      --radius: 16px;
+      --radius-sm: 11px;
+      --nav-height: 64px;
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+      font-size: 15px;
+      line-height: 1.45;
+      min-height: 100%;
+      overscroll-behavior-y: none;
+    }
+
+    /* Top bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: calc(12px + var(--safe-top)) 16px 12px;
+      background: rgba(11, 15, 23, 0.88);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 17px;
+      letter-spacing: 0.2px;
+    }
+
+    .brand svg {
+      width: 28px;
+      height: 28px;
+      flex-shrink: 0;
+    }
+
+    .brand-tag {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent);
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      top: calc(64px + var(--safe-top));
+      left: 50%;
+      transform: translateX(-50%) translateY(-14px);
+      z-index: 50;
+      max-width: calc(100vw - 32px);
+      padding: 10px 16px;
+      border-radius: 999px;
+      background: #1e293b;
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+      font-size: 13px;
+      font-weight: 600;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+    .toast.ok {
+      border-color: rgba(16, 185, 129, 0.5);
+      background: #0f2922;
+      color: #a7f3d0;
+    }
+    .toast.err {
+      border-color: rgba(239, 68, 68, 0.55);
+      background: #2f1419;
+      color: #fecaca;
+    }
+
+    /* Main container */
+    main {
+      max-width: 600px;
+      margin: 0 auto;
+      padding: 14px 14px calc(var(--nav-height) + var(--safe-bottom) + 22px);
+    }
+
+    .tab-panel {
+      display: none;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .tab-panel.active {
+      display: flex;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .card-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text);
+      letter-spacing: 0.2px;
+      margin: 0;
+    }
+
+    .card-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin: 4px 0 0;
+    }
+
+    /* Hero status pill */
+    .hero-card {
+      background: linear-gradient(155deg, #172236 0%, #111827 100%);
+      border: 1px solid var(--border-strong);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .hero-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 13px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 700;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+
+    .status-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: currentColor;
+      box-shadow: 0 0 10px currentColor;
+      flex-shrink: 0;
+    }
+
+    .pill-online {
+      color: #34d399;
+      background: var(--green-bg);
+      border-color: rgba(16, 185, 129, 0.35);
+    }
+    .pill-paused {
+      color: #fca5a5;
+      background: var(--red-bg);
+      border-color: rgba(239, 68, 68, 0.5);
+    }
+    .pill-warn {
+      color: #fcd34d;
+      background: var(--amber-bg);
+      border-color: rgba(245, 158, 11, 0.4);
+    }
+    .pill-offline {
+      color: #cbd5e1;
+      background: rgba(148, 163, 184, 0.14);
+      border-color: rgba(148, 163, 184, 0.25);
+    }
+
+    .hero-meta {
+      font-size: 12.5px;
+      color: var(--text-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      word-break: break-all;
+    }
+    .hero-meta strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    /* Big Emergency Stop Button */
+    .estop-btn {
+      width: 100%;
+      min-height: 70px;
+      border: none;
+      border-radius: var(--radius);
+      padding: 14px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      font-size: 18px;
+      font-weight: 800;
+      letter-spacing: 0.5px;
+      color: #ffffff;
+      cursor: pointer;
+      transition: transform 0.12s ease, filter 0.15s ease, box-shadow 0.2s ease;
+    }
+    .estop-btn:active {
+      transform: scale(0.985);
+    }
+    .estop-btn.stop-mode {
+      background: linear-gradient(135deg, #ef4444 0%, #b91c1c 100%);
+      box-shadow: 0 10px 26px rgba(239, 68, 68, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+    }
+    .estop-btn.resume-mode {
+      background: linear-gradient(135deg, #10b981 0%, #047857 100%);
+      box-shadow: 0 10px 26px rgba(16, 185, 129, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    }
+    .estop-sub {
+      display: block;
+      font-size: 12px;
+      font-weight: 500;
+      opacity: 0.9;
+      margin-top: 2px;
+    }
+    .estop-btn svg {
+      width: 28px;
+      height: 28px;
+      flex-shrink: 0;
+    }
+    .estop-text {
+      text-align: left;
+    }
+
+    .paused-banner {
+      display: none;
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      background: rgba(239, 68, 68, 0.16);
+      border: 1px solid rgba(239, 68, 68, 0.48);
+      color: #fecaca;
+      font-size: 13px;
+      font-weight: 600;
+      text-align: center;
+    }
+    .paused-banner.visible {
+      display: block;
+    }
+
+    /* Segmented mode control */
+    .segmented {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      background: var(--bg-input);
+      padding: 5px;
+      border-radius: 13px;
+      border: 1px solid var(--border);
+    }
+    .seg-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 13px;
+      font-weight: 700;
+      padding: 10px 6px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      text-align: center;
+    }
+    .seg-btn small {
+      display: block;
+      font-size: 10.5px;
+      font-weight: 500;
+      opacity: 0.8;
+      margin-top: 2px;
+    }
+    .seg-btn.active {
+      background: linear-gradient(135deg, rgba(37, 99, 235, 0.35), rgba(56, 189, 248, 0.22));
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #ffffff;
+    }
+
+    /* Form controls */
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .field:last-child {
+      margin-bottom: 0;
+    }
+    .field label {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .field input[type="text"],
+    .field input[type="url"],
+    .field input[type="password"],
+    .field input[type="number"],
+    .field select {
+      width: 100%;
+      min-height: 44px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-input);
+      color: var(--text);
+      font-size: 14.5px;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+    .field input:focus,
+    .field select:focus {
+      border-color: var(--accent);
+    }
+    .mono-input {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      letter-spacing: 1px;
+      text-transform: uppercase;
+    }
+
+    .btn-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      flex: 1;
+      min-height: 44px;
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: #1e293b;
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: filter 0.15s ease, transform 0.1s ease;
+    }
+    .btn:active {
+      transform: scale(0.98);
+    }
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    .btn-primary {
+      background: linear-gradient(135deg, #2563eb 0%, #0284c7 100%);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #ffffff;
+    }
+    .btn-success {
+      background: linear-gradient(135deg, #059669 0%, #10b981 100%);
+      border-color: rgba(52, 211, 153, 0.45);
+      color: #ffffff;
+    }
+    .btn-danger {
+      background: rgba(239, 68, 68, 0.16);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #fca5a5;
+    }
+    .btn-sm {
+      flex: 0 0 auto;
+      min-height: 34px;
+      padding: 6px 11px;
+      font-size: 12.5px;
+      border-radius: 9px;
+    }
+
+    /* Environment badges */
+    .badge-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .env-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 9px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-input);
+      color: var(--text-muted);
+    }
+    .env-badge.ok {
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.35);
+      background: rgba(16, 185, 129, 0.1);
+    }
+    .env-badge.warn {
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.35);
+      background: rgba(245, 158, 11, 0.1);
+    }
+
+    /* Permission switches */
+    .perm-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .perm-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 13px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+    }
+    .perm-info {
+      flex: 1;
+      min-width: 0;
+    }
+    .perm-name-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+      font-size: 14.5px;
+      font-weight: 700;
+    }
+    .perm-desc {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 3px;
+    }
+    .risk-tag {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      color: #fcd34d;
+      background: rgba(245, 158, 11, 0.16);
+      border: 1px solid rgba(245, 158, 11, 0.42);
+    }
+    .risk-tag.high {
+      color: #fca5a5;
+      background: rgba(239, 68, 68, 0.16);
+      border-color: rgba(239, 68, 68, 0.45);
+    }
+
+    /* Toggle switch */
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 50px;
+      height: 29px;
+      flex-shrink: 0;
+    }
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+    .slider {
+      position: absolute;
+      inset: 0;
+      cursor: pointer;
+      background: #2b364a;
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      transition: background 0.18s ease, border-color 0.18s ease;
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      height: 21px;
+      width: 21px;
+      left: 3px;
+      top: 3px;
+      background: #e2e8f0;
+      border-radius: 50%;
+      transition: transform 0.18s ease;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    }
+    .switch input:checked + .slider {
+      background: var(--green);
+      border-color: #34d399;
+    }
+    .switch input:checked + .slider::before {
+      transform: translateX(21px);
+      background: #ffffff;
+    }
+
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      margin-bottom: 12px;
+    }
+    .toggle-row-label {
+      font-size: 13.5px;
+      font-weight: 600;
+    }
+    .toggle-row-sub {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    /* Audit stream */
+    .audit-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .audit-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 11px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+    }
+    .audit-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(56, 189, 248, 0.12);
+      color: var(--accent);
+      flex-shrink: 0;
+      font-size: 15px;
+      font-weight: 700;
+    }
+    .audit-icon.blocked {
+      background: var(--red-bg);
+      color: #f87171;
+    }
+    .audit-icon.error {
+      background: var(--amber-bg);
+      color: #fbbf24;
+    }
+    .audit-body {
+      flex: 1;
+      min-width: 0;
+    }
+    .audit-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .audit-action {
+      font-weight: 700;
+      font-size: 13.5px;
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .audit-badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      flex-shrink: 0;
+    }
+    .audit-badge.ok {
+      color: #6ee7b7;
+      background: var(--green-bg);
+    }
+    .audit-badge.blocked {
+      color: #fca5a5;
+      background: var(--red-bg);
+    }
+    .audit-badge.error {
+      color: #fcd34d;
+      background: var(--amber-bg);
+    }
+    .audit-params {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 3px;
+      word-break: break-word;
+    }
+    .audit-err {
+      font-size: 12px;
+      color: #fca5a5;
+      margin-top: 3px;
+      word-break: break-word;
+    }
+    .audit-meta {
+      font-size: 11px;
+      color: var(--text-dim);
+      margin-top: 4px;
+      display: flex;
+      gap: 10px;
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 28px 16px;
+      color: var(--text-dim);
+      font-size: 13.5px;
+    }
+
+    /* Server log viewer */
+    .log-box {
+      background: #070a10;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: #cbd5e1;
+      height: 230px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    .paired-summary {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 12px;
+      margin-bottom: 12px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      word-break: break-all;
+    }
+    .paired-summary strong {
+      color: var(--text);
+    }
+
+    .secret-pill {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+    .secret-pill.set {
+      color: #6ee7b7;
+      background: var(--green-bg);
+    }
+    .secret-pill.unset {
+      color: #94a3b8;
+      background: rgba(148, 163, 184, 0.12);
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    /* Bottom navigation bar */
+    .bottom-nav {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 40;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      height: calc(var(--nav-height) + var(--safe-bottom));
+      padding-bottom: var(--safe-bottom);
+      background: rgba(13, 19, 31, 0.94);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-top: 1px solid var(--border);
+    }
+    .nav-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-dim);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 6px 4px;
+      transition: color 0.15s ease;
+    }
+    .nav-btn svg {
+      width: 22px;
+      height: 22px;
+    }
+    .nav-btn.active {
+      color: var(--accent);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 64 64" aria-hidden="true">
+        <path d="M32 6L56 19V45L32 58L8 45V19L32 6Z" fill="none" stroke="#e2e8f0" stroke-width="4.5" stroke-linejoin="round"/>
+        <path d="M32 32L56 19M32 32L8 19M32 32V58" fill="none" stroke="#38bdf8" stroke-width="4" stroke-linecap="round"/>
+        <circle cx="32" cy="32" r="5" fill="#10b981"/>
+      </svg>
+      <span>GravBox</span>
+      <span class="brand-tag">Mobile</span>
+    </div>
+    <span id="topStatusPill" class="status-pill pill-offline">
+      <span class="status-dot"></span>
+      <span id="topStatusText">未配对</span>
+    </span>
+  </header>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <main>
+    <!-- TAB 1: 仪表盘 -->
+    <section id="tab-dashboard" class="tab-panel active">
+      <div class="card hero-card">
+        <div class="hero-top">
+          <span id="heroStatusPill" class="status-pill pill-offline">
+            <span class="status-dot"></span>
+            <span id="heroStatusText">未配对</span>
+          </span>
+          <span id="heroModeBadge" class="env-badge">Mode A · 外设</span>
+        </div>
+        <div class="hero-meta">
+          <div>设备：<strong id="heroDeviceName">-</strong> <span id="heroDeviceId"></span></div>
+          <div>服务端：<strong id="heroServerUrl">未配置</strong></div>
+          <div id="heroErrorRow" class="hidden" style="color:#fca5a5;">错误：<span id="heroErrorText"></span></div>
+        </div>
+      </div>
+
+      <div id="pausedBanner" class="paused-banner">
+        紧急急停已激活 — 所有远程操控指令均在本地拦截 (403 paused_by_device)
+      </div>
+
+      <button id="estopBtn" class="estop-btn stop-mode" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/>
+          <line x1="12" y1="8" x2="12" y2="12"/>
+          <line x1="12" y1="16" x2="12.01" y2="16"/>
+        </svg>
+        <div class="estop-text">
+          <span id="estopLabel">一键急停</span>
+          <span id="estopSub" class="estop-sub">立即拦截全部远程手机操控指令</span>
+        </div>
+      </button>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">运行模式</h2>
+        </div>
+        <div class="segmented" role="tablist" aria-label="运行模式切换">
+          <button class="seg-btn active" data-mode="peripheral" type="button">
+            Mode A
+            <small>远程外设</small>
+          </button>
+          <button class="seg-btn" data-mode="server" type="button">
+            Mode B
+            <small>本机服务端</small>
+          </button>
+          <button class="seg-btn" data-mode="dual" type="button">
+            双模式
+            <small>Dual</small>
+          </button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">配对 GravBox 服务端</h2>
+            <p class="card-sub">在飞书向机器人发送 <code>/phone pair</code> 获取 8 位一次性配对码</p>
+          </div>
+        </div>
+
+        <div id="pairedBox" class="hidden">
+          <div class="paired-summary">
+            <div>设备 ID：<strong id="pairedDeviceId">-</strong></div>
+            <div>标签 / 名称：<strong id="pairedDeviceLabel">-</strong></div>
+            <div>网关地址：<strong id="pairedServerUrl">-</strong></div>
+            <div>令牌状态：<strong style="color:#6ee7b7;">已本地加密保存（仅存本机，不回传明文）</strong></div>
+          </div>
+          <div class="btn-row">
+            <button id="reconnectBtn" class="btn btn-primary" type="button">重新连接</button>
+            <button id="disconnectBtn" class="btn" type="button">断开连接</button>
+            <button id="unpairBtn" class="btn btn-danger" type="button">解除配对</button>
+          </div>
+        </div>
+
+        <form id="pairForm">
+          <div class="field">
+            <label for="pairWsUrl">服务端 WebSocket 地址</label>
+            <input id="pairWsUrl" type="url" placeholder="wss://example.com/gravbox-phone/ws" autocomplete="off" required>
+          </div>
+          <div class="field">
+            <label for="pairCode">8 位配对码</label>
+            <input id="pairCode" class="mono-input" type="text" placeholder="GB-XXXX-XXXX" maxlength="16" autocomplete="off" required>
+          </div>
+          <div class="field">
+            <label for="pairDeviceName">本机设备名称</label>
+            <input id="pairDeviceName" type="text" placeholder="Android-Termux" maxlength="48">
+          </div>
+          <div class="btn-row">
+            <button id="pairSubmitBtn" class="btn btn-primary" type="submit">立即配对并连接</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">运行环境自检</h2>
+          <button id="refreshEnvBtn" class="btn btn-sm" type="button">刷新</button>
+        </div>
+        <div id="envBadges" class="badge-grid"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: 权限控制 -->
+    <section id="tab-permissions" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">本机细粒度权限开关</h2>
+            <p class="card-sub">所有权限由手机本地强制校验，修改后实时保存并同步至服务端</p>
+          </div>
+        </div>
+        <div class="perm-list">
+          <div class="perm-item">
+            <div class="perm-info">
+              <div class="perm-name-row">屏幕查看</div>
+              <div class="perm-desc">允许截取屏幕画面与读取界面控件树 (shot / ui)</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-perm="screen">
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="perm-item">
+            <div class="perm-info">
+              <div class="perm-name-row">模拟点击输入</div>
+              <div class="perm-desc">允许点击、滑动、输入文字、按键、打开应用与写入剪贴板</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-perm="input">
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="perm-item">
+            <div class="perm-info">
+              <div class="perm-name-row">通知与剪贴板</div>
+              <div class="perm-desc">允许读取系统通知栏与剪贴板文本 (notify / clip_get)</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-perm="notify">
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="perm-item">
+            <div class="perm-info">
+              <div class="perm-name-row">
+                短信读取
+                <span class="risk-tag high">默认关闭 · 高敏</span>
+              </div>
+              <div class="perm-desc">允许读取短信列表（可能含验证码与隐私信息，按需临时开启）</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-perm="sms">
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="perm-item">
+            <div class="perm-info">
+              <div class="perm-name-row">
+                相机拍照
+                <span class="risk-tag">默认关闭</span>
+              </div>
+              <div class="perm-desc">允许调用前后摄像头拍摄照片 (photo)</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-perm="camera">
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="perm-item">
+            <div class="perm-info">
+              <div class="perm-name-row">
+                GPS 定位
+                <span class="risk-tag">默认关闭</span>
+              </div>
+              <div class="perm-desc">允许读取设备当前经纬度位置 (location)</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-perm="location">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: 操作审计 -->
+    <section id="tab-audit" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">操作审计日志</h2>
+            <p class="card-sub">记录每条远程指令与本地控制事件（最多保留 500 条）</p>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button id="refreshAuditBtn" class="btn btn-sm" type="button">刷新</button>
+            <button id="clearAuditBtn" class="btn btn-sm btn-danger" type="button">清空</button>
+          </div>
+        </div>
+        <div id="auditList" class="audit-list">
+          <div class="empty-state">暂无操作记录</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: 本机服务端 -->
+    <section id="tab-server" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Mode B 本机 GravBox 服务端</h2>
+            <p class="card-sub">在 Termux 中直接运行 GravBox (bot.py · local 沙箱模式)</p>
+          </div>
+          <span id="srvStatusPill" class="status-pill pill-offline">
+            <span class="status-dot"></span>
+            <span id="srvStatusText">已停止</span>
+          </span>
+        </div>
+        <div class="hero-meta" style="margin-bottom:12px;">
+          <div>进程 PID：<strong id="srvPid">-</strong> · 运行时长：<strong id="srvUptime">-</strong></div>
+        </div>
+        <div class="btn-row">
+          <button id="srvStartBtn" class="btn btn-success" type="button">启动服务端</button>
+          <button id="srvStopBtn" class="btn btn-danger" type="button">停止服务端</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">服务端配置 (config.json)</h2>
+            <p class="card-sub">自动锁定 <code>sandbox_mode: "local"</code></p>
+          </div>
+          <span id="cfgSecretBadge" class="secret-pill unset">未设置 Secret</span>
+        </div>
+        <form id="serverConfigForm">
+          <div class="field">
+            <label for="cfgAppId">飞书 App ID</label>
+            <input id="cfgAppId" type="text" placeholder="cli_xxxxxxxxxxxxxxxx" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="cfgAppSecret">
+              <span>飞书 App Secret</span>
+              <span style="font-size:11px;color:var(--text-dim);">留空则保留原密钥</span>
+            </label>
+            <input id="cfgAppSecret" type="password" placeholder="输入新的 App Secret（保存后不回显）" autocomplete="new-password">
+          </div>
+          <div class="field">
+            <label for="cfgBackend">默认 AI 后端 (Backend)</label>
+            <select id="cfgBackend">
+              <option value="agy">agy (Antigravity CLI)</option>
+              <option value="opencode">opencode</option>
+              <option value="claude">claude</option>
+              <option value="codex">codex</option>
+              <option value="zcode">zcode</option>
+              <option value="dsh">dsh</option>
+            </select>
+          </div>
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-row-label">统一大脑模式 (unified_brain)</div>
+              <div class="toggle-row-sub">跨私聊与群聊共享统一记忆与会话上下文</div>
+            </div>
+            <label class="switch">
+              <input id="cfgUnifiedBrain" type="checkbox">
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-row-label">启用 Android 外设网关 (android_gateway)</div>
+              <div class="toggle-row-sub">允许其他手机配对接入本机 GravBox 服务</div>
+            </div>
+            <label class="switch">
+              <input id="cfgGatewayEnabled" type="checkbox">
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="field">
+            <label for="cfgGatewayPort">外设网关监听端口 (默认 8766)</label>
+            <input id="cfgGatewayPort" type="number" min="1024" max="65535" value="8766">
+          </div>
+          <div class="btn-row">
+            <button id="saveServerCfgBtn" class="btn btn-primary" type="submit">保存本机服务端配置</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">实时运行日志</h2>
+          <button id="refreshLogsBtn" class="btn btn-sm" type="button">刷新</button>
+        </div>
+        <div id="serverLogBox" class="log-box">暂无日志输出</div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav" aria-label="主导航">
+    <button class="nav-btn active" data-tab="tab-dashboard" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="3" width="7" height="9" rx="1.5"/>
+        <rect x="14" y="3" width="7" height="5" rx="1.5"/>
+        <rect x="14" y="12" width="7" height="9" rx="1.5"/>
+        <rect x="3" y="16" width="7" height="5" rx="1.5"/>
+      </svg>
+      <span>仪表盘</span>
+    </button>
+    <button class="nav-btn" data-tab="tab-permissions" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+        <path d="M9 12l2 2 4-4"/>
+      </svg>
+      <span>权限控制</span>
+    </button>
+    <button class="nav-btn" data-tab="tab-audit" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+        <polyline points="14 2 14 8 20 8"/>
+        <line x1="16" y1="13" x2="8" y2="13"/>
+        <line x1="16" y1="17" x2="8" y2="17"/>
+      </svg>
+      <span>操作审计</span>
+    </button>
+    <button class="nav-btn" data-tab="tab-server" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2" y="3" width="20" height="8" rx="2"/>
+        <rect x="2" y="13" width="20" height="8" rx="2"/>
+        <line x1="6" y1="7" x2="6.01" y2="7"/>
+        <line x1="6" y1="17" x2="6.01" y2="17"/>
+      </svg>
+      <span>本机服务端</span>
+    </button>
+  </nav>
+
+  <script>
+    (() => {
+      "use strict";
+
+      let currentState = null;
+      let activeTab = "tab-dashboard";
+      let toastTimer = null;
+      let serverConfigLoaded = false;
+
+      const $ = (id) => document.getElementById(id);
+
+      function showToast(msg, kind) {
+        const el = $("toast");
+        el.textContent = msg;
+        el.className = "toast show" + (kind ? " " + kind : "");
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          el.classList.remove("show");
+        }, 2600);
+      }
+
+      async function apiFetch(url, opts) {
+        const res = await fetch(url, {
+          headers: { "Content-Type": "application/json" },
+          cache: "no-store",
+          ...opts,
+        });
+        let data = {};
+        try {
+          data = await res.json();
+        } catch (_) {
+          data = { ok: false, error: "HTTP " + res.status };
+        }
+        if (!res.ok || data.ok === false) {
+          throw new Error(data.error || data.message || ("HTTP " + res.status));
+        }
+        return data;
+      }
+
+      function computeStatusView(st) {
+        if (st.paused) {
+          return { text: "已急停", cls: "pill-paused" };
+        }
+        if (!st.paired) {
+          return { text: "未配对", cls: "pill-offline" };
+        }
+        if (st.connection_status === "connected") {
+          return { text: "在线", cls: "pill-online" };
+        }
+        if (st.connection_status === "connecting") {
+          return { text: "连接中", cls: "pill-warn" };
+        }
+        if (st.connection_status === "revoked") {
+          return { text: "已吊销", cls: "pill-paused" };
+        }
+        return { text: "已断开", cls: "pill-offline" };
+      }
+
+      function modeLabel(mode) {
+        if (mode === "server") return "Mode B · 本机服务端";
+        if (mode === "dual") return "双模式 · Dual";
+        return "Mode A · 远程外设";
+      }
+
+      function formatUptime(secs) {
+        if (secs === null || secs === undefined) return "-";
+        const s = Math.max(0, Number(secs) | 0);
+        if (s < 60) return s + "s";
+        const m = Math.floor(s / 60);
+        if (m < 60) return m + "m " + (s % 60) + "s";
+        const h = Math.floor(m / 60);
+        return h + "h " + (m % 60) + "m";
+      }
+
+      function renderState(st) {
+        currentState = st;
+        const sv = computeStatusView(st);
+
+        $("topStatusPill").className = "status-pill " + sv.cls;
+        $("topStatusText").textContent = sv.text;
+        $("heroStatusPill").className = "status-pill " + sv.cls;
+        $("heroStatusText").textContent = sv.text;
+        $("heroModeBadge").textContent = modeLabel(st.mode);
+
+        $("heroDeviceName").textContent = st.device_name || "-";
+        $("heroDeviceId").textContent = st.device_id ? ("(" + st.device_id + ")") : "";
+        $("heroServerUrl").textContent = st.server_ws_url || "未配置";
+
+        if (st.last_error) {
+          $("heroErrorRow").classList.remove("hidden");
+          $("heroErrorText").textContent = st.last_error;
+        } else {
+          $("heroErrorRow").classList.add("hidden");
+        }
+
+        // Emergency stop button
+        const btn = $("estopBtn");
+        const banner = $("pausedBanner");
+        if (st.paused) {
+          btn.className = "estop-btn resume-mode";
+          $("estopLabel").textContent = "恢复控制";
+          $("estopSub").textContent = "当前已急停 · 点击恢复远程访问";
+          banner.classList.add("visible");
+        } else {
+          btn.className = "estop-btn stop-mode";
+          $("estopLabel").textContent = "一键急停";
+          $("estopSub").textContent = "立即拦截全部远程手机操控指令";
+          banner.classList.remove("visible");
+        }
+
+        // Mode segmented buttons
+        document.querySelectorAll(".seg-btn").forEach((el) => {
+          el.classList.toggle("active", el.dataset.mode === st.mode);
+        });
+
+        // Pairing panel
+        if (st.paired) {
+          $("pairedBox").classList.remove("hidden");
+          $("pairForm").classList.add("hidden");
+          $("pairedDeviceId").textContent = st.device_id || "-";
+          $("pairedDeviceLabel").textContent = st.label || st.device_name || "-";
+          $("pairedServerUrl").textContent = st.server_ws_url || "-";
+        } else {
+          $("pairedBox").classList.add("hidden");
+          $("pairForm").classList.remove("hidden");
+          if (!$("pairWsUrl").value && st.server_ws_url) {
+            $("pairWsUrl").value = st.server_ws_url;
+          }
+          if (!$("pairDeviceName").value && st.device_name) {
+            $("pairDeviceName").value = st.device_name;
+          }
+        }
+
+        // Permissions toggles
+        const perms = st.permissions || {};
+        document.querySelectorAll("input[data-perm]").forEach((input) => {
+          const key = input.dataset.perm;
+          if (key in perms) {
+            input.checked = Boolean(perms[key]);
+          }
+        });
+
+        // Environment badges
+        const env = st.environment || {};
+        const badges = [
+          { label: "Termux 环境", ok: Boolean(env.is_termux), val: env.is_termux ? "就绪" : "非 Termux" },
+          { label: "Termux:API", ok: Boolean(env.termux_api_ready), val: env.termux_api_ready ? "可用" : "未安装" },
+          { label: "ADB 工具", ok: Boolean(env.adb_installed), val: env.adb_installed ? "已安装" : "未安装" },
+          {
+            label: "ADB 设备",
+            ok: Boolean(env.adb_connected),
+            val: env.adb_connected ? ("已连接 (" + (env.adb_device_count || 1) + ")") : "未连接",
+          },
+          { label: "WebSocket", ok: Boolean(env.websockets_ready), val: env.websockets_ready ? "就绪" : "缺失" },
+          { label: "本地驱动", ok: Boolean(env.local_driver_ready), val: env.local_driver_ready ? "完整驱动" : "内置桩模式" },
+        ];
+        const envBox = $("envBadges");
+        envBox.textContent = "";
+        badges.forEach((b) => {
+          const span = document.createElement("span");
+          span.className = "env-badge " + (b.ok ? "ok" : "warn");
+          span.textContent = b.label + " · " + b.val;
+          envBox.appendChild(span);
+        });
+
+        // Server status
+        const srv = st.server || {};
+        if (srv.running) {
+          $("srvStatusPill").className = "status-pill pill-online";
+          $("srvStatusText").textContent = "运行中";
+          $("srvPid").textContent = String(srv.pid || "-");
+          $("srvUptime").textContent = formatUptime(srv.uptime_secs);
+          $("srvStartBtn").disabled = true;
+          $("srvStopBtn").disabled = false;
+        } else {
+          $("srvStatusPill").className = "status-pill pill-offline";
+          $("srvStatusText").textContent = "已停止";
+          $("srvPid").textContent = "-";
+          $("srvUptime").textContent = "-";
+          $("srvStartBtn").disabled = false;
+          $("srvStopBtn").disabled = true;
+        }
+      }
+
+      const ACTION_ICONS = {
+        shot: "📷",
+        ui: "🌲",
+        tap: "👆",
+        swipe: "↔",
+        type: "⌨",
+        key: "⌘",
+        open: "🚀",
+        notify: "🔔",
+        sms: "💬",
+        clip_get: "📋",
+        clip_set: "📋",
+        photo: "📸",
+        location: "📍",
+        status: "💓",
+        pause: "⛔",
+        resume: "▶",
+        pair: "🔗",
+        unpair: "✂",
+        permissions_update: "🛡",
+        mode_switch: "⚙",
+      };
+
+      function renderAudit(entries) {
+        const list = $("auditList");
+        list.textContent = "";
+        if (!entries || entries.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.textContent = "暂无操作审计记录";
+          list.appendChild(empty);
+          return;
+        }
+        entries.forEach((item) => {
+          const row = document.createElement("div");
+          row.className = "audit-item";
+
+          const icon = document.createElement("div");
+          const status = item.status || (item.blocked ? "blocked" : (item.ok ? "ok" : "error"));
+          icon.className = "audit-icon" + (status === "blocked" ? " blocked" : (status === "error" ? " error" : ""));
+          icon.textContent = ACTION_ICONS[item.action] || "⚡";
+
+          const body = document.createElement("div");
+          body.className = "audit-body";
+
+          const head = document.createElement("div");
+          head.className = "audit-head";
+
+          const act = document.createElement("span");
+          act.className = "audit-action";
+          act.textContent = item.action || "unknown";
+
+          const badge = document.createElement("span");
+          badge.className = "audit-badge " + status;
+          badge.textContent = status === "ok" ? "允许" : (status === "blocked" ? "已拦截" : "失败");
+
+          head.appendChild(act);
+          head.appendChild(badge);
+          body.appendChild(head);
+
+          if (item.params) {
+            const p = document.createElement("div");
+            p.className = "audit-params";
+            p.textContent = item.params;
+            body.appendChild(p);
+          }
+          if (item.error) {
+            const err = document.createElement("div");
+            err.className = "audit-err";
+            err.textContent = item.error;
+            body.appendChild(err);
+          }
+
+          const meta = document.createElement("div");
+          meta.className = "audit-meta";
+          const tsSpan = document.createElement("span");
+          tsSpan.textContent = item.timestamp || "";
+          const durSpan = document.createElement("span");
+          durSpan.textContent = (item.duration_ms || 0) + "ms";
+          const srcSpan = document.createElement("span");
+          srcSpan.textContent = item.source === "local" ? "本机" : "远程";
+          meta.appendChild(tsSpan);
+          meta.appendChild(durSpan);
+          meta.appendChild(srcSpan);
+          body.appendChild(meta);
+
+          row.appendChild(icon);
+          row.appendChild(body);
+          list.appendChild(row);
+        });
+      }
+
+      async function loadState(refreshEnv) {
+        try {
+          const st = await apiFetch("/api/state" + (refreshEnv ? "?refresh=1" : ""));
+          renderState(st);
+        } catch (err) {
+          // Avoid spamming toast during background poll
+        }
+      }
+
+      async function loadAudit() {
+        try {
+          const data = await apiFetch("/api/audit?limit=100");
+          renderAudit(data.entries || []);
+        } catch (_) {}
+      }
+
+      async function loadServerConfig() {
+        try {
+          const data = await apiFetch("/api/server/config");
+          const cfg = data.config || {};
+          $("cfgAppId").value = cfg.app_id || "";
+          $("cfgAppSecret").value = "";
+          $("cfgBackend").value = cfg.backend || "agy";
+          $("cfgUnifiedBrain").checked = Boolean(cfg.unified_brain);
+          const ag = cfg.android_gateway || {};
+          $("cfgGatewayEnabled").checked = Boolean(ag.enabled);
+          $("cfgGatewayPort").value = String(ag.port || 8766);
+
+          const badge = $("cfgSecretBadge");
+          if (cfg.has_app_secret) {
+            badge.className = "secret-pill set";
+            badge.textContent = "已配置 Secret";
+            $("cfgAppSecret").placeholder = "已保存 Secret（留空保持不变）";
+          } else {
+            badge.className = "secret-pill unset";
+            badge.textContent = "未设置 Secret";
+            $("cfgAppSecret").placeholder = "输入飞书 App Secret";
+          }
+          serverConfigLoaded = true;
+        } catch (_) {}
+      }
+
+      async function loadServerLogs() {
+        try {
+          const data = await apiFetch("/api/server/logs?limit=200");
+          const box = $("serverLogBox");
+          const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
+          const lines = data.logs || [];
+          box.textContent = lines.length ? lines.join("\n") : "暂无日志输出";
+          if (atBottom) {
+            box.scrollTop = box.scrollHeight;
+          }
+        } catch (_) {}
+      }
+
+      // Navigation tabs
+      document.querySelectorAll(".nav-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const target = btn.dataset.tab;
+          activeTab = target;
+          document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
+          document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === target));
+          if (target === "tab-audit") loadAudit();
+          if (target === "tab-server") {
+            if (!serverConfigLoaded) loadServerConfig();
+            loadServerLogs();
+          }
+        });
+      });
+
+      // Emergency stop toggle
+      $("estopBtn").addEventListener("click", async () => {
+        const nextPaused = !(currentState && currentState.paused);
+        try {
+          const res = await apiFetch("/api/pause", {
+            method: "POST",
+            body: JSON.stringify({ paused: nextPaused }),
+          });
+          if (res.state) renderState(res.state);
+          showToast(nextPaused ? "已触发紧急急停，全部远程操控已拦截" : "已恢复远程控制", nextPaused ? "err" : "ok");
+        } catch (err) {
+          showToast("操作失败：" + err.message, "err");
+        }
+      });
+
+      // Mode switcher
+      document.querySelectorAll(".seg-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const mode = btn.dataset.mode;
+          try {
+            const res = await apiFetch("/api/mode", {
+              method: "POST",
+              body: JSON.stringify({ mode }),
+            });
+            if (res.state) renderState(res.state);
+            showToast("已切换至 " + modeLabel(mode), "ok");
+          } catch (err) {
+            showToast("模式切换失败：" + err.message, "err");
+          }
+        });
+      });
+
+      // Pair form
+      $("pairForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const submitBtn = $("pairSubmitBtn");
+        submitBtn.disabled = true;
+        submitBtn.textContent = "正在配对...";
+        try {
+          const res = await apiFetch("/api/pair", {
+            method: "POST",
+            body: JSON.stringify({
+              server_ws_url: $("pairWsUrl").value.trim(),
+              pair_code: $("pairCode").value.trim(),
+              device_name: $("pairDeviceName").value.trim(),
+            }),
+          });
+          $("pairCode").value = "";
+          if (res.state) renderState(res.state);
+          showToast("配对成功：" + (res.device_id || ""), "ok");
+        } catch (err) {
+          showToast("配对失败：" + err.message, "err");
+        } finally {
+          submitBtn.disabled = false;
+          submitBtn.textContent = "立即配对并连接";
+        }
+      });
+
+      // Reconnect / Disconnect / Unpair
+      $("reconnectBtn").addEventListener("click", async () => {
+        try {
+          const res = await apiFetch("/api/reconnect", { method: "POST", body: "{}" });
+          if (res.state) renderState(res.state);
+          showToast("正在重新连接...", "ok");
+        } catch (err) {
+          showToast("重连失败：" + err.message, "err");
+        }
+      });
+
+      $("disconnectBtn").addEventListener("click", async () => {
+        try {
+          const res = await apiFetch("/api/disconnect", { method: "POST", body: "{}" });
+          if (res.state) renderState(res.state);
+          showToast("已断开连接", "ok");
+        } catch (err) {
+          showToast("断开失败：" + err.message, "err");
+        }
+      });
+
+      $("unpairBtn").addEventListener("click", async () => {
+        if (!window.confirm("确认解除配对并清除本机设备令牌？")) return;
+        try {
+          const res = await apiFetch("/api/unpair", { method: "POST", body: "{}" });
+          if (res.state) renderState(res.state);
+          showToast("已解除配对并清除令牌", "ok");
+        } catch (err) {
+          showToast("解除失败：" + err.message, "err");
+        }
+      });
+
+      $("refreshEnvBtn").addEventListener("click", async () => {
+        await loadState(true);
+        showToast("环境自检已刷新", "ok");
+      });
+
+      // Granular permissions
+      document.querySelectorAll("input[data-perm]").forEach((input) => {
+        input.addEventListener("change", async () => {
+          const key = input.dataset.perm;
+          const val = Boolean(input.checked);
+          try {
+            const payload = {};
+            payload[key] = val;
+            const res = await apiFetch("/api/permissions", {
+              method: "POST",
+              body: JSON.stringify(payload),
+            });
+            if (res.state) renderState(res.state);
+            showToast("权限已保存并同步", "ok");
+          } catch (err) {
+            input.checked = !val;
+            showToast("保存失败：" + err.message, "err");
+          }
+        });
+      });
+
+      // Audit actions
+      $("refreshAuditBtn").addEventListener("click", () => {
+        loadAudit();
+        showToast("审计日志已刷新", "ok");
+      });
+
+      $("clearAuditBtn").addEventListener("click", async () => {
+        if (!window.confirm("确认清空全部本地审计记录？")) return;
+        try {
+          await apiFetch("/api/audit/clear", { method: "POST", body: "{}" });
+          renderAudit([]);
+          showToast("审计日志已清空", "ok");
+        } catch (err) {
+          showToast("清空失败：" + err.message, "err");
+        }
+      });
+
+      // Server config form
+      $("serverConfigForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const portVal = parseInt($("cfgGatewayPort").value, 10) || 8766;
+        const payload = {
+          app_id: $("cfgAppId").value.trim(),
+          backend: $("cfgBackend").value,
+          unified_brain: $("cfgUnifiedBrain").checked,
+          android_gateway: {
+            enabled: $("cfgGatewayEnabled").checked,
+            port: portVal,
+          },
+        };
+        const secret = $("cfgAppSecret").value.trim();
+        if (secret) {
+          payload.app_secret = secret;
+        }
+        try {
+          await apiFetch("/api/server/config", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          await loadServerConfig();
+          await loadState(false);
+          showToast("服务端配置已保存 (sandbox_mode=local)", "ok");
+        } catch (err) {
+          showToast("配置保存失败：" + err.message, "err");
+        }
+      });
+
+      $("srvStartBtn").addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/server/start", { method: "POST", body: "{}" });
+          await loadState(false);
+          await loadServerLogs();
+          showToast("本机服务端已启动", "ok");
+        } catch (err) {
+          showToast("启动失败：" + err.message, "err");
+        }
+      });
+
+      $("srvStopBtn").addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/server/stop", { method: "POST", body: "{}" });
+          await loadState(false);
+          await loadServerLogs();
+          showToast("本机服务端已停止", "ok");
+        } catch (err) {
+          showToast("停止失败：" + err.message, "err");
+        }
+      });
+
+      $("refreshLogsBtn").addEventListener("click", () => {
+        loadServerLogs();
+      });
+
+      // Register offline Service Worker
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.register("/sw.js").catch(() => {});
+      }
+
+      // Initial load & periodic polling
+      loadState(true);
+      loadServerConfig();
+      setInterval(() => {
+        loadState(false);
+        if (activeTab === "tab-audit") loadAudit();
+        if (activeTab === "tab-server") loadServerLogs();
+      }, 3000);
+    })();
+  </script>
+</body>
+</html>

@@ -1740,7 +1740,7 @@ class GroupBus:
                 cur.mkdir(exist_ok=True)
             if uid is not None and gid is not None:
                 try:
-                    os.chown(cur, uid, gid)
+                    state.safe_chown_guest(cur)
                 except Exception:
                     pass
             try:
@@ -1766,7 +1766,7 @@ class GroupBus:
         if ws_shared.is_symlink():
             return 0
         uid = gid = None
-        if chown_guest:
+        if chown_guest and not state.is_local_sandbox_mode():
             try:
                 uid, gid = state.get_guest_uid_gid()
             except Exception:
@@ -1774,7 +1774,7 @@ class GroupBus:
         try:
             ws_shared.mkdir(parents=True, exist_ok=True)
             if uid is not None and gid is not None:
-                os.chown(ws_shared, uid, gid)
+                state.safe_chown_guest(ws_shared)
             os.chmod(ws_shared, 0o700)
         except Exception:
             return 0
@@ -1821,7 +1821,7 @@ class GroupBus:
                             tmp.unlink(missing_ok=True)
                             continue
                         if uid is not None and gid is not None:
-                            os.chown(tmp, uid, gid)
+                            state.safe_chown_guest(tmp)
                         os.chmod(tmp, 0o600)
                         os.replace(tmp, dst)
                         copied += 1

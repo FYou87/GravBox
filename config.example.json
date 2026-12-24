@@ -2,6 +2,7 @@
   "app_id": "cli_xxxxxxxxxxxxxxxx",
   "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
   "backend": "agy",
+  "sandbox_mode": "auto",
   "owner_open_ids": [],
   "owner_group_unsandboxed": false,
   "owner_unsandboxed_groups": [],
@@ -60,7 +61,16 @@
     "timeout_retry_window_secs": 900,
     "recent_completed_window_secs": 1200
   },
+  "android_gateway": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 8766,
+    "rpc_port": 8767,
+    "public_ws_url": "",
+    "data_dir": ""
+  },
   "plugins": {
+    "agent_discovery": true,
     "disabled": [],
     "config": {}
   }
