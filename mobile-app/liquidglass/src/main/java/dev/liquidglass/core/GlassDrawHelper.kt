@@ -10,6 +10,7 @@ import android.graphics.RectF
 import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.os.Build
+import android.os.Looper
 import kotlin.math.hypot
 
 data class GlassDrawParams(
@@ -86,6 +87,7 @@ class GlassRenderer {
 
     private fun getOrCreateLensShader(): RuntimeShader? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (isMainThread()) return getSharedLensShader()
             if (!lensShaderInitialized) {
                 lensShaderInitialized = true
                 lensShader = try { GlassShaders.createLensShader() } catch (_: Throwable) { null }
@@ -97,6 +99,7 @@ class GlassRenderer {
 
     private fun getOrCreateMetaballShader(): RuntimeShader? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (isMainThread()) return getSharedMetaballShader()
             if (!metaballShaderInitialized) {
                 metaballShaderInitialized = true
                 metaballShader = try { GlassShaders.createMetaballShader() } catch (_: Throwable) { null }
@@ -109,6 +112,8 @@ class GlassRenderer {
     val isUsingAgsl: Boolean
         get() = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             false
+        } else if (isMainThread() && sharedLensInitialized) {
+            sharedLensShader != null
         } else if (lensShaderInitialized) {
             lensShader != null
         } else {
@@ -629,6 +634,44 @@ class GlassRenderer {
             strokePaint.strokeWidth = (0.85f * d).coerceAtLeast(1f)
             strokePaint.color = withAlpha(Color.BLACK, 0.09f)
             canvas.drawRoundRect(fallbackRect, r, r, strokePaint)
+        }
+    }
+
+    companion object {
+        // Main-thread singleton RuntimeShaders: eliminates repeated ~5ms/view SkSL compiles on tab
+        // switches. Skia snapshots uniforms at canvas.drawRect() time, so sharing 1 compiled shader
+        // across UI-thread draws is 100% thread- and state-safe.
+        private var sharedLensShader: RuntimeShader? = null
+        private var sharedLensInitialized: Boolean = false
+        private var sharedMetaballShader: RuntimeShader? = null
+        private var sharedMetaballInitialized: Boolean = false
+
+        private fun isMainThread(): Boolean = try {
+            Looper.myLooper() === Looper.getMainLooper()
+        } catch (_: Throwable) {
+            false
+        }
+
+        private fun getSharedLensShader(): RuntimeShader? {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (!sharedLensInitialized) {
+                    sharedLensInitialized = true
+                    sharedLensShader = try { GlassShaders.createLensShader() } catch (_: Throwable) { null }
+                }
+                return sharedLensShader
+            }
+            return null
+        }
+
+        private fun getSharedMetaballShader(): RuntimeShader? {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (!sharedMetaballInitialized) {
+                    sharedMetaballInitialized = true
+                    sharedMetaballShader = try { GlassShaders.createMetaballShader() } catch (_: Throwable) { null }
+                }
+                return sharedMetaballShader
+            }
+            return null
         }
     }
 }

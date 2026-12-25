@@ -211,10 +211,11 @@ float faceHairline(float3 page, float2 n, float dDp, float px, float2 dark) {
 }
 
 // Fast Gaussian CDF drop shadow using sdBox (indistinguishable after blur, skips sdSquircle)
-float evalShadow(float2 px, float2 local) {
+float evalShadow(float2 px, float2 local, float distPx) {
     if (uShOp <= 0.0001) return 0.0;
-    float shDist = sdBox(local - float2(0.0, uShOff), uHalf, uRadius);
     float shSig = max(uShSoft, 1.0);
+    if (distPx > shSig * 4.0 + abs(uShOff)) return 0.0;
+    float shDist = sdBox(local - float2(0.0, uShOff), uHalf, uRadius);
     float border = min(min(px.x, px.y), min(uSize.x - px.x, uSize.y - px.y));
     float borderFade = smoothstep(0.0, 14.0, border);
     return uShOp * (1.0 - faceEdge(shDist / shSig)) * borderFade;
@@ -248,7 +249,7 @@ half4 main(float2 px) {
 
     float mask = faceCover(distDp, pxDp);
     if (mask <= 0.001) {
-        float shAlpha = evalShadow(px, local);
+        float shAlpha = evalShadow(px, local, distPx);
         float hairA = 0.0;
         if (uHairline.x > 0.001 && distDp < 2.2) {
             float2 hn = boxNormal(local, uHalf, uRadius, unit);
@@ -261,10 +262,14 @@ half4 main(float2 px) {
     float bvl = max(uBevel, 2.0);
     float withinPx = max(-distPx, 0.0);
     bool useKitLight = (uSolidTint > 0.5) || (uFollow < -0.5);
+    bool needBevelH = useKitLight || (abs(uMag) > 0.0001) || (uFrostCover > 0.001);
 
     // Deep flat interior fast-path: skips normal gradient, bevel curve, faceFinish, spill & shadow!
     if (!useKitLight && uSolidTint < 0.5 && uFaceBend.x > 0.5) {
-        float deepThresh = max(bvl, max(uFaceBend.x, 18.0 * unit));
+        float deepThresh = max(uFaceBend.x, 18.0 * unit);
+        if (needBevelH) {
+            deepThresh = max(deepThresh, bvl);
+        }
         if (withinPx > deepThresh) {
             float2 at = abs(uMag) > 0.0001 ? (uCenter + local / (uMag + 1.0)) : px;
             float3 raw;
@@ -333,7 +338,7 @@ half4 main(float2 px) {
 
     // Rim/bevel band only: analytical normal on straight edges, 2-tap forward diff on squircle corners
     float2 n = shapeNormal(local, uHalf, uRadius, distPx, unit);
-    float h = bevelHeight(distPx, bvl);
+    float h = needBevelH ? bevelHeight(distPx, bvl) : 1.0;
     float depth01 = clamp(1.0 - h, 0.0, 1.0);
     float halfMin = min(uHalf.x, uHalf.y);
     float halfMinDp = halfMin / unit;
@@ -467,19 +472,20 @@ half4 main(float2 px) {
                       + (uKitOptics.z > 0.001 ? 0.02 : 0.0)) * clearF;
         seen *= dim3(float3(1.0) - float3(1.0, 1.0, 0.72) * topAmt);
 
-        // Inner shading bands
+        // Inner shading bands (algebraically fused dimF(a)*dimF(b)*dimF(c) == dimF(a*b*c), saves 2 pows)
         float up = clamp(-n.y, 0.0, 1.0);
         float right = clamp(n.x, 0.0, 1.0);
         float left = clamp(-n.x, 0.0, 1.0);
         float down = clamp(n.y, 0.0, 1.0);
         float inner = uKitOptics.y * clearF;
         float innerBand = smoothstep(bvl * -0.19, bvl * -0.024, distPx);
-        seen *= dimF(1.0 - innerBand * (up + left * 0.6 + right * 0.3 + down * 0.15) * inner * 2.2);
         float deepBand = smoothstep(bvl * -0.73, bvl * -0.13, distPx);
-        seen *= dimF(1.0 - deepBand * left * inner * 2.0);
         float hxRing = (distPx + bvl * 0.45) / max(bvl * 0.26, 1.0);
         float ring = exp(-hxRing * hxRing);
-        seen *= dimF(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * inner * 1.5);
+        float kInner = clamp(1.0 - innerBand * (up + left * 0.6 + right * 0.3 + down * 0.15) * inner * 2.2, 0.0001, 1.0);
+        float kDeep = clamp(1.0 - deepBand * left * inner * 2.0, 0.0001, 1.0);
+        float kRing = clamp(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * inner * 1.5, 0.0001, 1.0);
+        seen *= dimF(kInner * kDeep * kRing);
 
         // Rim light + Fresnel (chain rule: |grad h| = |dh/dd| since |grad d| = 1 — zero extra SDF calls)
         float eh = max(1.25 * du, 0.75);
@@ -524,7 +530,7 @@ half4 main(float2 px) {
     if (mask >= 0.999) {
         return half4(seen, 1.0);
     }
-    float shAlpha = evalShadow(px, local);
+    float shAlpha = evalShadow(px, local, distPx);
     float hairA = uHairline.x > 0.001 ? faceHairline(evalSharp(px), n, distDp, pxDp, uHairline) : 0.0;
     float underA = clamp(shAlpha + hairA * (1.0 - shAlpha), 0.0, 1.0);
     float finalA = mask + underA * (1.0 - mask);
@@ -681,10 +687,11 @@ float2 sceneNormal(float2 px, float distPx, float unit, bool hasDrops) {
     return dot(grad, grad) > 0.000001 ? normalize(grad) : float2(0.0, -1.0);
 }
 
-float evalShadow(float2 px) {
+float evalShadow(float2 px, float distPx) {
     if (uShOp <= 0.0001) return 0.0;
-    float shDist = sceneDist(px - float2(0.0, uShOff));
     float shSig = max(uShSoft, 1.0);
+    if (distPx > shSig * 4.0 + abs(uShOff)) return 0.0;
+    float shDist = sceneDist(px - float2(0.0, uShOff));
     float border = min(min(px.x, px.y), min(uSize.x - px.x, uSize.y - px.y));
     float borderFade = smoothstep(0.0, 14.0, border);
     return uShOp * (1.0 - faceEdge(shDist / shSig)) * borderFade;
@@ -719,7 +726,7 @@ half4 main(float2 px) {
 
     float mask = faceCover(distDp, pxDp);
     if (mask <= 0.001) {
-        float shA = evalShadow(px);
+        float shA = evalShadow(px, distPx);
         float hairA = 0.0;
         if (uHairline.x > 0.001 && distDp < 2.2) {
             float2 hn = sceneNormal(px, distPx, unit, hasDrops);
@@ -735,7 +742,7 @@ half4 main(float2 px) {
 
     // Deep flat interior fast-path: skips normal gradient, bevel, faceFinish, spill & shadow!
     if (!useKitLight && uSolidTint < 0.5 && uFaceBend.x > 0.5) {
-        float deepThresh = max(bvl, max(uFaceBend.x, 18.0 * unit));
+        float deepThresh = max(uFaceBend.x, 18.0 * unit);
         if (withinPx > deepThresh) {
             float3 raw;
             if (uFrostMix >= 0.999) {
@@ -794,7 +801,7 @@ half4 main(float2 px) {
 
     // Rim/bevel band only: analytical body normal at rest, 2-tap forward diff when droplets active
     float2 n = sceneNormal(px, distPx, unit, hasDrops);
-    float h = bevelHeight(distPx, bvl);
+    float h = useKitLight ? bevelHeight(distPx, bvl) : 1.0;
     float depth01 = clamp(1.0 - h, 0.0, 1.0);
     float halfMin = max(min(uBody.z, uBody.w), 1.0);
     float halfMinDp = halfMin / unit;
@@ -900,12 +907,13 @@ half4 main(float2 px) {
         float down = clamp(n.y, 0.0, 1.0);
         float inner = uKitOptics.y;
         float innerBand = smoothstep(bvl * -0.19, bvl * -0.024, distPx);
-        col *= dimF(1.0 - innerBand * (up + left * 0.6 + right * 0.3 + down * 0.15) * inner * 2.2);
         float deepBand = smoothstep(bvl * -0.73, bvl * -0.13, distPx);
-        col *= dimF(1.0 - deepBand * left * inner * 2.0);
         float hxRing = (distPx + bvl * 0.45) / max(bvl * 0.26, 1.0);
         float ring = exp(-hxRing * hxRing);
-        col *= dimF(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * inner * 1.5);
+        float kInner = clamp(1.0 - innerBand * (up + left * 0.6 + right * 0.3 + down * 0.15) * inner * 2.2, 0.0001, 1.0);
+        float kDeep = clamp(1.0 - deepBand * left * inner * 2.0, 0.0001, 1.0);
+        float kRing = clamp(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * inner * 1.5, 0.0001, 1.0);
+        col *= dimF(kInner * kDeep * kRing);
 
         // Chain-rule Fresnel (zero extra sceneDist calls)
         float eh = max(1.25 * du, 0.75);
@@ -947,7 +955,7 @@ half4 main(float2 px) {
     if (mask >= 0.999) {
         return half4(col, 1.0);
     }
-    float shA = evalShadow(px);
+    float shA = evalShadow(px, distPx);
     float hairA = 0.0;
     if (uHairline.x > 0.001) {
         hairA = faceLine(distDp, 0.85, pxDp)
@@ -1010,6 +1018,7 @@ half4 main(float2 px) {
     float w = max(uBandW, 0.08);
     float band = exp(-(delta * delta) / (w * w));
     float leading = exp(-pow(max(abs(delta - w * 0.45), 0.0001) / (w * 0.35), 2.0));
+    if (band < 0.002 && leading < 0.002) return half4(0.0);
 
     float dispAmt = band * 32.0 * sin(clamp(delta / w, -1.0, 1.0) * 1.5707);
     float2 split = bendDir * dispAmt * 0.32;

@@ -54,7 +54,7 @@ class GlassBackdropLayout @JvmOverloads constructor(
         set(value) {
             if (field != value) {
                 field = value
-                markBackdropDirty()
+                markStaticBackgroundDirty()
             }
         }
 
@@ -63,7 +63,7 @@ class GlassBackdropLayout @JvmOverloads constructor(
         set(value) {
             if (field != value) {
                 field = value
-                markBackdropDirty()
+                markStaticBackgroundDirty()
             }
         }
 
@@ -77,6 +77,7 @@ class GlassBackdropLayout @JvmOverloads constructor(
         var frostDirty: Boolean = true,
         var lastCaptureNs: Long = 0L,
         var lastBlurDark: Boolean = false,
+        var lastSurfaceColor: Int = 0,
         var roiLeft: Int = 0,
         var roiTop: Int = 0,
         var roiRight: Int = 0,
@@ -195,12 +196,24 @@ class GlassBackdropLayout @JvmOverloads constructor(
         }
     }
 
+    private var staticBgDirty = true
+
     private val themeListener: () -> Unit = {
-        markBackdropDirty()
+        markStaticBackgroundDirty()
         invalidate()
     }
 
-    fun markBackdropDirty() {
+    /**
+     * Marks the static background layer (child 0) dirty in addition to all floating/overlay layers.
+     * Invoked when child 0's content or backdrop sampling parameters change (backdrop style, theme,
+     * size, captureScale, or frostBlurDp).
+     */
+    fun markStaticBackgroundDirty() {
+        staticBgDirty = true
+        markAllEntriesDirty()
+    }
+
+    private fun markAllEntriesDirty() {
         defaultEntry?.let { it.dirty = true; it.frostDirty = true }
         for (entry in entries.values) {
             entry.dirty = true
@@ -209,6 +222,30 @@ class GlassBackdropLayout @JvmOverloads constructor(
         for (entry in roiEntries.values) {
             entry.dirty = true
             entry.frostDirty = true
+        }
+    }
+
+    /**
+     * Marks floating/overlay backdrop caches dirty (e.g. on page/tab content rebuild) without
+     * redundantly re-capturing and re-blurring an unchanged static background layer (child 0).
+     */
+    fun markBackdropDirty() {
+        if (!isStaticBackground()) {
+            staticBgDirty = true
+            markAllEntriesDirty()
+            return
+        }
+        defaultEntry?.let { it.dirty = true; it.frostDirty = true }
+        for (entry in roiEntries.values) {
+            entry.dirty = true
+            entry.frostDirty = true
+        }
+        for ((key, entry) in entries) {
+            val idx = indexOfChild(key)
+            if (idx != 1 || staticBgDirty) {
+                entry.dirty = true
+                entry.frostDirty = true
+            }
         }
     }
 
@@ -300,12 +337,26 @@ class GlassBackdropLayout @JvmOverloads constructor(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w <= 0 || h <= 0) releaseAll() else markBackdropDirty()
+        if (w <= 0 || h <= 0) releaseAll() else markStaticBackgroundDirty()
     }
 
     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
         super.onScrollChanged(l, t, oldl, oldt)
-        markBackdropDirty()
+        markStaticBackgroundDirty()
+    }
+
+    override fun onViewAdded(child: View?) {
+        super.onViewAdded(child)
+        if (childCount <= 1 || (child != null && indexOfChild(child) == 0)) {
+            markStaticBackgroundDirty()
+        }
+    }
+
+    override fun onViewRemoved(child: View?) {
+        super.onViewRemoved(child)
+        if (childCount == 0) {
+            staticBgDirty = true
+        }
     }
 
     private fun topChildFor(target: View?): View? {
@@ -336,7 +387,9 @@ class GlassBackdropLayout @JvmOverloads constructor(
         val scale = captureScale.coerceIn(0.25f, 0.75f)
         val fScale = FROST_SCALE
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
-        val isDark = GlassConfig.palette.isDark
+        val palette = GlassConfig.palette
+        val isDark = palette.isDark
+        val surfaceColor = palette.surface
         val nowNs = System.nanoTime()
 
         getLocationInWindow(selfLoc)
@@ -350,6 +403,7 @@ class GlassBackdropLayout @JvmOverloads constructor(
 
         val entry: CacheEntry
         val shouldCapture: Boolean
+        val effectiveScale: Float
         val captureLeft: Int
         val captureTop: Int
         val captureRight: Int
@@ -373,8 +427,9 @@ class GlassBackdropLayout @JvmOverloads constructor(
                 (desiredBottom - desiredTop) >= height - 4
 
             if (coversFullLayout) {
-                val bw = maxOf(1, ceil(width * scale).toInt())
-                val bh = maxOf(1, ceil(height * scale).toInt())
+                effectiveScale = scale
+                val bw = maxOf(1, ceil(width * effectiveScale).toInt())
+                val bh = maxOf(1, ceil(height * effectiveScale).toInt())
                 val fw = maxOf(1, (width * fScale).roundToInt())
                 val fh = maxOf(1, (height * fScale).roundToInt())
                 entry = ensureEntry(topChild, bw, bh, fw, fh)
@@ -383,9 +438,11 @@ class GlassBackdropLayout @JvmOverloads constructor(
                 captureRight = width
                 captureBottom = height
                 shouldCapture = entry.dirty ||
-                    entry.capturedScale != scale ||
+                    entry.capturedScale != effectiveScale ||
+                    entry.lastSurfaceColor != surfaceColor ||
                     (forceRefresh && (nowNs - entry.lastCaptureNs >= 10_000_000L))
             } else {
+                effectiveScale = minOf(scale, ROI_SHARP_SCALE)
                 val existingRoi = roiEntries[requester]
                 val minMarginPx = (ROI_MIN_MARGIN_DP * density).roundToInt()
                 val needLeft = (reqLeft - minMarginPx).coerceIn(0, maxOf(0, width - 1))
@@ -405,7 +462,8 @@ class GlassBackdropLayout @JvmOverloads constructor(
 
                 val needsRecapture = existingRoi == null ||
                     existingRoi.dirty ||
-                    existingRoi.capturedScale != scale ||
+                    existingRoi.capturedScale != effectiveScale ||
+                    existingRoi.lastSurfaceColor != surfaceColor ||
                     !roiContainsRequester ||
                     (forceRefresh && (nowNs - existingRoi.lastCaptureNs >= 10_000_000L))
 
@@ -419,8 +477,8 @@ class GlassBackdropLayout @JvmOverloads constructor(
                 } else {
                     val roiW = (desiredRight - desiredLeft).coerceAtLeast(1)
                     val roiH = (desiredBottom - desiredTop).coerceAtLeast(1)
-                    val bw = maxOf(1, ceil(roiW * scale).toInt())
-                    val bh = maxOf(1, ceil(roiH * scale).toInt())
+                    val bw = maxOf(1, ceil(roiW * effectiveScale).toInt())
+                    val bh = maxOf(1, ceil(roiH * effectiveScale).toInt())
                     val fw = maxOf(1, (roiW * fScale).roundToInt())
                     val fh = maxOf(1, (roiH * fScale).roundToInt())
                     entry = ensureRoiEntry(requester, bw, bh, fw, fh)
@@ -433,8 +491,9 @@ class GlassBackdropLayout @JvmOverloads constructor(
             }
         } else {
             // Static background fast-path (e.g. child 1 ScrollView over static child 0) and full-layout fallback.
-            val bw = maxOf(1, ceil(width * scale).toInt())
-            val bh = maxOf(1, ceil(height * scale).toInt())
+            effectiveScale = scale
+            val bw = maxOf(1, ceil(width * effectiveScale).toInt())
+            val bh = maxOf(1, ceil(height * effectiveScale).toInt())
             val fw = maxOf(1, (width * fScale).roundToInt())
             val fh = maxOf(1, (height * fScale).roundToInt())
             entry = ensureEntry(topChild, bw, bh, fw, fh)
@@ -443,7 +502,9 @@ class GlassBackdropLayout @JvmOverloads constructor(
             captureRight = width
             captureBottom = height
             shouldCapture = entry.dirty ||
-                entry.capturedScale != scale ||
+                (topIdx == 1 && staticBgDirty) ||
+                entry.capturedScale != effectiveScale ||
+                entry.lastSurfaceColor != surfaceColor ||
                 (forceRefresh && (nowNs - entry.lastCaptureNs >= 10_000_000L))
         }
 
@@ -452,9 +513,9 @@ class GlassBackdropLayout @JvmOverloads constructor(
             val nextSlot = (entry.activeSlot + 1) and 1
             val sharpBmp = entry.sharpBmps[nextSlot]
             val sharpCanvas = entry.sharpCanvases[nextSlot]
-            sharpBmp.eraseColor(GlassConfig.palette.surface)
+            sharpBmp.eraseColor(surfaceColor)
             val saveCount = sharpCanvas.save()
-            sharpCanvas.scale(scale, scale)
+            sharpCanvas.scale(effectiveScale, effectiveScale)
             if (captureLeft != 0 || captureTop != 0) {
                 sharpCanvas.translate(-captureLeft.toFloat(), -captureTop.toFloat())
             }
@@ -507,11 +568,15 @@ class GlassBackdropLayout @JvmOverloads constructor(
             entry.dirty = false
             entry.frostDirty = true
             entry.lastCaptureNs = nowNs
+            entry.lastSurfaceColor = surfaceColor
             entry.roiLeft = captureLeft
             entry.roiTop = captureTop
             entry.roiRight = captureRight
             entry.roiBottom = captureBottom
-            entry.capturedScale = scale
+            entry.capturedScale = effectiveScale
+            if (topIdx == 1 && isStaticBackground()) {
+                staticBgDirty = false
+            }
         }
 
         val slot = entry.activeSlot
@@ -745,6 +810,7 @@ class GlassBackdropLayout @JvmOverloads constructor(
 
     private fun releaseAll() {
         // Never call Bitmap.recycle() here; drop references so HWUI RenderThread finishes safely.
+        staticBgDirty = true
         defaultEntry = null
         entries.clear()
         roiEntries.clear()
@@ -757,11 +823,12 @@ class GlassBackdropLayout @JvmOverloads constructor(
 
     companion object {
         private const val FROST_SCALE = 0.20f
+        private const val ROI_SHARP_SCALE = 0.33f
         private const val ROI_MARGIN_DP = 36f
         private const val ROI_MIN_MARGIN_DP = 12f
-        private const val SCROLL_THROTTLE_MS = 64L
+        private const val SCROLL_THROTTLE_MS = 80L
         private const val SCROLL_SETTLE_MS = 70L
-        private const val FAST_SCROLL_SKIP_DP_PER_SEC = 1200f
+        private const val FAST_SCROLL_SKIP_DP_PER_SEC = 850f
         private const val FAST_SCROLL_MAX_STALE_MS = 180L
 
         private val nearestCache = WeakHashMap<View, WeakReference<GlassBackdropLayout>>()

@@ -34,7 +34,7 @@ class GravBoxBackdropView(context: Context) : View(context) {
         set(value) {
             if (field != value) {
                 field = value
-                (parent as? GlassBackdropLayout)?.markBackdropDirty()
+                (parent as? GlassBackdropLayout)?.markStaticBackgroundDirty()
                 invalidate()
             }
         }

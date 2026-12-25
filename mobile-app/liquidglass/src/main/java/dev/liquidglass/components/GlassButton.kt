@@ -20,6 +20,7 @@ import dev.liquidglass.core.GlassOptics
 import dev.liquidglass.core.GlassRenderer
 import dev.liquidglass.core.GlassSprings
 import dev.liquidglass.core.GlassSurface
+import dev.liquidglass.core.GlassSurfaceView
 import dev.liquidglass.core.SpringParams
 import dev.liquidglass.core.SpringState
 import dev.liquidglass.core.dp
@@ -143,6 +144,8 @@ open class GlassButton @JvmOverloads constructor(
     private val darkInkColor = 0xFF1D1D1F.toInt()
     private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
     private var backdropResolved = false
+    private var insideGlassSurface = false
+    private var attached = false
 
     private val lightRiseSpring = SpringParams(omega = 26.18f, zeta = 0.80f)
     private val lightFadeSpring = SpringParams(omega = 14.96f, zeta = 1.0f)
@@ -209,22 +212,59 @@ open class GlassButton @JvmOverloads constructor(
         return null
     }
 
+    private fun hasGlassSurfaceAncestor(): Boolean {
+        var p = parent
+        while (p is View) {
+            if (p is GlassSurfaceView) return true
+            p = p.parent
+        }
+        return false
+    }
+
+    private fun syncHardwareLayer() {
+        val wantHw = attached &&
+            !insideGlassSurface &&
+            !animating &&
+            !swapActive &&
+            width > 0 &&
+            height > 0 &&
+            width.toLong() * height.toLong() <= 1_500_000L
+        val target = if (wantHw) LAYER_TYPE_HARDWARE else LAYER_TYPE_NONE
+        if (layerType != target) {
+            setLayerType(target, null)
+        }
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        attached = true
         GlassConfig.addThemeListener(themeListener)
         val found = GlassBackdropLayout.findNearest(this)
         cachedBackdrop = found?.let { WeakReference(it) }
         backdropResolved = found != null
+        insideGlassSurface = hasGlassSurfaceAncestor()
+        syncHardwareLayer()
     }
 
     override fun onDetachedFromWindow() {
+        attached = false
         GlassConfig.removeThemeListener(themeListener)
         removeCallbacks(tick)
         cachedBackdrop = null
         backdropResolved = false
+        insideGlassSurface = false
         animating = false
+        swapActive = false
         lastFrameNs = 0L
+        if (layerType != LAYER_TYPE_NONE) {
+            setLayerType(LAYER_TYPE_NONE, null)
+        }
         super.onDetachedFromWindow()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        syncHardwareLayer()
     }
 
     private val tick = object : Runnable {
@@ -232,6 +272,7 @@ open class GlassButton @JvmOverloads constructor(
             if (!animating || !isAttachedToWindow) {
                 animating = false
                 lastFrameNs = 0L
+                syncHardwareLayer()
                 return
             }
             val now = System.nanoTime()
@@ -257,6 +298,7 @@ open class GlassButton @JvmOverloads constructor(
             } else {
                 animating = false
                 lastFrameNs = 0L
+                syncHardwareLayer()
             }
         }
     }
@@ -265,7 +307,10 @@ open class GlassButton @JvmOverloads constructor(
         if (!animating) {
             animating = true
             lastFrameNs = 0L
+            syncHardwareLayer()
             postOnAnimation(tick)
+        } else {
+            syncHardwareLayer()
         }
     }
 

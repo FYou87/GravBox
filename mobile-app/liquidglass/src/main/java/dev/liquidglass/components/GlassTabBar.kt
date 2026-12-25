@@ -20,7 +20,6 @@ import dev.liquidglass.core.GlassIcons
 import dev.liquidglass.core.GlassMath
 import dev.liquidglass.core.GlassOptics
 import dev.liquidglass.core.GlassRenderer
-import dev.liquidglass.core.GlassSprings
 import dev.liquidglass.core.GlassSurface
 import dev.liquidglass.core.SpringParams
 import dev.liquidglass.core.SpringState
@@ -55,19 +54,48 @@ class GlassTabBar @JvmOverloads constructor(
         GlassTabItem("Overlays", GlassIconType.LAYERS)
     )
         set(value) {
-            field = value.ifEmpty { listOf(GlassTabItem("Home", GlassIconType.HOME)) }
-            selectedIndex = selectedIndex.coerceIn(0, field.lastIndex)
-            posSpring.snap(selectedIndex.toFloat())
+            val nextItems = value.ifEmpty { listOf(GlassTabItem("Home", GlassIconType.HOME)) }
+            val countChanged = field.size != nextItems.size
+            field = nextItems
+            val clamped = selectedIndex.coerceIn(0, field.lastIndex)
+            if (countChanged) {
+                // Switching tab-bar item count (e.g. 3↔2 mode switch) resets any in-flight lift/drag cleanly
+                held = false
+                dragged = false
+                raised = false
+                lowering = false
+                raisedForSec = 0f
+                pullTargetX = 0f
+                pullTargetY = 0f
+                lastHapticIdx = -1
+                liftSpring.snap(0f)
+                clearSpring.snap(0f)
+                pullXSpring.snap(0f)
+                pullYSpring.snap(0f)
+                barGrowSpring.snap(1f)
+            }
+            selectedIndexBacking = clamped
+            posSpring.snap(clamped.toFloat())
             invalidate()
         }
 
-    var selectedIndex: Int = 0
+    private var selectedIndexBacking: Int = 0
+    var selectedIndex: Int
+        get() = selectedIndexBacking
         set(value) {
             val next = value.coerceIn(0, maxOf(0, items.lastIndex))
-            if (field != next) {
-                field = next
-                if (!isAttachedToWindow || GlassConfig.isReducedMotion()) {
+            if (selectedIndexBacking != next) {
+                selectedIndexBacking = next
+                val hasCallback = onTabSelected != null
+                if (!isAttachedToWindow || GlassConfig.isReducedMotion() || !hasCallback) {
+                    // Programmatic sync (e.g. while `onTabSelected` is detached during mode switch)
+                    // settles immediately without stranding the lens mid-air.
+                    raised = false
+                    lowering = false
+                    raisedForSec = 0f
                     posSpring.snap(next.toFloat())
+                    liftSpring.snap(0f)
+                    clearSpring.snap(0f)
                     invalidate()
                 } else {
                     raised = true
@@ -91,7 +119,10 @@ class GlassTabBar @JvmOverloads constructor(
 
     private val renderer = GlassRenderer()
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val lensBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val lensTintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pillRect = RectF()
+    private val barRect = RectF()
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -107,9 +138,10 @@ class GlassTabBar @JvmOverloads constructor(
     private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
     private var backdropResolved = false
 
-    private var barBmp: Bitmap? = null
-    private var barCanvas: Canvas? = null
-    private var barShader: BitmapShader? = null
+    private val barBmps = arrayOfNulls<Bitmap>(2)
+    private val barCanvases = arrayOfNulls<Canvas>(2)
+    private val barShaders = arrayOfNulls<BitmapShader>(2)
+    private var barSlot = 0
 
     // Exact period springs from `glass-tab-bar-motion.ts`: omega = 2*PI / response
     private val settleParams = SpringParams(omega = 15.71f, zeta = 0.85f) // response 0.40, damping 0.85
@@ -174,9 +206,10 @@ class GlassTabBar @JvmOverloads constructor(
         removeCallbacks(tick)
         cachedBackdrop = null
         backdropResolved = false
-        barBmp = null
-        barCanvas = null
-        barShader = null
+        barBmps.fill(null)
+        barCanvases.fill(null)
+        barShaders.fill(null)
+        barSlot = 0
         animating = false
         lastFrameNs = 0L
         super.onDetachedFromWindow()
@@ -223,11 +256,9 @@ class GlassTabBar @JvmOverloads constructor(
             val m1 = posSpring.step(goalPos, if (held && dragged) followParams else settleParams, dt, rm)
 
             if (raised) raisedForSec += dt
-            val nearTarget = abs(posSpring.x - goalPos) < 0.10f
-            if (!held && nearTarget && raisedForSec >= 0.22f) {
-                raised = false
-                lowering = false
-            } else if (!held && lowering && raisedForSec >= 0.22f && nearTarget) {
+            val nearTarget = abs(posSpring.x - goalPos) < 0.08f
+            val hangSec = if (lowering) 0.16f else 0.22f
+            if (!held && nearTarget && raisedForSec >= hangSec) {
                 raised = false
                 lowering = false
             }
@@ -318,7 +349,11 @@ class GlassTabBar @JvmOverloads constructor(
                 parent?.requestDisallowInterceptTouchEvent(false)
                 if (choose) {
                     if (nextIdx != selectedIndex) {
+                        val prevHeldFor = raisedForSec
                         selectedIndex = nextIdx
+                        // Preserve already-elapsed lift hold so tap-to-switch doesn't double-hang,
+                        // while ensuring at least a clean 0.14s travel window.
+                        raisedForSec = prevHeldFor.coerceAtMost(0.06f)
                     } else {
                         onTabSelected?.invoke(nextIdx)
                     }
@@ -358,32 +393,68 @@ class GlassTabBar @JvmOverloads constructor(
         val barSurface = if (effectiveSurface == GlassSurface.LIQUID) GlassSurface.LIQUID else GlassSurface.FROSTED
 
         // 1. Outer floating glass bar (samples real page backdrop behind the tab bar)
-        renderer.drawLens(
-            targetCanvas,
-            GlassDrawParams(
-                viewWidth = width.toFloat(),
-                viewHeight = height.toFloat(),
-                centerX = barCx,
-                centerY = barCy,
-                halfW = barW * 0.5f,
-                halfH = barH * 0.5f,
-                stretchX = sx,
-                stretchY = sy,
-                cornerRadius = barH * 0.5f,
-                density = d,
-                surface = barSurface,
-                optics = if (barSurface == GlassSurface.LIQUID) barOpticsLiquid else barOpticsFrosted,
-                palette = p,
-                shadowOffset = 8f,
-                shadowSoft = 18f,
-                shadowOpacity = if (p.isDark) 0.20f else 0.11f
-            ),
-            pair
-        )
+        if (forLensTexture) {
+            // Software offscreen texture for the lifted magnifying lens:
+            // Composite the live blurred/sharp backdrop directly (instead of opaque drawFallbackLens),
+            // then apply subtle frosted bar tone so the lifted clear lens matches the frosted bar seamlessly!
+            val halfW = barW * 0.5f * sx
+            val halfH = barH * 0.5f * sy
+            val barR = (barH * 0.5f * minOf(sx, sy)).coerceAtMost(minOf(halfW, halfH))
+            barRect.set(barCx - halfW, barCy - halfH, barCx + halfW, barCy + halfH)
+
+            val bgShader = if (barSurface == GlassSurface.LIQUID) pair?.sharp else pair?.frost
+            if (bgShader != null) {
+                lensBgPaint.shader = bgShader
+                targetCanvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), lensBgPaint)
+                lensBgPaint.shader = null
+            } else {
+                targetCanvas.drawColor(if (p.isDark) darkBackFallback else lightBackFallback)
+            }
+
+            // Match the frosted bar's translucent surface veil inside the bar capsule
+            if (barSurface != GlassSurface.LIQUID) {
+                lensTintPaint.color = if (p.isDark) {
+                    Color.argb(118, 28, 30, 36)
+                } else {
+                    Color.argb(148, 248, 249, 252)
+                }
+                targetCanvas.drawRoundRect(barRect, barR, barR, lensTintPaint)
+            } else {
+                lensTintPaint.color = if (p.isDark) {
+                    Color.argb(46, 255, 255, 255)
+                } else {
+                    Color.argb(68, 255, 255, 255)
+                }
+                targetCanvas.drawRoundRect(barRect, barR, barR, lensTintPaint)
+            }
+        } else {
+            renderer.drawLens(
+                targetCanvas,
+                GlassDrawParams(
+                    viewWidth = width.toFloat(),
+                    viewHeight = height.toFloat(),
+                    centerX = barCx,
+                    centerY = barCy,
+                    halfW = barW * 0.5f,
+                    halfH = barH * 0.5f,
+                    stretchX = sx,
+                    stretchY = sy,
+                    cornerRadius = barH * 0.5f,
+                    density = d,
+                    surface = barSurface,
+                    optics = if (barSurface == GlassSurface.LIQUID) barOpticsLiquid else barOpticsFrosted,
+                    palette = p,
+                    shadowOffset = 8f,
+                    shadowSoft = 18f,
+                    shadowOpacity = if (p.isDark) 0.20f else 0.11f
+                ),
+                pair
+            )
+        }
 
         // 2. Resting selection pill (flat translucent fill — NEVER samples raw page backdrop!)
         val pillOpacity = (1f - up).coerceIn(0f, 1f)
-        if (pillOpacity > 0.01f) {
+        if (!forLensTexture && pillOpacity > 0.01f) {
             pillRect.set(pillCx - pillHw, barCy - pillHh, pillCx + pillHw, barCy + pillHh)
             pillPaint.color = if (barSurface == GlassSurface.LIQUID && p.isDark) {
                 withAlpha(Color.WHITE, 0.12f * pillOpacity)
@@ -401,6 +472,8 @@ class GlassTabBar @JvmOverloads constructor(
         val rowLeft = barCx - (barW * sx) * 0.5f + rowIn
         labelPaint.getFontMetrics(fontMetrics)
         val textBaseOff = dp(15.5f) - (fontMetrics.ascent + fontMetrics.descent) * 0.5f
+        // Smoothly fade outer accent out as the lifted lens takes over (eliminates hard pop at up=0.25!)
+        val outerAccentScale = 1f - GlassMath.smoothstep(0.10f, 0.45f, up)
 
         items.forEachIndexed { i, item ->
             val cx = rowLeft + segW * (i + 0.5f)
@@ -408,11 +481,9 @@ class GlassTabBar @JvmOverloads constructor(
             val active = if (forLensTexture) {
                 // Inside the lens texture, nearby item takes the vibrant accent color so the lens magnifies it in color!
                 (1f - dist * 0.9f).coerceIn(0f, 1f)
-            } else if (up >= 0.25f) {
-                // Outside the lifted lens (`data-glass-moving`), unchosen tabs stay neutral so only the lens highlights
-                0f
             } else {
-                (1f - dist).coerceIn(0f, 1f)
+                // Outside the lifted lens, smoothly transition accent highlight to neutral as lens rises
+                (1f - dist).coerceIn(0f, 1f) * outerAccentScale
             }
             val col = blendColor(inactiveCol, accentCol, active)
             GlassIcons.draw(
@@ -482,16 +553,20 @@ class GlassTabBar @JvmOverloads constructor(
             forLensTexture = false
         )
 
-        // Only when lifted (`up > 0.015f`), capture `[bar + accent labels]` into `barBmp` and refract through lifted lens!
+        // Only when lifted (`up > 0.015f`), ping-pong capture `[live frosted backdrop + accent labels]`
+        // into off-duty `barBmps[slot]` so RenderThread never reads a bitmap being erased/drawn on the UI thread!
         if (up > 0.015f) {
-            if (barBmp == null || barBmp?.width != width || barBmp?.height != height) {
-                val b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                barBmp = b
-                barCanvas = Canvas(b)
-                barShader = BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            val slot = barSlot xor 1
+            barSlot = slot
+            var bmp = barBmps[slot]
+            if (bmp == null || bmp.width != width || bmp.height != height) {
+                bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                barBmps[slot] = bmp
+                barCanvases[slot] = Canvas(bmp)
+                barShaders[slot] = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
             }
-            val bc = barCanvas ?: return
-            barBmp?.eraseColor(Color.TRANSPARENT)
+            val bc = barCanvases[slot] ?: return
+            bmp.eraseColor(Color.TRANSPARENT)
             drawBarAndItems(
                 targetCanvas = bc,
                 barCx = barCx,
@@ -508,6 +583,22 @@ class GlassTabBar @JvmOverloads constructor(
                 forLensTexture = true
             )
 
+            // Smooth cross-fade (`saveLayerAlpha` only during brief fade-in/fade-out `up < 0.96f`)
+            // so the lifted clear lens never pops in/out at the `up = 0.015f` threshold!
+            val lensFade = GlassMath.smoothstep(0.015f, 0.28f, up)
+            val savedLayer = if (lensFade < 0.995f) {
+                val pad = dp(24f)
+                canvas.saveLayerAlpha(
+                    (lensCx - lensHw - pad).coerceAtLeast(0f),
+                    (barCy - lensHh - pad).coerceAtLeast(0f),
+                    (lensCx + lensHw + pad).coerceAtMost(width.toFloat()),
+                    (barCy + lensHh + pad).coerceAtMost(height.toFloat()),
+                    (lensFade * 255f).toInt().coerceIn(0, 255)
+                )
+            } else {
+                -1
+            }
+
             renderer.drawLens(
                 canvas,
                 GlassDrawParams(
@@ -521,23 +612,26 @@ class GlassTabBar @JvmOverloads constructor(
                     density = d,
                     surface = GlassSurface.CLEAR,
                     optics = GlassOptics.LENS_CAPSULE.copy(
-                        bevelDp = 15f,
-                        refractionDp = 14f * up,
-                        magnification = 0.16f * lift.coerceIn(0f, 1f),
-                        dispersion = 0.22f * up,
+                        bevelDp = 12f,
+                        refractionDp = 10f * up,
+                        magnification = 0.11f * lift.coerceIn(0f, 1f),
+                        dispersion = 0.18f * up,
                         frostAmount = 0f,
                         blurPx = 0f
                     ),
                     palette = p,
-                    pointerStrength = 0.08f * up,
+                    pointerStrength = 0.06f * up,
                     pointerRadius = lensHw * 1.4f,
-                    shadowOffset = 5f * up,
-                    shadowSoft = 10f * up,
-                    shadowOpacity = (if (p.isDark) 0.18f else 0.10f) * up,
+                    shadowOffset = 4f * up,
+                    shadowSoft = 9f * up,
+                    shadowOpacity = (if (p.isDark) 0.16f else 0.09f) * up,
                     backFallbackColor = if (p.isDark) darkBackFallback else lightBackFallback
                 ),
-                barShader
+                barShaders[slot]
             )
+            if (savedLayer >= 0) {
+                canvas.restoreToCount(savedLayer)
+            }
         }
     }
 }
