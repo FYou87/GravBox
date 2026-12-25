@@ -3,13 +3,31 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val resolvedVersionCode = providers.gradleProperty("appVersionCode")
-    .map { it.trim().toIntOrNull() ?: 2 }
-    .getOrElse(2)
+fun computeSemverCode(versionName: String): Int {
+    val clean = versionName.trim().removePrefix("v").removePrefix("V").substringBefore('-')
+    val parts = clean.split('.').mapNotNull { it.takeWhile(Char::isDigit).toIntOrNull() }
+    val major = parts.getOrElse(0) { 1 }.coerceIn(0, 99)
+    val minor = parts.getOrElse(1) { 0 }.coerceIn(0, 99)
+    val patch = parts.getOrElse(2) { 0 }.coerceIn(0, 99)
+    return (major * 10000 + minor * 100 + patch).coerceAtLeast(3)
+}
 
 val resolvedVersionName = providers.gradleProperty("appVersionName")
     .map { it.trim().ifBlank { "1.1.0" } }
     .getOrElse("1.1.0")
+
+val resolvedVersionCode = providers.gradleProperty("appVersionCode")
+    .map { it.trim().toIntOrNull() ?: computeSemverCode(resolvedVersionName) }
+    .getOrElse(computeSemverCode(resolvedVersionName))
+
+val persistentKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+val persistentStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.trim().orEmpty()
+val persistentKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.trim().orEmpty().ifBlank { "gravbox" }
+val persistentKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")?.trim().orEmpty()
+    .ifBlank { persistentStorePassword }
+val hasPersistentSigning = persistentKeystorePath.isNotEmpty() &&
+    persistentStorePassword.isNotEmpty() &&
+    file(persistentKeystorePath).isFile
 
 android {
     namespace = "com.gravbox.mobile"
@@ -25,6 +43,17 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (hasPersistentSigning) {
+            create("persistent") {
+                storeFile = file(persistentKeystorePath)
+                storePassword = persistentStorePassword
+                keyAlias = persistentKeyAlias
+                keyPassword = persistentKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -32,9 +61,15 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasPersistentSigning) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
         }
         debug {
             isMinifyEnabled = false
+            if (hasPersistentSigning) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
         }
     }
 

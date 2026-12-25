@@ -39,21 +39,60 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version_name=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
 
+      - name: Decode persistent signing keystore (if configured)
+        id: signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" ]]; then
+            KS_PATH="${RUNNER_TEMP}/gravbox-signing.p12"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KS_PATH}"
+            chmod 600 "${KS_PATH}"
+            echo "ANDROID_KEYSTORE_PATH=${KS_PATH}" >> "$GITHUB_ENV"
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Persistent signing keystore enabled."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Persistent signing secrets not configured; falling back to debug APK."
+          fi
+
       - name: Run unit tests
         working-directory: mobile-app
         run: gradle :app:testDebugUnitTest -PappVersionName=${{ steps.ver.outputs.version_name }} --no-daemon --stacktrace
 
-      - name: Build APK
+      - name: Build Signed APK
         working-directory: mobile-app
-        run: gradle :app:assembleDebug -PappVersionName=${{ steps.ver.outputs.version_name }} --no-daemon --stacktrace
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ "${{ steps.signing.outputs.enabled }}" == "true" ]]; then
+            gradle :app:assembleRelease -PappVersionName=${{ steps.ver.outputs.version_name }} --no-daemon --stacktrace
+          else
+            gradle :app:assembleDebug -PappVersionName=${{ steps.ver.outputs.version_name }} --no-daemon --stacktrace
+          fi
 
       - name: Stage release APK
         shell: bash
         run: |
-          cp mobile-app/app/build/outputs/apk/debug/app-debug.apk "gravbox-mobile-${{ steps.ver.outputs.tag }}.apk"
+          if [[ "${{ steps.signing.outputs.enabled }}" == "true" ]]; then
+            SRC="mobile-app/app/build/outputs/apk/release/app-release.apk"
+          else
+            SRC="mobile-app/app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          keytool -printcert -jarfile "${SRC}" | grep -E 'Owner:|SHA256:' || true
+          cp "${SRC}" "gravbox-mobile-${{ steps.ver.outputs.tag }}.apk"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: gravbox-mobile-${{ steps.ver.outputs.tag }}.apk
           generate_release_notes: true
+
+      - name: Clean up temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/gravbox-signing.p12"
