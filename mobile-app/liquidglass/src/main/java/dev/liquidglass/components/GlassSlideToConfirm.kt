@@ -64,6 +64,7 @@ class GlassSlideToConfirm @JvmOverloads constructor(
             invalidate()
         }
     var fillTrail: Boolean = true
+    var shimmerEnabled: Boolean = true
     var onConfirmed: (() -> Unit)? = null
 
     var confirmed: Boolean = false
@@ -130,7 +131,7 @@ class GlassSlideToConfirm @JvmOverloads constructor(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
-        if (!GlassConfig.isReducedMotion() && !confirmed) scheduleTick()
+        if (shimmerEnabled && !GlassConfig.isReducedMotion() && !confirmed) scheduleTick()
     }
 
     override fun onDetachedFromWindow() {
@@ -144,7 +145,7 @@ class GlassSlideToConfirm @JvmOverloads constructor(
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
-        if (visibility == VISIBLE && isAttachedToWindow && !confirmed && !GlassConfig.isReducedMotion()) {
+        if (visibility == VISIBLE && isAttachedToWindow && shimmerEnabled && !confirmed && !GlassConfig.isReducedMotion()) {
             scheduleTick()
         }
     }
@@ -226,7 +227,7 @@ class GlassSlideToConfirm @JvmOverloads constructor(
             val m6 = morphSpring.step(morphGoal, morphParams, dt, rm)
             val m7 = popSpring.step(0f, GlassSprings.HOVER_X, dt, rm)
 
-            val shimmerRunning = !confirmed && !rm && isShown && collapseSpring.x < 0.35f
+            val shimmerRunning = shimmerEnabled && !confirmed && !rm && isShown && collapseSpring.x < 0.35f
             if (shimmerRunning) {
                 // 2.0-second shimmer sweep (`SHIMMER.seconds = 2` in `glass-slide-to-confirm.tsx`)
                 shimmerPhase = (shimmerPhase + dt * 0.50f) % 1f
@@ -426,7 +427,7 @@ class GlassSlideToConfirm @JvmOverloads constructor(
             val shiftX = dp(12f) * prog.coerceIn(0f, 1f)
             val tx = width * 0.5f + dp(16f) + shiftX
             labelPaint.color = withAlpha(p.textMuted, fade)
-            labelPaint.shader = if (!confirmed && !GlassConfig.isReducedMotion()) {
+            labelPaint.shader = if (shimmerEnabled && !confirmed && !GlassConfig.isReducedMotion()) {
                 val tw = labelPaint.measureText(label).coerceAtLeast(dp(80f))
                 val bandCenter = (tx - tw * 0.75f) + shimmerPhase * (tw * 1.5f)
                 val halfSpread = dp(38f)

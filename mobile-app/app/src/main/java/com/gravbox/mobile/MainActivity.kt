@@ -94,6 +94,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var backdropCanvas: GravBoxBackdropView
     private lateinit var pageScroll: ScrollView
     private lateinit var pageContainer: LinearLayout
+    private lateinit var topScrim: View
     private lateinit var bottomScrim: View
     private lateinit var tabBar: GlassTabBar
     private lateinit var serverController: PhoneServerController
@@ -275,10 +276,6 @@ class MainActivity : AppCompatActivity() {
             clipToPadding = false
             clipChildren = false
             setPadding(glassDpPx(16f), glassDpPx(48f), glassDpPx(16f), glassDpPx(124f))
-            setOnScrollChangeListener { _, _, _, _, _ ->
-                backdropLayout.markBackdropDirty()
-                tabBar.invalidate()
-            }
         }
         pageContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -300,12 +297,25 @@ class MainActivity : AppCompatActivity() {
             ),
         )
 
+        topScrim = View(this).apply {
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
         bottomScrim = View(this).apply {
             isClickable = false
             isFocusable = false
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        updateBottomScrim()
+        updateScrims()
+        backdropLayout.addView(
+            topScrim,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                glassDpPx(48f),
+                Gravity.TOP,
+            ),
+        )
         backdropLayout.addView(
             bottomScrim,
             FrameLayout.LayoutParams(
@@ -462,6 +472,10 @@ class MainActivity : AppCompatActivity() {
         )
         bottomScrim.visibility = if (imeOpen) View.GONE else View.VISIBLE
         tabBar.visibility = if (imeOpen) View.GONE else View.VISIBLE
+        (topScrim.layoutParams as? FrameLayout.LayoutParams)?.let { tlp ->
+            tlp.height = systemTopInset + glassDpPx(14f)
+            topScrim.layoutParams = tlp
+        }
         (bottomScrim.layoutParams as? FrameLayout.LayoutParams)?.let { slp ->
             slp.height = systemBottomInset + glassDpPx(92f)
             bottomScrim.layoutParams = slp
@@ -482,8 +496,16 @@ class MainActivity : AppCompatActivity() {
         window.navigationBarColor = Color.TRANSPARENT
     }
 
-    private fun updateBottomScrim() {
+    private fun updateScrims() {
         val surf = GlassConfig.palette.surface
+        topScrim.background = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(
+                withAlpha(surf, 0.92f),
+                withAlpha(surf, 0.58f),
+                Color.TRANSPARENT,
+            ),
+        )
         bottomScrim.background = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(
@@ -576,7 +598,7 @@ class MainActivity : AppCompatActivity() {
         pageContainer.removeAllViews()
         backdropLayout.markBackdropDirty()
         applySystemBars()
-        updateBottomScrim()
+        updateScrims()
         backdropCanvas.invalidate()
 
         pageContainer.addView(buildHeader())
@@ -837,6 +859,7 @@ class MainActivity : AppCompatActivity() {
                 label = if (cfg.paused) t.slideToResume else t.slideToPause
                 confirmedLabel = if (cfg.paused) t.slideConfirmedResumed else t.slideConfirmedPaused
                 accentColor = if (cfg.paused) p.success else p.danger
+                shimmerEnabled = false
                 onConfirmed = {
                     val nextPaused = !currentConfig.paused
                     pauseTransitioning = true
