@@ -1210,7 +1210,6 @@ fun GlassSlideToConfirm(
     val dragInteraction = remember { MutableInteractionSource() }
     val tapInteraction = remember { MutableInteractionSource() }
     val dragging by dragInteraction.collectIsDraggedAsState()
-    val orbDragging = dragging || dragX > 0.5f
     val thumbScale by animateFloatAsState(
         targetValue = if (dragging) 1.09f else 1f,
         animationSpec = spring(dampingRatio = 0.50f, stiffness = 380f),
@@ -1219,7 +1218,6 @@ fun GlassSlideToConfirm(
     val trackHeight = 56.dp
     val thumbSize = 50.dp
     val pad = 3.dp
-    val trackBackdrop = rememberLiquidBackdrop()
     val sharpBackdrop = LocalSharpBackdrop.current
 
     BoxWithConstraints(
@@ -1240,24 +1238,13 @@ fun GlassSlideToConfirm(
         val progress = (dragX / maxPx).coerceIn(0f, 1f)
         val fillWidth = with(density) { dragX.toDp() } + thumbSize
 
-        val trackMod = Modifier
-            .fillMaxSize()
-            .clip(CapsuleShape)
-            .then(
-                if (orbDragging) {
-                    Modifier.liquidBackdropSource(
-                        state = trackBackdrop,
-                        observeScroll = false,
-                        invalidationKey = { dragX.roundToInt() },
-                    )
-                } else {
-                    Modifier
-                },
-            )
-            .background(Color.White.copy(alpha = 0.46f))
-            .border(1.dp, Color.White.copy(alpha = 0.85f), CapsuleShape)
-
-        Box(modifier = trackMod) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(CapsuleShape)
+                .background(Color.White.copy(alpha = 0.46f))
+                .border(1.dp, Color.White.copy(alpha = 0.85f), CapsuleShape),
+        ) {
             if (progress > 0.01f) {
                 Box(
                     modifier = Modifier
@@ -1295,7 +1282,7 @@ fun GlassSlideToConfirm(
             }
         }
 
-        // Pure water-clear spherical crystal orb thumb (refracts silk at rest, refracts text on drag!)
+        // Pure water-clear spherical crystal orb thumb refracting the vivid silk wallpaper live
         Box(
             modifier = Modifier
                 .padding(pad)
@@ -1314,18 +1301,18 @@ fun GlassSlideToConfirm(
                     spotColor = GravBoxColors.GlassSpot,
                 )
                 .liquidGlassLens(
-                    backdrop = if (orbDragging) trackBackdrop else sharpBackdrop,
+                    backdrop = sharpBackdrop,
                     shape = CircleShape,
                     tintColor = GravBoxColors.GlassOrbVeil,
                     blurRadius = 0.dp,
                     refractionHeight = 20.dp,
-                    refractionAmount = 26.dp,
+                    refractionAmount = 28.dp,
                     depthEffect = 1.0f,
-                    chromaticAberration = 1.15f,
-                    specularStrength = 1.15f,
+                    chromaticAberration = 1.25f,
+                    specularStrength = 1.20f,
                     samplePadding = 12.dp,
                     darkGlass = false,
-                    observeScroll = !orbDragging,
+                    observeScroll = true,
                 )
                 .draggable(
                     state = rememberDraggableState { delta ->

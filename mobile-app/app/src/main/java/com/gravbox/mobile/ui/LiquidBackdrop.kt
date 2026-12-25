@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
@@ -349,6 +350,7 @@ fun Modifier.liquidGlassLens(
     observeScroll: Boolean = true,
 ): Modifier = composed {
     val localLayer = rememberGraphicsLayer()
+    val appDensity = LocalDensity.current
     val scrollHub = if (observeScroll) LocalScrollHub.current else null
     var nodeCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val runtimeShader = remember {
@@ -441,7 +443,11 @@ fun Modifier.liquidGlassLens(
                     }
 
                     localLayer.renderEffect = cachedEffect.value
-                    localLayer.record(size = IntSize(recW, recH)) {
+                    localLayer.record(
+                        density = appDensity,
+                        layoutDirection = layoutDirection,
+                        size = IntSize(recW, recH),
+                    ) {
                         translate(left = padPx - relOffset.x, top = padPx - relOffset.y) {
                             drawLayer(src!!.graphicsLayer)
                         }
@@ -518,6 +524,7 @@ fun PreBakedLiquidSilkWallpaper(
     frostedBackdrop: LiquidBackdropState,
     modifier: Modifier = Modifier,
 ) {
+    val appDensity = LocalDensity.current
     val frostedBlurEffect = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
@@ -553,14 +560,22 @@ fun PreBakedLiquidSilkWallpaper(
                     val targetSize = IntSize(w, h)
                     if (sharpBackdrop.recordedSize != targetSize) {
                         sharpBackdrop.graphicsLayer.compositingStrategy = LayerCompositingStrategy.Offscreen
-                        sharpBackdrop.graphicsLayer.record(size = targetSize) {
+                        sharpBackdrop.graphicsLayer.record(
+                            density = appDensity,
+                            layoutDirection = layoutDirection,
+                            size = targetSize,
+                        ) {
                             drawLiquidSilkScene()
                         }
                         sharpBackdrop.recordedSize = targetSize
 
                         frostedBackdrop.graphicsLayer.compositingStrategy = LayerCompositingStrategy.Offscreen
                         frostedBackdrop.graphicsLayer.renderEffect = frostedBlurEffect
-                        frostedBackdrop.graphicsLayer.record(size = targetSize) {
+                        frostedBackdrop.graphicsLayer.record(
+                            density = appDensity,
+                            layoutDirection = layoutDirection,
+                            size = targetSize,
+                        ) {
                             drawLayer(sharpBackdrop.graphicsLayer)
                         }
                         frostedBackdrop.recordedSize = targetSize

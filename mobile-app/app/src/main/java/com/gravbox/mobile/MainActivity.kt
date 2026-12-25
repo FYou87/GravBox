@@ -87,8 +87,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -306,19 +308,25 @@ private fun GravBoxMainScreen() {
         LocalScrollHub provides scrollHub,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // Scene Layer recorded into contentBackdrop (pre-baked silk wallpaper + scrolling glass UI)
-            // so the floating bottom GlassTabBar refracts BOTH the vivid silk AND scrolled cards!
+            // Layer 0 (Sibling!): Pre-bake sharp & pre-blurred silk wallpaper ONCE outside contentBackdrop!
+            PreBakedLiquidSilkWallpaper(
+                sharpBackdrop = sharpBackdrop,
+                frostedBackdrop = frostedBackdrop,
+            )
+
+            // Layer 1 (Sibling!): Scene recorded into contentBackdrop (single outer liquidBackdropSource!)
+            // Blits the pre-baked silk layer behind the scrolling translucent glass panels so the
+            // floating bottom GlassTabBar refracts BOTH the vivid silk AND scrolled cards seamlessly!
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .liquidBackdropSource(contentBackdrop, observeScroll = true),
+                    .liquidBackdropSource(contentBackdrop, observeScroll = true)
+                    .drawBehind {
+                        if (sharpBackdrop.recordedSize.width > 0) {
+                            drawLayer(sharpBackdrop.graphicsLayer)
+                        }
+                    },
             ) {
-                // Pre-baked static iOS 26 sculptural silk wallpaper (sharp + pre-blurred 22dp ONCE -> 0ms scroll!)
-                PreBakedLiquidSilkWallpaper(
-                    sharpBackdrop = sharpBackdrop,
-                    frostedBackdrop = frostedBackdrop,
-                )
-
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
