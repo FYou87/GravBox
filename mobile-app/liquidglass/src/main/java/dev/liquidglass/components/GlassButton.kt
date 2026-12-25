@@ -25,6 +25,7 @@ import dev.liquidglass.core.SpringState
 import dev.liquidglass.core.dp
 import dev.liquidglass.core.glassHapticClick
 import dev.liquidglass.core.glassSp
+import java.lang.ref.WeakReference
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -138,6 +139,10 @@ open class GlassButton @JvmOverloads constructor(
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textSize = context.glassSp(buttonSize.textSp)
     }
+    private val fontMetrics = Paint.FontMetrics()
+    private val darkInkColor = 0xFF1D1D1F.toInt()
+    private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
+    private var backdropResolved = false
 
     private val lightRiseSpring = SpringParams(omega = 26.18f, zeta = 0.80f)
     private val lightFadeSpring = SpringParams(omega = 14.96f, zeta = 1.0f)
@@ -170,6 +175,14 @@ open class GlassButton @JvmOverloads constructor(
     init {
         isClickable = true
         isFocusable = true
+        val targetAlpha = if (!isEnabled) 0.42f else 1f
+        if (alpha != targetAlpha) alpha = targetAlpha
+    }
+
+    override fun setEnabled(enabled: Boolean) {
+        super.setEnabled(enabled)
+        val targetAlpha = if (!enabled) 0.42f else 1f
+        if (alpha != targetAlpha) alpha = targetAlpha
     }
 
     fun triggerTextReveal() {
@@ -180,19 +193,47 @@ open class GlassButton @JvmOverloads constructor(
         }
     }
 
+    private fun resolveBackdrop(): GlassBackdropLayout? {
+        val existing = cachedBackdrop?.get()
+        if (existing != null) return existing
+        if (cachedBackdrop != null) {
+            cachedBackdrop = null
+            backdropResolved = false
+        }
+        if (!backdropResolved && isAttachedToWindow) {
+            backdropResolved = true
+            val found = GlassBackdropLayout.findNearest(this)
+            if (found != null) cachedBackdrop = WeakReference(found)
+            return found
+        }
+        return null
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
+        val found = GlassBackdropLayout.findNearest(this)
+        cachedBackdrop = found?.let { WeakReference(it) }
+        backdropResolved = found != null
     }
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
+        cachedBackdrop = null
+        backdropResolved = false
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
     }
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -303,6 +344,7 @@ open class GlassButton @JvmOverloads constructor(
     }
 
     override fun onDraw(canvas: Canvas) {
+        if (width <= 0 || height <= 0) return
         val d = resources.displayMetrics.density
         val inset = dp(shadowInsetDp)
         val pxOff = pullXSpring.x
@@ -323,10 +365,9 @@ open class GlassButton @JvmOverloads constructor(
         val len = hypot(pointerX.toDouble(), pointerY.toDouble()).toFloat()
         val ldX = if (lightSpring.x > 0.01f && len > 2f) pointerX / len else 0.55f
         val ldY = if (lightSpring.x > 0.01f && len > 2f) pointerY / len else -0.83f
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        val pair = resolveBackdrop()?.getBackdropPairFor(this)
 
         canvas.save()
-        alpha = if (!isEnabled) 0.42f else 1f
         renderer.drawLens(
             canvas,
             GlassDrawParams(
@@ -367,7 +408,7 @@ open class GlassButton @JvmOverloads constructor(
         val fg = customTextColor ?: when {
             material == GlassMaterial.TINTED && tintColor != Color.TRANSPARENT -> {
                 val lum = (0.299 * Color.red(tintColor) + 0.587 * Color.green(tintColor) + 0.114 * Color.blue(tintColor)) / 255.0
-                if (lum > 0.62) Color.parseColor("#1D1D1F") else Color.WHITE
+                if (lum > 0.62) darkInkColor else Color.WHITE
             }
             else -> p.text
         }
@@ -383,19 +424,18 @@ open class GlassButton @JvmOverloads constructor(
             cursorX += iconSz + gap
         }
         if (text.isNotEmpty()) {
-            val fm = textPaint.fontMetrics
-            val baseY = -(fm.ascent + fm.descent) * 0.5f
+            textPaint.getFontMetrics(fontMetrics)
+            val baseY = -(fontMetrics.ascent + fontMetrics.descent) * 0.5f
             if (swapActive) {
                 val elapsed = (System.nanoTime() - swapStartNs) / 1e9f
                 val rgb = fg and 0x00FFFFFF
                 val baseA = (fg ushr 24) and 0xFF
                 for (i in text.indices) {
-                    val s = text[i].toString()
-                    val cw = textPaint.measureText(s)
+                    val cw = textPaint.measureText(text, i, i + 1)
                     val prog = ((elapsed - i * 0.010f) / 0.25f).coerceIn(0f, 1f)
                     val ease = 1f - (1f - prog) * (1f - prog) * (1f - prog)
                     textPaint.color = rgb or (((baseA * ease).toInt()) shl 24)
-                    canvas.drawText(s, cursorX, baseY + (1f - ease) * dp(4.5f), textPaint)
+                    canvas.drawText(text, i, i + 1, cursorX, baseY + (1f - ease) * dp(4.5f), textPaint)
                     cursorX += cw
                 }
             } else {

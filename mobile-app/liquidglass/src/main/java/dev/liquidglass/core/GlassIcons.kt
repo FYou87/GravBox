@@ -47,6 +47,10 @@ enum class GlassIconType {
 object GlassIcons {
     private val path = Path()
     private val rect = RectF()
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
 
     fun draw(
         canvas: Canvas,
@@ -58,13 +62,11 @@ object GlassIcons {
         strokeWidth: Float = size * 0.11f,
         progress: Float = 1f
     ) {
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = color
-            style = Paint.Style.STROKE
-            this.strokeWidth = strokeWidth
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
+        paint.color = color
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = strokeWidth
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
         val r = size * 0.36f
         path.reset()
         when (type) {

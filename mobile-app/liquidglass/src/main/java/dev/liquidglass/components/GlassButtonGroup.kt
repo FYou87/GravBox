@@ -24,6 +24,7 @@ import dev.liquidglass.core.dp
 import dev.liquidglass.core.glassHapticClick
 import dev.liquidglass.core.glassSp
 import dev.liquidglass.core.withAlpha
+import java.lang.ref.WeakReference
 import kotlin.math.hypot
 
 data class GlassGroupAction(
@@ -86,6 +87,9 @@ class GlassButtonGroup @JvmOverloads constructor(
     }
     private val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val activePillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val fontMetrics = Paint.FontMetrics()
+    private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
+    private var backdropResolved = false
 
     private val lightRiseParams = SpringParams(omega = 26.18f, zeta = 0.80f)
     private val lightFadeParams = SpringParams(omega = 14.96f, zeta = 1.0f)
@@ -104,14 +108,37 @@ class GlassButtonGroup @JvmOverloads constructor(
         invalidate()
     }
 
+    private fun resolveBackdrop(): GlassBackdropLayout? {
+        val existing = cachedBackdrop?.get()
+        if (existing != null) return existing
+        if (cachedBackdrop != null) {
+            cachedBackdrop = null
+            backdropResolved = false
+        }
+        if (!backdropResolved && isAttachedToWindow) {
+            backdropResolved = true
+            val found = GlassBackdropLayout.findNearest(this)
+            if (found != null) cachedBackdrop = WeakReference(found)
+            return found
+        }
+        return null
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
+        val found = GlassBackdropLayout.findNearest(this)
+        cachedBackdrop = found?.let { WeakReference(it) }
+        backdropResolved = found != null
     }
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
+        cachedBackdrop = null
+        backdropResolved = false
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
     }
 
@@ -125,6 +152,11 @@ class GlassButtonGroup @JvmOverloads constructor(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -236,7 +268,7 @@ class GlassButtonGroup @JvmOverloads constructor(
         val len = hypot(pointerX.toDouble(), pointerY.toDouble()).toFloat()
         val ldX = if (lightSpring.x > 0.01f && len > 2f) pointerX / len else 0.55f
         val ldY = if (lightSpring.x > 0.01f && len > 2f) pointerY / len else -0.83f
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        val pair = resolveBackdrop()?.getBackdropPairFor(this)
 
         renderer.drawLens(
             canvas,
@@ -276,7 +308,7 @@ class GlassButtonGroup @JvmOverloads constructor(
         // Half-height hairline rule (`rules.md = h-4 = 16dp`, `opacity-20` in glass-button-group.tsx)
         dividerPaint.strokeWidth = dp(0.9f)
         dividerPaint.color = withAlpha(p.text, 0.18f)
-        val fm = textPaint.fontMetrics
+        textPaint.getFontMetrics(fontMetrics)
 
         actions.forEachIndexed { i, act ->
             val cellCx: Float
@@ -321,7 +353,7 @@ class GlassButtonGroup @JvmOverloads constructor(
 
             val fg = p.text
             textPaint.color = fg
-            val baseY = cellCy - (fm.ascent + fm.descent) * 0.5f
+            val baseY = cellCy - (fontMetrics.ascent + fontMetrics.descent) * 0.5f
             if (act.icon != null) {
                 val tw = textPaint.measureText(act.label)
                 val gap = if (act.label.isNotEmpty()) dp(6f) else 0f

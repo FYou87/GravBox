@@ -85,6 +85,13 @@ internal class GlassDialogOverlay(
 
     private val renderer = GlassRenderer()
     private val scrimPaint = Paint()
+    private val dialogOptics = GlassOptics.FROSTED.copy(
+        bevelDp = 16f,
+        refractionDp = 6f,
+        frostAmount = 0.94f
+    )
+    private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
+    private var backdropResolved = false
     private val paneContainer: LinearLayout
     private val openSpring = SpringState(0f, 0f)
     private val openParams = SpringParams(omega = 16f, zeta = 0.60f)
@@ -222,15 +229,40 @@ internal class GlassDialogOverlay(
         }
     }
 
+    private fun resolveBackdrop(): GlassBackdropLayout? {
+        val existing = cachedBackdrop?.get()
+        if (existing != null) return existing
+        if (cachedBackdrop != null) {
+            cachedBackdrop = null
+            backdropResolved = false
+        }
+        if (!backdropResolved && isAttachedToWindow) {
+            backdropResolved = true
+            val found = GlassBackdropLayout.findNearest(this)
+                ?: (parent as? ViewGroup)?.let { findBackdrop(it) }
+            if (found != null) cachedBackdrop = WeakReference(found)
+            return found
+        }
+        return null
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
+        val found = GlassBackdropLayout.findNearest(this)
+            ?: (parent as? ViewGroup)?.let { findBackdrop(it) }
+        cachedBackdrop = found?.let { WeakReference(it) }
+        backdropResolved = found != null
     }
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
+        cachedBackdrop = null
+        backdropResolved = false
         unregisterBackCallback()
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
     }
 
@@ -320,6 +352,11 @@ internal class GlassDialogOverlay(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -372,8 +409,7 @@ internal class GlassDialogOverlay(
             val scale = if (closing) (0.97f + 0.03f * tc) else (0.92f + 0.08f * t)
             val cx = (paneContainer.left + paneContainer.right) * 0.5f
             val cy = (paneContainer.top + paneContainer.bottom) * 0.5f
-            val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
-                ?: (parent as? ViewGroup)?.let { findBackdrop(it)?.getBackdropPairFor(this) }
+            val pair = resolveBackdrop()?.getBackdropPairFor(this)
 
             renderer.drawLens(
                 canvas,
@@ -389,11 +425,7 @@ internal class GlassDialogOverlay(
                     cornerRadius = dp(38f),
                     density = d,
                     surface = GlassSurface.FROSTED,
-                    optics = GlassOptics.FROSTED.copy(
-                        bevelDp = 16f,
-                        refractionDp = 6f,
-                        frostAmount = 0.94f
-                    ),
+                    optics = dialogOptics,
                     palette = p,
                     shadowOffset = 14f,
                     shadowSoft = 26f,

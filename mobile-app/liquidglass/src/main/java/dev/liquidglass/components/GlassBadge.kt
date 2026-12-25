@@ -20,6 +20,7 @@ import dev.liquidglass.core.GlassSurface
 import dev.liquidglass.core.dp
 import dev.liquidglass.core.glassSp
 import dev.liquidglass.core.withAlpha
+import java.lang.ref.WeakReference
 
 /**
  * `GlassBadge` (Flow) — matches `glass-badge.tsx`:
@@ -65,8 +66,11 @@ class GlassBadge @JvmOverloads constructor(
 
     var marquee: Boolean = true
         set(value) {
-            field = value
-            if (value) startLoop() else running = false
+            if (field != value) {
+                field = value
+                if (value) startLoop() else stopLoop()
+                invalidate()
+            }
         }
 
     private val renderer = GlassRenderer()
@@ -77,7 +81,19 @@ class GlassBadge @JvmOverloads constructor(
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textSize = context.glassSp(11.5f)
     }
+    private val fontMetrics = Paint.FontMetrics()
+    private val darkInkColor = 0xFF1D1D1F.toInt()
+    private val badgeOptics = GlassOptics.CLEAR.copy(
+        bevelDp = 10f,
+        refractionDp = 12f,
+        magnification = 0.10f,
+        dispersion = 0.22f,
+        frostAmount = 0f,
+        blurPx = 0f
+    )
     private val fallbackClip = Path()
+    private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
+    private var backdropResolved = false
 
     private var flowBitmap: Bitmap? = null
     private var flowCanvas: Canvas? = null
@@ -90,37 +106,70 @@ class GlassBadge @JvmOverloads constructor(
         invalidate()
     }
 
+    private fun resolveBackdrop(): GlassBackdropLayout? {
+        val existing = cachedBackdrop?.get()
+        if (existing != null) return existing
+        if (cachedBackdrop != null) {
+            cachedBackdrop = null
+            backdropResolved = false
+        }
+        if (!backdropResolved && isAttachedToWindow) {
+            backdropResolved = true
+            val found = GlassBackdropLayout.findNearest(this)
+            if (found != null) cachedBackdrop = WeakReference(found)
+            return found
+        }
+        return null
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
-        if (marquee && !GlassConfig.isReducedMotion()) startLoop()
+        val found = GlassBackdropLayout.findNearest(this)
+        cachedBackdrop = found?.let { WeakReference(it) }
+        backdropResolved = found != null
+        if (marquee && isShown && !GlassConfig.isReducedMotion()) startLoop()
     }
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
-        running = false
+        stopLoop()
+        cachedBackdrop = null
+        backdropResolved = false
         flowBitmap = null
         flowCanvas = null
         flowShader = null
         super.onDetachedFromWindow()
     }
 
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE && isShown && isAttachedToWindow && marquee && !GlassConfig.isReducedMotion()) {
+            startLoop()
+        } else if (!isShown && running) {
+            stopLoop()
+        }
+    }
+
     private fun startLoop() {
-        if (!running && isAttachedToWindow && marquee && !GlassConfig.isReducedMotion()) {
+        if (!running && isAttachedToWindow && isShown && marquee && !GlassConfig.isReducedMotion()) {
             running = true
             lastFrameNs = 0L
             postOnAnimation(tick)
         }
     }
 
+    private fun stopLoop() {
+        running = false
+        lastFrameNs = 0L
+        removeCallbacks(tick)
+    }
+
     private val tick = object : Runnable {
         override fun run() {
-            if (!running || !marquee || GlassConfig.isReducedMotion() || !isShown) {
-                if (!isShown && marquee && isAttachedToWindow) {
-                    postDelayed(this, 250L)
-                } else {
-                    running = false
-                }
+            if (!running || !isAttachedToWindow || !marquee || GlassConfig.isReducedMotion() || !isShown) {
+                running = false
+                lastFrameNs = 0L
                 return
             }
             val now = System.nanoTime()
@@ -145,6 +194,27 @@ class GlassBadge @JvmOverloads constructor(
         )
     }
 
+    private fun drawMarqueeText(
+        target: Canvas,
+        wordW: Float,
+        stepW: Float,
+        dotSz: Float,
+        cy: Float,
+        baseY: Float
+    ) {
+        if (marquee && !GlassConfig.isReducedMotion()) {
+            val offset = scrollX % stepW
+            var x = -offset - stepW
+            while (x < width + stepW) {
+                target.drawText(text, x + dp(7f), baseY, textPaint)
+                target.drawRect(x - dotSz * 0.5f, cy - dotSz * 0.5f, x + dotSz * 0.5f, cy + dotSz * 0.5f, dotPaint)
+                x += stepW
+            }
+        } else {
+            target.drawText(text, (width - wordW) * 0.5f, baseY, textPaint)
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         if (width <= 0 || height <= 0) return
         val p = GlassConfig.palette
@@ -163,7 +233,7 @@ class GlassBadge @JvmOverloads constructor(
         flowBitmap?.eraseColor(p.surface)
 
         // 1. Paint live blurred backdrop behind the badge (`snap.small` in `glass-badge.tsx:168`)
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        val pair = resolveBackdrop()?.getBackdropPairFor(this)
         if (pair != null) {
             backdropPaint.shader = pair.frost
             fc.drawRect(0f, 0f, width.toFloat(), height.toFloat(), backdropPaint)
@@ -180,33 +250,20 @@ class GlassBadge @JvmOverloads constructor(
         // 3. Draw flowing text + 4dp square dot (`glass-badge.tsx:182-193`)
         val fg = if (mix >= 0.45f) {
             val lum = (0.299 * Color.red(tintColor) + 0.587 * Color.green(tintColor) + 0.114 * Color.blue(tintColor)) / 255.0
-            if (lum > 0.66) Color.parseColor("#1D1D1F") else Color.WHITE
+            if (lum > 0.66) darkInkColor else Color.WHITE
         } else {
             p.text
         }
         textPaint.color = fg
         dotPaint.color = withAlpha(fg, 0.88f)
-        val fm = textPaint.fontMetrics
-        val baseY = height * 0.5f - (fm.ascent + fm.descent) * 0.5f
+        textPaint.getFontMetrics(fontMetrics)
+        val baseY = height * 0.5f - (fontMetrics.ascent + fontMetrics.descent) * 0.5f
         val wordW = textPaint.measureText(text)
         val stepW = (wordW + dp(14f)).coerceAtLeast(dp(24f))
         val dotSz = dp(3.2f)
         val cy = height * 0.5f
 
-        val paintMarqueeInto = { target: Canvas ->
-            if (marquee && !GlassConfig.isReducedMotion()) {
-                val offset = scrollX % stepW
-                var x = -offset - stepW
-                while (x < width + stepW) {
-                    target.drawText(text, x + dp(7f), baseY, textPaint)
-                    target.drawRect(x - dotSz * 0.5f, cy - dotSz * 0.5f, x + dotSz * 0.5f, cy + dotSz * 0.5f, dotPaint)
-                    x += stepW
-                }
-            } else {
-                target.drawText(text, (width - wordW) * 0.5f, baseY, textPaint)
-            }
-        }
-        paintMarqueeInto(fc)
+        drawMarqueeText(fc, wordW, stepW, dotSz, cy, baseY)
 
         // 4. Refract through curved clear glass drop (`refract = 22 * OPTICS`, `magnify = 0.10`, `dispersion = 0.12`)
         renderer.drawLens(
@@ -223,14 +280,7 @@ class GlassBadge @JvmOverloads constructor(
                 surface = GlassSurface.CLEAR,
                 tintColor = Color.TRANSPARENT,
                 tintMix = 0f,
-                optics = GlassOptics.CLEAR.copy(
-                    bevelDp = 10f,
-                    refractionDp = 12f,
-                    magnification = 0.10f,
-                    dispersion = 0.22f,
-                    frostAmount = 0f,
-                    blurPx = 0f
-                ),
+                optics = badgeOptics,
                 palette = p,
                 shadowOffset = 3f,
                 shadowSoft = 5f,
@@ -250,7 +300,7 @@ class GlassBadge @JvmOverloads constructor(
                 tintFillPaint.color = withAlpha(tintColor, mix)
                 canvas.drawRect(inset, inset, width - inset, height - inset, tintFillPaint)
             }
-            paintMarqueeInto(canvas)
+            drawMarqueeText(canvas, wordW, stepW, dotSz, cy, baseY)
             canvas.restore()
         }
     }

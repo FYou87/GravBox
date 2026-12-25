@@ -278,6 +278,14 @@ private class ToastCardView(
 ) : FrameLayout(context) {
 
     private val renderer = GlassRenderer()
+    private val toastOptics = GlassOptics.FROSTED.copy(
+        blurPx = 11f,
+        frostAmount = 0.92f,
+        refractionDp = 6f,
+        dispersion = 0.12f
+    )
+    private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
+    private var backdropResolved = false
     private val contentRow: LinearLayout
     private var contentVisible = true
     private var downRawX = 0f
@@ -389,12 +397,42 @@ private class ToastCardView(
         return true
     }
 
+    private fun resolveBackdrop(): GlassBackdropLayout? {
+        val existing = cachedBackdrop?.get()
+        if (existing != null) return existing
+        if (cachedBackdrop != null) {
+            cachedBackdrop = null
+            backdropResolved = false
+        }
+        if (!backdropResolved && isAttachedToWindow) {
+            backdropResolved = true
+            val found = GlassBackdropLayout.findNearest(this)
+                ?: (rootView as? ViewGroup)?.let { findBackdrop(it) }
+            if (found != null) cachedBackdrop = WeakReference(found)
+            return found
+        }
+        return null
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        val found = GlassBackdropLayout.findNearest(this)
+            ?: (rootView as? ViewGroup)?.let { findBackdrop(it) }
+        cachedBackdrop = found?.let { WeakReference(it) }
+        backdropResolved = found != null
+    }
+
+    override fun onDetachedFromWindow() {
+        cachedBackdrop = null
+        backdropResolved = false
+        super.onDetachedFromWindow()
+    }
+
     override fun onDraw(canvas: Canvas) {
         val d = resources.displayMetrics.density
         val p = GlassConfig.palette
         val inset = dp(5f)
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
-            ?: (rootView as? ViewGroup)?.let { findBackdrop(it)?.getBackdropPairFor(this) }
+        val pair = resolveBackdrop()?.getBackdropPairFor(this)
 
         renderer.drawLens(
             canvas,
@@ -408,12 +446,7 @@ private class ToastCardView(
                 cornerRadius = dp(22f),
                 density = d,
                 surface = GlassSurface.FROSTED,
-                optics = GlassOptics.FROSTED.copy(
-                    blurPx = 11f,
-                    frostAmount = 0.92f,
-                    refractionDp = 6f,
-                    dispersion = 0.12f
-                ),
+                optics = toastOptics,
                 palette = p,
                 shadowOffset = 7f,
                 shadowSoft = 14f,

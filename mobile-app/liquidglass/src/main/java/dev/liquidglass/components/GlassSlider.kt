@@ -69,6 +69,12 @@ class GlassSlider @JvmOverloads constructor(
     private val pillBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rect = RectF()
+    private val pillBottomColor = 0xFFECEEF2.toInt()
+    private val darkBackFallback = 0xFF23252A.toInt()
+    private val lightBackFallback = 0xFFF5F6F9.toInt()
+    private var cachedPillGradient: LinearGradient? = null
+    private var cachedPillTop = Float.NaN
+    private var cachedPillBottom = Float.NaN
     private var sceneBmp: Bitmap? = null
     private var sceneCanvas: Canvas? = null
     private var sceneShader: BitmapShader? = null
@@ -96,11 +102,28 @@ class GlassSlider @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
         sceneBmp = null
         sceneCanvas = null
         sceneShader = null
+        cachedPillGradient = null
+        cachedPillTop = Float.NaN
+        cachedPillBottom = Float.NaN
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE && animating && !pressed) {
+            removeCallbacks(tick)
+            animating = false
+            lastFrameNs = 0L
+            valSpring.snap(value)
+            openSpring.snap(0f)
+            smoothStretch = 0f
+        }
     }
 
     private fun scheduleTick() {
@@ -113,6 +136,11 @@ class GlassSlider @JvmOverloads constructor(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -188,6 +216,28 @@ class GlassSlider @JvmOverloads constructor(
         )
     }
 
+    private fun drawSliderTracks(
+        target: Canvas,
+        padH: Float,
+        cy: Float,
+        trackH: Float,
+        cur: Float,
+        fillEnd: Float,
+        trackColor: Int
+    ) {
+        // 1. Clean inactive track (`tokens.track`: `#C6C5C9` light / `#34353B` dark — zero dots!)
+        rect.set(padH, cy - trackH * 0.5f, width - padH, cy + trackH * 0.5f)
+        trackPaint.color = trackColor
+        target.drawRoundRect(rect, trackH * 0.5f, trackH * 0.5f, trackPaint)
+
+        // 2. Active accent track
+        if (cur > 0.004f) {
+            rect.set(padH, cy - trackH * 0.5f, fillEnd, cy + trackH * 0.5f)
+            fillPaint.color = accentColor
+            target.drawRoundRect(rect, trackH * 0.5f, trackH * 0.5f, fillPaint)
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         if (width <= 0 || height <= 0) return
         val d = resources.displayMetrics.density
@@ -213,36 +263,24 @@ class GlassSlider @JvmOverloads constructor(
         val knobX = rawX.coerceIn((padH * 0.35f + inset).coerceAtMost(width * 0.5f), (width - padH * 0.35f - inset).coerceAtLeast(width * 0.5f))
         val fillEnd = (padH + trackW * cur).coerceIn(padH + trackH, width - padH)
 
-        if (sceneBmp == null || sceneBmp?.width != width || sceneBmp?.height != height) {
-            val b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            sceneBmp = b
-            sceneCanvas = Canvas(b)
-            sceneShader = BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-        }
-        val sc = sceneCanvas ?: return
-        sceneBmp?.eraseColor(Color.TRANSPARENT)
-
-        // 1. Clean inactive track (`tokens.track`: `#C6C5C9` light / `#34353B` dark — zero dots!)
-        rect.set(padH, cy - trackH * 0.5f, width - padH, cy + trackH * 0.5f)
-        trackPaint.color = p.track
-        sc.drawRoundRect(rect, trackH * 0.5f, trackH * 0.5f, trackPaint)
-
-        // 2. Active accent track
-        if (cur > 0.004f) {
-            rect.set(padH, cy - trackH * 0.5f, fillEnd, cy + trackH * 0.5f)
-            fillPaint.color = accentColor
-            sc.drawRoundRect(rect, trackH * 0.5f, trackH * 0.5f, fillPaint)
-        }
-
-        sceneBmp?.let { canvas.drawBitmap(it, 0f, 0f, null) }
-
         val stretchX = 1f + abs(smoothStretch)
         val stretchY = 1f - abs(smoothStretch) * 0.45f
         val effHw = thumbHw * stretchX
         val effHh = thumbHh * stretchY
 
-        // 3. When pressed/opening (`pc > 0.01f`), render the wide clear refractive AGSL lens!
+        // 3. When pressed/opening (`pc > 0.01f`), render tracks into `sceneBmp` and refract through wide clear AGSL lens!
         if (pc > 0.01f) {
+            if (sceneBmp == null || sceneBmp?.width != width || sceneBmp?.height != height) {
+                val b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                sceneBmp = b
+                sceneCanvas = Canvas(b)
+                sceneShader = BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            }
+            val sc = sceneCanvas ?: return
+            sceneBmp?.eraseColor(Color.TRANSPARENT)
+            drawSliderTracks(sc, padH, cy, trackH, cur, fillEnd, p.track)
+            sceneBmp?.let { canvas.drawBitmap(it, 0f, 0f, null) }
+
             renderer.drawLens(
                 canvas,
                 GlassDrawParams(
@@ -269,10 +307,13 @@ class GlassSlider @JvmOverloads constructor(
                     shadowOffset = (3f + 4f * pc) * pc,
                     shadowSoft = (6f + 8f * pc),
                     shadowOpacity = (if (p.isDark) 0.20f else 0.12f) * pc,
-                    backFallbackColor = if (p.isDark) Color.parseColor("#23252A") else Color.parseColor("#F5F6F9")
+                    backFallbackColor = if (p.isDark) darkBackFallback else lightBackFallback
                 ),
                 sceneShader
             )
+        } else {
+            // Resting fast path: draw tracks directly onto canvas (zero offscreen bitmap allocation/upload!)
+            drawSliderTracks(canvas, padH, cy, trackH, cur, fillEnd, p.track)
         }
 
         // 4. Resting creamy white pill (`frostCenter=#FFFFFF`, `frostEdge=#E9EBEF` in both themes!)
@@ -294,14 +335,22 @@ class GlassSlider @JvmOverloads constructor(
                 shadowPaint
             )
 
-            pillPaint.shader = LinearGradient(
-                rect.left, rect.top, rect.left, rect.bottom,
-                withAlpha(Color.WHITE, a),
-                withAlpha(Color.parseColor("#ECEEF2"), a),
-                Shader.TileMode.CLAMP
-            )
+            val gradBottom = maxOf(rect.bottom, rect.top + 1f)
+            if (cachedPillGradient == null || cachedPillTop != rect.top || cachedPillBottom != gradBottom) {
+                cachedPillTop = rect.top
+                cachedPillBottom = gradBottom
+                cachedPillGradient = LinearGradient(
+                    0f, rect.top, 0f, gradBottom,
+                    Color.WHITE,
+                    pillBottomColor,
+                    Shader.TileMode.CLAMP
+                )
+            }
+            pillPaint.shader = cachedPillGradient
+            pillPaint.alpha = (a * 255f).toInt().coerceIn(0, 255)
             canvas.drawRoundRect(rect, effHh, effHh, pillPaint)
             pillPaint.shader = null
+            pillPaint.alpha = 255
 
             pillBorderPaint.strokeWidth = dp(0.85f)
             pillBorderPaint.color = withAlpha(Color.BLACK, 0.09f * a)

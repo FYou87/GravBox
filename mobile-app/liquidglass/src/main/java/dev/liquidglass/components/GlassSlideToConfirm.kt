@@ -50,21 +50,47 @@ class GlassSlideToConfirm @JvmOverloads constructor(
 
     var label: String = "Slide to confirm"
         set(value) {
-            field = value
-            invalidate()
+            if (field != value) {
+                field = value
+                trackDirty = true
+                invalidate()
+            }
         }
     var confirmedLabel: String = "Confirmed"
         set(value) {
-            field = value
-            invalidate()
+            if (field != value) {
+                field = value
+                trackDirty = true
+                invalidate()
+            }
         }
     var accentColor: Int = Color.parseColor("#3291FF")
         set(value) {
-            field = value
-            invalidate()
+            if (field != value) {
+                field = value
+                trackDirty = true
+                invalidate()
+            }
         }
     var fillTrail: Boolean = true
+        set(value) {
+            if (field != value) {
+                field = value
+                trackDirty = true
+                invalidate()
+            }
+        }
     var shimmerEnabled: Boolean = true
+        set(value) {
+            if (field != value) {
+                field = value
+                trackDirty = true
+                if (value && isAttachedToWindow && isShown && !confirmed && !GlassConfig.isReducedMotion()) {
+                    scheduleTick()
+                }
+                invalidate()
+            }
+        }
     var onConfirmed: (() -> Unit)? = null
 
     var confirmed: Boolean = false
@@ -92,10 +118,23 @@ class GlassSlideToConfirm @JvmOverloads constructor(
     private val fillPath = Path()
     private val bedPath = Path()
     private val markPath = Path()
+    private val labelFontMetrics = Paint.FontMetrics()
+    private val shimmerColors = IntArray(3)
+    private val shimmerStops = floatArrayOf(0f, 0.5f, 1f)
 
     private var trackBmp: Bitmap? = null
     private var trackCanvas: Canvas? = null
     private var trackShader: BitmapShader? = null
+    private var trackDirty = true
+    private var lastTrackDark = false
+    private var lastTrackProg = Float.NaN
+    private var lastTrackTail = Float.NaN
+    private var lastTrackCollapse = Float.NaN
+    private var lastTrackBulge = Float.NaN
+    private var lastTrackMorph = Float.NaN
+    private var lastTrackThumbCx = Float.NaN
+    private var lastTrackShimmer = Float.NaN
+    private var lastTrackShimmerActive = false
 
     // Exact springs from `glass-slide-to-confirm.tsx`
     private val tailParams = SpringParams(omega = 17f, zeta = 0.8f)
@@ -125,28 +164,55 @@ class GlassSlideToConfirm @JvmOverloads constructor(
     private var shimmerPhase = 0f
 
     private val themeListener: () -> Unit = {
+        trackDirty = true
         invalidate()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
-        if (shimmerEnabled && !GlassConfig.isReducedMotion() && !confirmed) scheduleTick()
+        trackDirty = true
+        if (shimmerEnabled && isShown && !GlassConfig.isReducedMotion() && !confirmed) scheduleTick()
     }
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
         trackBmp = null
         trackCanvas = null
         trackShader = null
+        trackDirty = true
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        trackDirty = true
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
-        if (visibility == VISIBLE && isAttachedToWindow && shimmerEnabled && !confirmed && !GlassConfig.isReducedMotion()) {
-            scheduleTick()
+        if (visibility == VISIBLE && isShown && isAttachedToWindow) {
+            if (shimmerEnabled && !confirmed && !GlassConfig.isReducedMotion()) {
+                scheduleTick()
+            }
+        } else if (!isShown && animating && !dragging) {
+            removeCallbacks(tick)
+            animating = false
+            lastFrameNs = 0L
+            reopening = false
+            homing = false
+            val rest = if (confirmed) 1f else 0f
+            posSpring.snap(rest)
+            tailSpring.snap(rest)
+            liftSpring.snap(0f)
+            swellSpring.snap(0f)
+            collapseSpring.snap(rest)
+            morphSpring.snap(rest)
+            popSpring.snap(0f)
+            trackDirty = true
         }
     }
 
@@ -186,6 +252,11 @@ class GlassSlideToConfirm @JvmOverloads constructor(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -420,8 +491,8 @@ class GlassSlideToConfirm @JvmOverloads constructor(
         }
 
         // Dim instruction label + continuous band shimmer (refracted through the sliding glass thumb!)
-        val fm = labelPaint.fontMetrics
-        val baseY = height * 0.5f - (fm.ascent + fm.descent) * 0.5f
+        labelPaint.getFontMetrics(labelFontMetrics)
+        val baseY = height * 0.5f - (labelFontMetrics.ascent + labelFontMetrics.descent) * 0.5f
         val fade = ((1f - 0.72f * prog.coerceIn(0f, 1f)) * (1f - (collapse * 3f).coerceIn(0f, 1f))).coerceIn(0f, 1f)
         if (fade > 0.01f) {
             val shiftX = dp(12f) * prog.coerceIn(0f, 1f)
@@ -431,14 +502,14 @@ class GlassSlideToConfirm @JvmOverloads constructor(
                 val tw = labelPaint.measureText(label).coerceAtLeast(dp(80f))
                 val bandCenter = (tx - tw * 0.75f) + shimmerPhase * (tw * 1.5f)
                 val halfSpread = dp(38f)
+                val edgeCol = withAlpha(p.textMuted, fade * 0.78f)
+                shimmerColors[0] = edgeCol
+                shimmerColors[1] = withAlpha(p.text, fade)
+                shimmerColors[2] = edgeCol
                 LinearGradient(
                     bandCenter - halfSpread, 0f, bandCenter + halfSpread, 0f,
-                    intArrayOf(
-                        withAlpha(p.textMuted, fade * 0.78f),
-                        withAlpha(p.text, fade),
-                        withAlpha(p.textMuted, fade * 0.78f)
-                    ),
-                    floatArrayOf(0f, 0.5f, 1f),
+                    shimmerColors,
+                    shimmerStops,
                     Shader.TileMode.CLAMP
                 )
             } else null
@@ -473,15 +544,42 @@ class GlassSlideToConfirm @JvmOverloads constructor(
         val thumbCy = height * 0.5f
         val bulgeAmp = swellSpring.x.coerceAtLeast(0f) * trackH * 0.055f * (1f + 0.7f * speedNorm)
 
-        renderTrackTexture(
-            prog = prog.coerceIn(0f, 1f),
-            tailProg = tailSpring.x.coerceIn(0f, 1f),
-            collapse = collapse,
-            bulgeAmp = bulgeAmp,
-            thumbCx = thumbCx,
-            thumbR = thumbR,
-            travel = travel
-        )
+        val progClamped = prog.coerceIn(0f, 1f)
+        val tailClamped = tailSpring.x.coerceIn(0f, 1f)
+        val shimmerActive = shimmerEnabled && !confirmed && !GlassConfig.isReducedMotion()
+        val needRenderTrack = trackDirty ||
+            trackBmp == null || trackBmp?.width != width || trackBmp?.height != height ||
+            lastTrackDark != p.isDark ||
+            lastTrackProg != progClamped ||
+            lastTrackTail != tailClamped ||
+            lastTrackCollapse != collapse ||
+            lastTrackBulge != bulgeAmp ||
+            lastTrackMorph != morph ||
+            lastTrackThumbCx != thumbCx ||
+            lastTrackShimmerActive != shimmerActive ||
+            (shimmerActive && lastTrackShimmer != shimmerPhase)
+
+        if (needRenderTrack) {
+            renderTrackTexture(
+                prog = progClamped,
+                tailProg = tailClamped,
+                collapse = collapse,
+                bulgeAmp = bulgeAmp,
+                thumbCx = thumbCx,
+                thumbR = thumbR,
+                travel = travel
+            )
+            trackDirty = false
+            lastTrackDark = p.isDark
+            lastTrackProg = progClamped
+            lastTrackTail = tailClamped
+            lastTrackCollapse = collapse
+            lastTrackBulge = bulgeAmp
+            lastTrackMorph = morph
+            lastTrackThumbCx = thumbCx
+            lastTrackShimmerActive = shimmerActive
+            lastTrackShimmer = shimmerPhase
+        }
         trackBmp?.let { canvas.drawBitmap(it, 0f, 0f, null) }
 
         val swell = 1f + lift * 0.12f + popSpring.x * 0.12f

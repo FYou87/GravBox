@@ -23,6 +23,7 @@ import dev.liquidglass.core.SpringState
 import dev.liquidglass.core.dp
 import dev.liquidglass.core.dpPx
 import dev.liquidglass.core.glassHapticClick
+import java.lang.ref.WeakReference
 
 /**
  * `GlassInput` (Type) — matches `glass-input.tsx`:
@@ -58,6 +59,8 @@ class GlassInput @JvmOverloads constructor(
     var onTextChanged: ((String) -> Unit)? = null
 
     private val renderer = GlassRenderer()
+    private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
+    private var backdropResolved = false
     private val emptyDrop = floatArrayOf(0f, 0f, 0f, 0f)
     private val clearDrop = floatArrayOf(0f, 0f, 0f, 0f)
     private val dropSpring = SpringState(0f, 0f) // 0 = melted in, 1 = separated out
@@ -151,16 +154,39 @@ class GlassInput @JvmOverloads constructor(
         }
     }
 
+    private fun resolveBackdrop(): GlassBackdropLayout? {
+        val existing = cachedBackdrop?.get()
+        if (existing != null) return existing
+        if (cachedBackdrop != null) {
+            cachedBackdrop = null
+            backdropResolved = false
+        }
+        if (!backdropResolved && isAttachedToWindow) {
+            backdropResolved = true
+            val found = GlassBackdropLayout.findNearest(this)
+            if (found != null) cachedBackdrop = WeakReference(found)
+            return found
+        }
+        return null
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
+        val found = GlassBackdropLayout.findNearest(this)
+        cachedBackdrop = found?.let { WeakReference(it) }
+        backdropResolved = found != null
         applyColors()
         syncEditTextRightMargin()
     }
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
+        cachedBackdrop = null
+        backdropResolved = false
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
     }
 
@@ -179,6 +205,11 @@ class GlassInput @JvmOverloads constructor(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -254,7 +285,7 @@ class GlassInput @JvmOverloads constructor(
         clearDrop[2] = clearR
         clearDrop[3] = clearR
 
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        val pair = resolveBackdrop()?.getBackdropPairFor(this)
         renderer.drawMetaball(
             canvas = canvas,
             viewW = width.toFloat(),

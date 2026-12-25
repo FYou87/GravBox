@@ -27,6 +27,7 @@ import dev.liquidglass.core.dp
 import dev.liquidglass.core.glassHapticClick
 import dev.liquidglass.core.glassSp
 import dev.liquidglass.core.withAlpha
+import java.lang.ref.WeakReference
 
 /**
  * `GlassCheckbox` (Tick) — matches `controls/Checkbox.tsx` (`useGlassCap`):
@@ -85,6 +86,9 @@ class GlassCheckbox @JvmOverloads constructor(
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
     }
     private val boxRect = RectF()
+    private val fontMetrics = Paint.FontMetrics()
+    private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
+    private var backdropResolved = false
 
     private var capBmp: Bitmap? = null
     private var capCanvas: Canvas? = null
@@ -104,18 +108,41 @@ class GlassCheckbox @JvmOverloads constructor(
         isFocusable = true
     }
 
+    private fun resolveBackdrop(): GlassBackdropLayout? {
+        val existing = cachedBackdrop?.get()
+        if (existing != null) return existing
+        if (cachedBackdrop != null) {
+            cachedBackdrop = null
+            backdropResolved = false
+        }
+        if (!backdropResolved && isAttachedToWindow) {
+            backdropResolved = true
+            val found = GlassBackdropLayout.findNearest(this)
+            if (found != null) cachedBackdrop = WeakReference(found)
+            return found
+        }
+        return null
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
+        val found = GlassBackdropLayout.findNearest(this)
+        cachedBackdrop = found?.let { WeakReference(it) }
+        backdropResolved = found != null
         if (!animating) checkSpring.snap(if (checked) 1f else 0f)
     }
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
+        cachedBackdrop = null
+        backdropResolved = false
         capBmp = null
         capCanvas = null
         capShader = null
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
     }
 
@@ -129,6 +156,11 @@ class GlassCheckbox @JvmOverloads constructor(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -174,6 +206,41 @@ class GlassCheckbox @JvmOverloads constructor(
         setMeasuredDimension(resolveSize(w, widthMeasureSpec), resolveSize(h, heightMeasureSpec))
     }
 
+    private fun drawBoxContent(
+        target: Canvas,
+        cx: Float,
+        cy: Float,
+        boxHalf: Float,
+        boxR: Float,
+        ck: Float,
+        isDark: Boolean
+    ) {
+        boxRect.set(cx - boxHalf, cy - boxHalf, cx + boxHalf, cy + boxHalf)
+        wellPaint.color = if (isDark) Color.argb(32, 255, 255, 255) else Color.argb(20, 0, 0, 0)
+        target.drawRoundRect(boxRect, boxR, boxR, wellPaint)
+
+        if (ck < 0.98f) {
+            wellBorderPaint.strokeWidth = dp(1f)
+            wellBorderPaint.color = withAlpha(if (isDark) Color.WHITE else Color.BLACK, (if (isDark) 0.22f else 0.16f) * (1f - ck))
+            target.drawRoundRect(boxRect, boxR, boxR, wellBorderPaint)
+        }
+
+        if (ck > 0.01f) {
+            fillPaint.color = withAlpha(accentColor, ck)
+            target.drawRoundRect(boxRect, boxR, boxR, fillPaint)
+            GlassIcons.draw(
+                target,
+                GlassIconType.CHECK,
+                cx,
+                cy,
+                boxHalf * 1.32f,
+                withAlpha(Color.WHITE, ck),
+                dp(2.35f),
+                ck
+            )
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         if (width <= 0 || height <= 0) return
         val d = resources.displayMetrics.density
@@ -198,7 +265,7 @@ class GlassCheckbox @JvmOverloads constructor(
         val cc = capCanvas ?: return
         capBmp?.eraseColor(p.surface)
 
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        val pair = resolveBackdrop()?.getBackdropPairFor(this)
         if (pair != null) {
             backdropPaint.shader = pair.sharp
             cc.drawRect(0f, 0f, texW.toFloat(), height.toFloat(), backdropPaint)
@@ -206,35 +273,9 @@ class GlassCheckbox @JvmOverloads constructor(
         }
 
         // 1. Recessed box + animated accent fill + self-drawing checkmark painted BENEATH the clear glass cap!
-        val drawBoxContent = { target: Canvas ->
-            boxRect.set(cx - boxHalf, cy - boxHalf, cx + boxHalf, cy + boxHalf)
-            wellPaint.color = if (p.isDark) Color.argb(32, 255, 255, 255) else Color.argb(20, 0, 0, 0)
-            target.drawRoundRect(boxRect, boxR, boxR, wellPaint)
-
-            if (ck < 0.98f) {
-                wellBorderPaint.strokeWidth = dp(1f)
-                wellBorderPaint.color = withAlpha(if (p.isDark) Color.WHITE else Color.BLACK, (if (p.isDark) 0.22f else 0.16f) * (1f - ck))
-                target.drawRoundRect(boxRect, boxR, boxR, wellBorderPaint)
-            }
-
-            if (ck > 0.01f) {
-                fillPaint.color = withAlpha(accentColor, ck)
-                target.drawRoundRect(boxRect, boxR, boxR, fillPaint)
-                GlassIcons.draw(
-                    target,
-                    GlassIconType.CHECK,
-                    cx,
-                    cy,
-                    boxHalf * 1.32f,
-                    withAlpha(Color.WHITE, ck),
-                    dp(2.35f),
-                    ck
-                )
-            }
-        }
-        drawBoxContent(cc)
+        drawBoxContent(cc, cx, cy, boxHalf, boxR, ck, p.isDark)
         // Also paint recessed box directly onto canvas before overhanging lens so outer anti-aliased edge blends cleanly
-        drawBoxContent(canvas)
+        drawBoxContent(canvas, cx, cy, boxHalf, boxR, ck, p.isDark)
 
         // 2. Overhanging clear glass cap (`CAP = 1.2`, `REST_BEND = 0.55`, `swell = 1.18` on press!)
         val pc = pr.coerceIn(0f, 1f)
@@ -279,8 +320,8 @@ class GlassCheckbox @JvmOverloads constructor(
         // 3. Label
         if (label.isNotEmpty()) {
             textPaint.color = p.text
-            val fm = textPaint.fontMetrics
-            val baseY = cy - (fm.ascent + fm.descent) * 0.5f
+            textPaint.getFontMetrics(fontMetrics)
+            val baseY = cy - (fontMetrics.ascent + fontMetrics.descent) * 0.5f
             canvas.drawText(label, dp(8f) + dp(34f) + dp(10f), baseY, textPaint)
         }
     }

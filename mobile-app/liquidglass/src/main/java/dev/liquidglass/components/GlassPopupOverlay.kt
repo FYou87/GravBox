@@ -69,11 +69,14 @@ internal class GlassPopupOverlay(
 
     private val anchorRect = RectF()
     private val targetRect = RectF()
+    private val hitRect = Rect()
     private val emptyDrop = floatArrayOf(0f, 0f, 0f, 0f)
     private val neckDrop = floatArrayOf(0f, 0f, 0f, 0f)
     private val anchorDrop = floatArrayOf(0f, 0f, 0f, 0f)
     private val locTmp = IntArray(2)
     private val rootLoc = IntArray(2)
+    private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
+    private var backdropResolved = false
 
     private var openBelow = true
     private var previousFocusRef: WeakReference<View>? = null
@@ -93,16 +96,43 @@ internal class GlassPopupOverlay(
         addView(contentView, LayoutParams(panelWidthPx, panelHeightPx))
     }
 
+    private fun resolveBackdrop(): GlassBackdropLayout? {
+        val existing = cachedBackdrop?.get()
+        if (existing != null) return existing
+        if (cachedBackdrop != null) {
+            cachedBackdrop = null
+            backdropResolved = false
+        }
+        if (!backdropResolved && isAttachedToWindow) {
+            backdropResolved = true
+            val found = GlassBackdropLayout.findNearest(anchorView)
+                ?: GlassBackdropLayout.findNearest(this)
+                ?: (parent as? ViewGroup)?.let { findBackdropInTree(it) }
+            if (found != null) cachedBackdrop = WeakReference(found)
+            return found
+        }
+        return null
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
+        val found = GlassBackdropLayout.findNearest(anchorView)
+            ?: GlassBackdropLayout.findNearest(this)
+            ?: (parent as? ViewGroup)?.let { findBackdropInTree(it) }
+        cachedBackdrop = found?.let { WeakReference(it) }
+        backdropResolved = found != null
     }
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
+        cachedBackdrop = null
+        backdropResolved = false
         unregisterBackCallback()
         restoreAnchorState(triggerReveal = false)
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
     }
 
@@ -140,7 +170,11 @@ internal class GlassPopupOverlay(
         if (dismissed) return
         dismissed = true
         closing = true
+        removeCallbacks(tick)
         animating = false
+        lastFrameNs = 0L
+        cachedBackdrop = null
+        backdropResolved = false
         unregisterBackCallback()
         restoreAnchorState(triggerReveal = false)
         (parent as? ViewGroup)?.removeView(this)
@@ -282,6 +316,11 @@ internal class GlassPopupOverlay(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -343,9 +382,8 @@ internal class GlassPopupOverlay(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            val hit = Rect()
-            contentView.getHitRect(hit)
-            if (!hit.contains(event.x.toInt(), event.y.toInt())) {
+            contentView.getHitRect(hitRect)
+            if (!hitRect.contains(event.x.toInt(), event.y.toInt())) {
                 dismiss()
                 return true
             }
@@ -399,9 +437,7 @@ internal class GlassPopupOverlay(
             anchorDrop[2] = 0f; anchorDrop[3] = 0f
         }
 
-        val pair = GlassBackdropLayout.findNearest(anchorView)?.getBackdropPairFor(this)
-            ?: GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
-            ?: (parent as? ViewGroup)?.let { findBackdropInTree(it)?.getBackdropPairFor(this) }
+        val pair = resolveBackdrop()?.getBackdropPairFor(this)
 
         renderer.drawMetaball(
             canvas = canvas,

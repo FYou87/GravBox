@@ -81,10 +81,11 @@ float sdSquircle(float2 p, float2 b, float r, float much) {
     float rr = clamp(r, 0.0, min(b.x, b.y));
     float2 q = abs(p) - b + float2(rr);
     float edge = max(q.x, q.y) - rr;
-    if (rr < 0.001) return edge;
+    if (rr < 0.001 || (q.x <= 0.0 && q.y <= 0.0)) return edge;
     float2 s = clamp(b / rr - float2(1.0), float2(0.0), float2(0.8125 * much));
+    if (q.y < -s.y * q.x || q.x < -s.x * q.y) return edge;
     float span = length(q);
-    if (span < 0.0001 || q.y < -s.y * q.x || q.x < -s.x * q.y) return edge;
+    if (span < 0.0001) return edge;
     float phi = atan(q.y, q.x);
     bool top = phi > 0.7853982;
     float2 turn = squircleTurn(top ? s.x : s.y, top ? phi : 1.5707963 - phi);
@@ -95,6 +96,40 @@ float sdSquircle(float2 p, float2 b, float r, float much) {
 float sdShape(float2 p, float2 b, float r) {
     if (uSquircle > 0.5) return sdSquircle(p, b, r, uSquircle);
     return sdBox(p, b, r);
+}
+
+// Analytical outward normal of sdBox (smoothly blended across interior miter over 1dp)
+float2 boxNormal(float2 p, float2 b, float r, float unit) {
+    float rr = clamp(r, 0.0, min(b.x, b.y));
+    float2 q = abs(p) - b + float2(rr);
+    float2 sg = float2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
+    if (q.x > 0.0 && q.y > 0.0) {
+        float len = length(q);
+        return len > 0.0001 ? sg * (q / len) : sg * float2(0.70710678, 0.70710678);
+    }
+    if (q.x > 0.0) return float2(sg.x, 0.0);
+    if (q.y > 0.0) return float2(0.0, sg.y);
+    float t = clamp(0.5 + (q.x - q.y) / max(unit, 1.0), 0.0, 1.0);
+    return normalize(float2(sg.x * t, sg.y * (1.0 - t)));
+}
+
+// Analytical normal on straight edges / non-squircle; 2-tap forward diff inside squircle corners only
+float2 shapeNormal(float2 p, float2 b, float r, float distPx, float unit) {
+    if (uSquircle <= 0.5) return boxNormal(p, b, r, unit);
+    float rr = clamp(r, 0.0, min(b.x, b.y));
+    if (rr < 0.001) return boxNormal(p, b, r, unit);
+    float2 q = abs(p) - b + float2(rr);
+    if (q.x <= 0.0 && q.y <= 0.0) return boxNormal(p, b, r, unit);
+    float2 s = clamp(b / rr - float2(1.0), float2(0.0), float2(0.8125 * uSquircle));
+    if ((s.x < 0.001 && s.y < 0.001) || q.y < -s.y * q.x || q.x < -s.x * q.y) {
+        return boxNormal(p, b, r, unit);
+    }
+    float e = 0.25 * unit;
+    float2 grad = float2(
+        sdSquircle(p + float2(e, 0.0), b, r, uSquircle) - distPx,
+        sdSquircle(p + float2(0.0, e), b, r, uSquircle) - distPx
+    );
+    return dot(grad, grad) > 0.000001 ? normalize(grad) : boxNormal(p, b, r, unit);
 }
 
 float faceCover(float d, float px) {
@@ -175,6 +210,35 @@ float faceHairline(float3 page, float2 n, float dDp, float px, float2 dark) {
     return faceLine(dDp, 0.85, px) * min(dark.x * mix(dark.y, 1.0, 1.0 - abs(n.y)) / max(faceLuma(page), 0.35), 0.9);
 }
 
+// Fast Gaussian CDF drop shadow using sdBox (indistinguishable after blur, skips sdSquircle)
+float evalShadow(float2 px, float2 local) {
+    if (uShOp <= 0.0001) return 0.0;
+    float shDist = sdBox(local - float2(0.0, uShOff), uHalf, uRadius);
+    float shSig = max(uShSoft, 1.0);
+    float border = min(min(px.x, px.y), min(uSize.x - px.x, uSize.y - px.y));
+    float borderFade = smoothstep(0.0, 14.0, border);
+    return uShOp * (1.0 - faceEdge(shDist / shSig)) * borderFade;
+}
+
+float3 applyFaceTone(float3 raw) {
+    if (uFaceTone.x <= 0.0001) return raw;
+    float luma = faceLuma(raw);
+    float most = max(max(raw.r, raw.g), raw.b);
+    float chroma = most - min(min(raw.r, raw.g), raw.b);
+    float sat = uSaturation * (1.0 - 0.38 * smoothstep(0.12, 0.72, chroma));
+    return clamp(
+        float3(uFaceTone.x + luma * (uFaceTone.y - uFaceTone.z * luma)) + (raw - luma) * sat,
+        float3(0.0), float3(1.0)
+    );
+}
+
+float3 applyPointerLight(float3 seen, float2 local) {
+    if (uLight.w <= 0.001) return seen;
+    float distL = length(local - uLight.xy);
+    float fall = max(1.0 - distL / max(uLight.z, 1.0), 0.0);
+    return mix(seen, float3(1.0), clamp(uLight.w * fall, 0.0, 1.0));
+}
+
 half4 main(float2 px) {
     float unit = max(uUnit, 1.0);
     float pxDp = 1.0 / unit;
@@ -182,42 +246,99 @@ half4 main(float2 px) {
     float distPx = sdShape(local, uHalf, uRadius);
     float distDp = distPx / unit;
 
-    // Central-difference outward SDF normal (e = 0.5 * unit, matches engine.ts:1731)
-    float e = 0.5 * unit;
-    float2 grad = float2(
-        sdShape(local + float2(e, 0.0), uHalf, uRadius) - sdShape(local - float2(e, 0.0), uHalf, uRadius),
-        sdShape(local + float2(0.0, e), uHalf, uRadius) - sdShape(local - float2(0.0, e), uHalf, uRadius)
-    );
-    float2 n = dot(grad, grad) > 0.000001 ? normalize(grad) : float2(0.0, -1.0);
-
-    // Gaussian CDF drop shadow + canvas border fade (zero rectangular box clipping!)
-    float shDist = sdShape(local - float2(0.0, uShOff), uHalf, uRadius);
-    float shSig = max(uShSoft, 1.0);
-    float border = min(min(px.x, px.y), min(uSize.x - px.x, uSize.y - px.y));
-    float borderFade = smoothstep(0.0, 14.0, border);
-    float shAlpha = uShOp * (1.0 - faceEdge(shDist / shSig)) * borderFade;
-
-    // Subtle dark outer hairline (just outside rim)
-    float hairA = 0.0;
-    if (uHairline.x > 0.001 && distDp < 2.5 && distDp > -2.5) {
-        hairA = faceHairline(evalSharp(px), n, distDp, pxDp, uHairline);
-    }
-
     float mask = faceCover(distDp, pxDp);
     if (mask <= 0.001) {
+        float shAlpha = evalShadow(px, local);
+        float hairA = 0.0;
+        if (uHairline.x > 0.001 && distDp < 2.2) {
+            float2 hn = boxNormal(local, uHalf, uRadius, unit);
+            hairA = faceHairline(evalSharp(px), hn, distDp, pxDp, uHairline);
+        }
         float outA = clamp(shAlpha + hairA * (1.0 - shAlpha), 0.0, 1.0);
         return half4(float3(0.0), outA);
     }
 
     float bvl = max(uBevel, 2.0);
+    float withinPx = max(-distPx, 0.0);
+    bool useKitLight = (uSolidTint > 0.5) || (uFollow < -0.5);
+
+    // Deep flat interior fast-path: skips normal gradient, bevel curve, faceFinish, spill & shadow!
+    if (!useKitLight && uSolidTint < 0.5 && uFaceBend.x > 0.5) {
+        float deepThresh = max(bvl, max(uFaceBend.x, 18.0 * unit));
+        if (withinPx > deepThresh) {
+            float2 at = abs(uMag) > 0.0001 ? (uCenter + local / (uMag + 1.0)) : px;
+            float3 raw;
+            if (uFrostMix >= 0.999) {
+                raw = evalFrost(at);
+            } else if (uFrostMix <= 0.001) {
+                raw = evalSharp(at);
+            } else {
+                raw = mix(evalSharp(at), evalFrost(at), clamp(uFrostMix, 0.0, 1.0));
+            }
+            float3 seen = applyFaceTone(raw);
+            if (uTintMix > 0.001) {
+                seen = mix(seen, clamp(uTint * (0.75 + 0.5 * faceLuma(seen)), float3(0.0), float3(1.0)), clamp(uTintMix, 0.0, 1.0));
+            }
+            if (uFrostCover > 0.001) {
+                seen = mix(seen, uFrostCenter, clamp(uFrostCover, 0.0, 1.0));
+            }
+            seen = applyPointerLight(seen, local);
+            return half4(clamp(seen, float3(0.0), float3(1.0)), 1.0);
+        }
+    } else if (useKitLight) {
+        float du = max(uHalf.y * 2.0 / 120.0, 0.1);
+        float eh = max(1.25 * du, 0.75);
+        float kitDeep = max(max(bvl * 1.35, bvl + eh), max(uFaceBend.x, 4.5 * unit));
+        if (withinPx > kitDeep) {
+            float3 seen;
+            if (uSolidTint > 0.5) {
+                seen = uTint;
+            } else {
+                float2 at = abs(uMag) > 0.0001 ? (uCenter + local / (uMag + 1.0)) : px;
+                if (uFaceBend.x > 0.5) {
+                    float3 raw;
+                    if (uFrostMix >= 0.999) {
+                        raw = evalFrost(at);
+                    } else if (uFrostMix <= 0.001) {
+                        raw = evalSharp(at);
+                    } else {
+                        raw = mix(evalSharp(at), evalFrost(at), clamp(uFrostMix, 0.0, 1.0));
+                    }
+                    seen = applyFaceTone(raw);
+                } else {
+                    seen = evalSharp(at);
+                    if (uFrostMix > 0.001) {
+                        seen = mix(seen, evalFrost(at), clamp(uFrostMix, 0.0, 1.0));
+                    }
+                }
+                if (uTintMix > 0.001) {
+                    seen = mix(seen, clamp(uTint * (0.75 + 0.5 * faceLuma(seen)), float3(0.0), float3(1.0)), clamp(uTintMix, 0.0, 1.0));
+                }
+                if (uFrostCover > 0.001) {
+                    seen = mix(seen, uFrostCenter, clamp(uFrostCover, 0.0, 1.0));
+                }
+            }
+            float clearF = clamp(1.0 - uFrostCover, 0.0, 1.0);
+            if (clearF > 0.001) {
+                float ny = local.y / max(uHalf.y, 1.0);
+                float nx = local.x / max(uHalf.x, 1.0);
+                float topAmt = ((1.0 - smoothstep(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * uKitOptics.z * 0.6
+                              + (uKitOptics.z > 0.001 ? 0.02 : 0.0)) * clearF;
+                seen *= dim3(float3(1.0) - float3(1.0, 1.0, 0.72) * topAmt);
+            }
+            seen = applyPointerLight(seen, local);
+            return half4(clamp(seen, float3(0.0), float3(1.0)), 1.0);
+        }
+    }
+
+    // Rim/bevel band only: analytical normal on straight edges, 2-tap forward diff on squircle corners
+    float2 n = shapeNormal(local, uHalf, uRadius, distPx, unit);
     float h = bevelHeight(distPx, bvl);
     float depth01 = clamp(1.0 - h, 0.0, 1.0);
     float halfMin = min(uHalf.x, uHalf.y);
     float halfMinDp = halfMin / unit;
-    float withinPx = max(-distPx, 0.0);
     float withinDp = max(-distDp, 0.0);
 
-    bool useKitLight = (uSolidTint > 0.5) || (uFollow < -0.5);
     float3 seen;
 
     if (uSolidTint > 0.5) {
@@ -227,7 +348,7 @@ half4 main(float2 px) {
     } else if (uFaceBend.x > 0.5) {
         // Frosted / Hybrid / Clear face optics with exact tabProfile rim bend (engine.ts:1733-1747)
         float pull = halfMin * uFaceBend.y * tabProfile(withinPx, clamp(uFaceBend.x, unit, halfMin));
-        float2 at = uCenter + local / (uMag * h + 1.0);
+        float2 at = abs(uMag) > 0.0001 ? (uCenter + local / (uMag * h + 1.0)) : px;
         float2 bentAt = at - n * pull;
 
         float3 raw;
@@ -253,14 +374,7 @@ half4 main(float2 px) {
 
         // Exact faceGlass tone curve + saturation compensation (only when lift > 0)
         if (uFaceTone.x > 0.0001) {
-            float luma = faceLuma(raw);
-            float most = max(max(raw.r, raw.g), raw.b);
-            float chroma = most - min(min(raw.r, raw.g), raw.b);
-            float sat = uSaturation * (1.0 - 0.38 * smoothstep(0.12, 0.72, chroma));
-            seen = clamp(
-                float3(uFaceTone.x + luma * (uFaceTone.y - uFaceTone.z * luma)) + (raw - luma) * sat,
-                float3(0.0), float3(1.0)
-            );
+            seen = applyFaceTone(raw);
             // Outermost-1dp edge wrap (engine.ts:1556-1559)
             if (withinDp < 1.0 && uFaceBend.w > 0.5) {
                 float outerDp = max(16.0, halfMinDp * 0.5) * tabProfile(withinDp, max(16.0, halfMinDp * 0.4));
@@ -278,7 +392,7 @@ half4 main(float2 px) {
             seen = mix(seen, mix(uFrostCenter, uFrostEdge, pow(max(depth01, 0.0001), 1.6)), clamp(uFrostCover, 0.0, 1.0));
         }
 
-        // Frosted/Clear/Light-Hybrid lighting + neighbor color spill onto rim (engine.ts:1562-1589)
+        // Frosted/Clear/Light-Hybrid lighting + trimmed neighbor color spill onto rim (engine.ts:1562-1589)
         if (!useKitLight) {
             seen = faceFinish(seen, n, distDp, pxDp, uFaceLight, uFollow);
             if (uFaceBend.w > 0.5) {
@@ -291,21 +405,12 @@ half4 main(float2 px) {
                     float3 nearby;
                     float3 edgeCol;
                     if (crisp) {
-                        float2 sidePx = float2(-rayPx.y, rayPx.x) * 0.1;
-                        nearby = 0.24 * evalSharp(edgePx + rayPx * 0.24 - sidePx)
-                               + 0.22 * evalSharp(edgePx + rayPx * 0.40 + sidePx)
-                               + 0.20 * evalSharp(edgePx + rayPx * 0.57)
-                               + 0.18 * evalSharp(edgePx + rayPx * 0.76 - sidePx)
-                               + 0.16 * evalSharp(edgePx + rayPx * 0.98 + sidePx);
+                        float2 sidePx = float2(-rayPx.y, rayPx.x) * 0.08;
+                        nearby = 0.56 * evalSharp(edgePx + rayPx * 0.36 - sidePx)
+                               + 0.44 * evalSharp(edgePx + rayPx * 0.80 + sidePx);
                         edgeCol = evalSharp(edgePx);
                     } else {
-                        float3 farCol = evalFrost(edgePx + rayPx);
-                        nearby = max(
-                            0.42 * evalFrost(edgePx + rayPx * 0.33)
-                          + 0.34 * evalFrost(edgePx + rayPx * 0.66)
-                          + 0.24 * farCol,
-                            0.62 * farCol
-                        );
+                        nearby = evalFrost(edgePx + rayPx * 0.62);
                         edgeCol = evalFrost(edgePx);
                     }
                     float hue = max(max(nearby.r, nearby.g), nearby.b) - min(min(nearby.r, nearby.g), nearby.b);
@@ -376,14 +481,12 @@ half4 main(float2 px) {
         float ring = exp(-hxRing * hxRing);
         seen *= dimF(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * inner * 1.5);
 
-        // Rim light + Fresnel (studio lighting leaning 40% toward touch when active)
+        // Rim light + Fresnel (chain rule: |grad h| = |dh/dd| since |grad d| = 1 — zero extra SDF calls)
         float eh = max(1.25 * du, 0.75);
-        float2 hGrad = float2(
-            bevelHeight(sdShape(local + float2(eh, 0.0), uHalf, uRadius), bvl) - h,
-            bevelHeight(sdShape(local + float2(0.0, eh), uHalf, uRadius), bvl) - h
-        ) / eh;
-        float3 surfN = normalize(float3(-hGrad * 42.0 * du, 1.0));
-        float fresnel = pow(clamp(1.0 - surfN.z, 0.0001, 1.0), 6.0);
+        float dh = (bevelHeight(distPx + eh, bvl) - h) / eh;
+        float gScaled = dh * 42.0 * du;
+        float surfNz = 1.0 / sqrt(1.0 + gScaled * gScaled);
+        float fresnel = pow(clamp(1.0 - surfNz, 0.0001, 1.0), 6.0);
         float rimW = clamp(du, 1.1, 1.2 * unit);
         float rimLine = 1.0 - smoothstep(0.0, rimW * 1.6, abs(distPx + rimW * 1.8));
         float lyNorm = local.y / max(uHalf.y * 0.5, 1.0);
@@ -398,29 +501,31 @@ half4 main(float2 px) {
         float front = mix(right, facing, kitLean);
         float back = mix(left, away, kitLean);
 
-        // Bounce color from surroundings on clear/dark-hybrid glass, neutral on solid tint
-        float3 bounce = float3(1.0);
-        if (uSolidTint < 0.5 && uFaceBend.w > 0.5) {
-            float3 sOut = evalFrost((px - n * distPx) + n * 32.0 * unit);
-            float sMax = max(max(sOut.r, sOut.g), sOut.b);
-            bounce = mix(float3(1.0), sOut / max(sMax, 0.001), smoothstep(0.08, 0.5, sMax) * clearF);
+        // Bounce color from surroundings on clear/dark-hybrid glass (gated to active rim pixels only)
+        float rimWeight = rimLine * rimDir * uKitOptics.x * mix(0.04, 1.0, clearF) + fresnel * front * 0.02 * clearF;
+        if (rimWeight > 0.0005) {
+            float3 bounce = float3(1.0);
+            if (uSolidTint < 0.5 && uFaceBend.w > 0.5 && (down > 0.001 || back > 0.001)) {
+                float3 sOut = evalFrost((px - n * distPx) + n * 32.0 * unit);
+                float sMax = max(max(sOut.r, sOut.g), sOut.b);
+                bounce = mix(float3(1.0), sOut / max(sMax, 0.001), smoothstep(0.08, 0.5, sMax) * clearF);
+            }
+            float3 rimCol = mix(float3(1.0), bounce, down * 0.6);
+            rimCol = mix(rimCol, bounce * 0.6, back * 0.85);
+            seen += rimCol * rimWeight;
         }
-        float3 rimCol = mix(float3(1.0), bounce, down * 0.6);
-        rimCol = mix(rimCol, bounce * 0.6, back * 0.85);
-        seen += rimCol * (rimLine * rimDir * uKitOptics.x * mix(0.04, 1.0, clearF) + fresnel * front * 0.02 * clearF);
 
         // Warm bottom caustic
         seen += float3(1.0, 0.92, 0.86) * smoothstep(0.72, 0.98, depth01) * down * uKitOptics.w * clearF;
     }
 
     // Interactive radial touch sheen (LIGHT in engine.ts — LINEAR falloff, pinned at press point)
-    if (uLight.w > 0.001) {
-        float distL = length(local - uLight.xy);
-        float fall = max(1.0 - distL / max(uLight.z, 1.0), 0.0);
-        seen = mix(seen, float3(1.0), clamp(uLight.w * fall, 0.0, 1.0));
+    seen = clamp(applyPointerLight(seen, local), float3(0.0), float3(1.0));
+    if (mask >= 0.999) {
+        return half4(seen, 1.0);
     }
-
-    seen = clamp(seen, float3(0.0), float3(1.0));
+    float shAlpha = evalShadow(px, local);
+    float hairA = uHairline.x > 0.001 ? faceHairline(evalSharp(px), n, distDp, pxDp, uHairline) : 0.0;
     float underA = clamp(shAlpha + hairA * (1.0 - shAlpha), 0.0, 1.0);
     float finalA = mask + underA * (1.0 - mask);
     return half4(seen * mask, clamp(finalA, 0.0, 1.0));
@@ -550,46 +655,150 @@ float3 faceFinish(float3 seen, float2 n, float dDp, float px, float2 light, floa
     return min(seen + light.x * shine * edgeLine, float3(1.0));
 }
 
+float2 boxNormal(float2 p, float2 b, float r, float unit) {
+    float rr = clamp(r, 0.0, min(b.x, b.y));
+    float2 q = abs(p) - b + float2(rr);
+    float2 sg = float2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
+    if (q.x > 0.0 && q.y > 0.0) {
+        float len = length(q);
+        return len > 0.0001 ? sg * (q / len) : sg * float2(0.70710678, 0.70710678);
+    }
+    if (q.x > 0.0) return float2(sg.x, 0.0);
+    if (q.y > 0.0) return float2(0.0, sg.y);
+    float t = clamp(0.5 + (q.x - q.y) / max(unit, 1.0), 0.0, 1.0);
+    return normalize(float2(sg.x * t, sg.y * (1.0 - t)));
+}
+
+float2 sceneNormal(float2 px, float distPx, float unit, bool hasDrops) {
+    if (!hasDrops) {
+        return boxNormal(px - uBody.xy, uBody.zw, uBodyR, unit);
+    }
+    float e = 0.25 * unit;
+    float2 grad = float2(
+        sceneDist(px + float2(e, 0.0)) - distPx,
+        sceneDist(px + float2(0.0, e)) - distPx
+    );
+    return dot(grad, grad) > 0.000001 ? normalize(grad) : float2(0.0, -1.0);
+}
+
+float evalShadow(float2 px) {
+    if (uShOp <= 0.0001) return 0.0;
+    float shDist = sceneDist(px - float2(0.0, uShOff));
+    float shSig = max(uShSoft, 1.0);
+    float border = min(min(px.x, px.y), min(uSize.x - px.x, uSize.y - px.y));
+    float borderFade = smoothstep(0.0, 14.0, border);
+    return uShOp * (1.0 - faceEdge(shDist / shSig)) * borderFade;
+}
+
+float3 applyFaceTone(float3 raw) {
+    if (uFaceTone.x <= 0.0001) return raw;
+    float luma = faceLuma(raw);
+    float most = max(max(raw.r, raw.g), raw.b);
+    float chroma = most - min(min(raw.r, raw.g), raw.b);
+    float sat = uSaturation * (1.0 - 0.38 * smoothstep(0.12, 0.72, chroma));
+    return clamp(
+        float3(uFaceTone.x + luma * (uFaceTone.y - uFaceTone.z * luma)) + (raw - luma) * sat,
+        float3(0.0), float3(1.0)
+    );
+}
+
+float3 applyPointerLight(float3 col, float2 px) {
+    if (uLight.w <= 0.001) return col;
+    float lf = max(1.0 - length(px - uLight.xy) / max(uLight.z, 1.0), 0.0);
+    return mix(col, float3(1.0), clamp(uLight.w * lf, 0.0, 1.0));
+}
+
 half4 main(float2 px) {
     float unit = max(uUnit, 1.0);
     float pxDp = 1.0 / unit;
     float distPx = sceneDist(px);
     float distDp = distPx / unit;
-
-    // Central-difference outward normal
-    float e = 0.5 * unit;
-    float2 grad = float2(
-        sceneDist(px + float2(e, 0.0)) - sceneDist(px - float2(e, 0.0)),
-        sceneDist(px + float2(0.0, e)) - sceneDist(px - float2(0.0, e))
-    );
-    float2 n = dot(grad, grad) > 0.000001 ? normalize(grad) : float2(0.0, -1.0);
-
-    // Gaussian CDF shadow + canvas border fade
-    float shDist = sceneDist(px - float2(0.0, uShOff));
-    float shSig = max(uShSoft, 1.0);
-    float border = min(min(px.x, px.y), min(uSize.x - px.x, uSize.y - px.y));
-    float borderFade = smoothstep(0.0, 14.0, border);
-    float shA = uShOp * (1.0 - faceEdge(shDist / shSig)) * borderFade;
-
-    float hairA = 0.0;
-    if (uHairline.x > 0.001 && distDp < 2.5 && distDp > -2.5) {
-        hairA = faceLine(distDp, 0.85, pxDp)
-              * min(uHairline.x * mix(uHairline.y, 1.0, 1.0 - abs(n.y)) / max(faceLuma(evalSharp(px)), 0.35), 0.9);
-    }
+    bool hasDrops = (uDrop1.z > 0.5 && uDrop1.w > 0.5)
+                 || (uDrop2.z > 0.5 && uDrop2.w > 0.5)
+                 || (uDrop3.z > 0.5 && uDrop3.w > 0.5);
 
     float mask = faceCover(distDp, pxDp);
     if (mask <= 0.001) {
+        float shA = evalShadow(px);
+        float hairA = 0.0;
+        if (uHairline.x > 0.001 && distDp < 2.2) {
+            float2 hn = sceneNormal(px, distPx, unit, hasDrops);
+            hairA = faceLine(distDp, 0.85, pxDp)
+                  * min(uHairline.x * mix(uHairline.y, 1.0, 1.0 - abs(hn.y)) / max(faceLuma(evalSharp(px)), 0.35), 0.9);
+        }
         return half4(float3(0.0), clamp(shA + hairA * (1.0 - shA), 0.0, 1.0));
     }
 
     float bvl = max(uBevel, 2.0);
+    float withinPx = max(-distPx, 0.0);
+    bool useKitLight = (uSolidTint > 0.5) || (uFollow < -0.5);
+
+    // Deep flat interior fast-path: skips normal gradient, bevel, faceFinish, spill & shadow!
+    if (!useKitLight && uSolidTint < 0.5 && uFaceBend.x > 0.5) {
+        float deepThresh = max(bvl, max(uFaceBend.x, 18.0 * unit));
+        if (withinPx > deepThresh) {
+            float3 raw;
+            if (uFrostMix >= 0.999) {
+                raw = evalFrost(px);
+            } else if (uFrostMix <= 0.001) {
+                raw = evalSharp(px);
+            } else {
+                raw = mix(evalSharp(px), evalFrost(px), clamp(uFrostMix, 0.0, 1.0));
+            }
+            float3 col = applyFaceTone(raw);
+            if (uTintMix > 0.001) {
+                col = mix(col, clamp(uTint * (0.75 + 0.5 * faceLuma(col)), float3(0.0), float3(1.0)), clamp(uTintMix, 0.0, 1.0));
+            }
+            col = applyPointerLight(col, px);
+            return half4(clamp(col, float3(0.0), float3(1.0)), 1.0);
+        }
+    } else if (useKitLight) {
+        float du = max(uBody.w * 2.0 / 120.0, 0.1);
+        float eh = max(1.25 * du, 0.75);
+        float kitDeep = max(max(bvl * 1.35, bvl + eh), max(uFaceBend.x, 4.5 * unit));
+        if (withinPx > kitDeep) {
+            float3 col;
+            if (uSolidTint > 0.5) {
+                col = uTint;
+            } else {
+                if (uFaceBend.x > 0.5) {
+                    float3 raw;
+                    if (uFrostMix >= 0.999) {
+                        raw = evalFrost(px);
+                    } else if (uFrostMix <= 0.001) {
+                        raw = evalSharp(px);
+                    } else {
+                        raw = mix(evalSharp(px), evalFrost(px), clamp(uFrostMix, 0.0, 1.0));
+                    }
+                    col = applyFaceTone(raw);
+                } else {
+                    col = evalSharp(px);
+                    if (uFrostMix > 0.001) {
+                        col = mix(col, evalFrost(px), clamp(uFrostMix, 0.0, 1.0));
+                    }
+                }
+                if (uTintMix > 0.001) {
+                    col = mix(col, clamp(uTint * (0.75 + 0.5 * faceLuma(col)), float3(0.0), float3(1.0)), clamp(uTintMix, 0.0, 1.0));
+                }
+            }
+            float2 localBody = px - uBody.xy;
+            float ny = localBody.y / max(uBody.w, 1.0);
+            float nx = localBody.x / max(uBody.z, 1.0);
+            float topAmt = (1.0 - smoothstep(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * uKitOptics.z * 0.6
+                         + (uKitOptics.z > 0.001 ? 0.02 : 0.0);
+            col *= dim3(float3(1.0) - float3(1.0, 1.0, 0.72) * topAmt);
+            col = applyPointerLight(col, px);
+            return half4(clamp(col, float3(0.0), float3(1.0)), 1.0);
+        }
+    }
+
+    // Rim/bevel band only: analytical body normal at rest, 2-tap forward diff when droplets active
+    float2 n = sceneNormal(px, distPx, unit, hasDrops);
     float h = bevelHeight(distPx, bvl);
     float depth01 = clamp(1.0 - h, 0.0, 1.0);
     float halfMin = max(min(uBody.z, uBody.w), 1.0);
     float halfMinDp = halfMin / unit;
-    float withinPx = max(-distPx, 0.0);
     float withinDp = max(-distDp, 0.0);
-    bool useKitLight = (uSolidTint > 0.5) || (uFollow < -0.5);
 
     float3 col;
     if (uSolidTint > 0.5) {
@@ -617,14 +826,7 @@ half4 main(float2 px) {
         }
 
         if (uFaceTone.x > 0.0001) {
-            float luma = faceLuma(raw);
-            float most = max(max(raw.r, raw.g), raw.b);
-            float chroma = most - min(min(raw.r, raw.g), raw.b);
-            float sat = uSaturation * (1.0 - 0.38 * smoothstep(0.12, 0.72, chroma));
-            col = clamp(
-                float3(uFaceTone.x + luma * (uFaceTone.y - uFaceTone.z * luma)) + (raw - luma) * sat,
-                float3(0.0), float3(1.0)
-            );
+            col = applyFaceTone(raw);
             if (withinDp < 1.0 && uFaceBend.w > 0.5) {
                 float outerDp = max(16.0, halfMinDp * 0.5) * tabProfile(withinDp, max(16.0, halfMinDp * 0.4));
                 col = mix(col, evalFrost(px + n * outerDp * unit), 0.6 * (1.0 - withinDp));
@@ -646,10 +848,7 @@ half4 main(float2 px) {
                     float wash = 1.0 - withinDp / max(reachDp, 0.001);
                     float2 edgePx = px - n * distPx;
                     float2 rayPx = n * 60.0 * unit;
-                    float3 farCol = crisp ? evalSharp(edgePx + rayPx) : evalFrost(edgePx + rayPx);
-                    float3 nearby = crisp
-                        ? (0.42 * evalSharp(edgePx + rayPx * 0.33) + 0.34 * evalSharp(edgePx + rayPx * 0.66) + 0.24 * farCol)
-                        : max(0.42 * evalFrost(edgePx + rayPx * 0.33) + 0.34 * evalFrost(edgePx + rayPx * 0.66) + 0.24 * farCol, 0.62 * farCol);
+                    float3 nearby = crisp ? evalSharp(edgePx + rayPx * 0.60) : evalFrost(edgePx + rayPx * 0.62);
                     float3 edgeCol = crisp ? evalSharp(edgePx) : evalFrost(edgePx);
                     float hue = max(max(nearby.r, nearby.g), nearby.b) - min(min(nearby.r, nearby.g), nearby.b);
                     if (hue > 0.008) {
@@ -708,13 +907,12 @@ half4 main(float2 px) {
         float ring = exp(-hxRing * hxRing);
         col *= dimF(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * inner * 1.5);
 
+        // Chain-rule Fresnel (zero extra sceneDist calls)
         float eh = max(1.25 * du, 0.75);
-        float2 hGrad = float2(
-            bevelHeight(sceneDist(px + float2(eh, 0.0)), bvl) - h,
-            bevelHeight(sceneDist(px + float2(0.0, eh)), bvl) - h
-        ) / eh;
-        float3 surfN = normalize(float3(-hGrad * 42.0 * du, 1.0));
-        float fresnel = pow(clamp(1.0 - surfN.z, 0.0001, 1.0), 6.0);
+        float dh = (bevelHeight(distPx + eh, bvl) - h) / eh;
+        float gScaled = dh * 42.0 * du;
+        float surfNz = 1.0 / sqrt(1.0 + gScaled * gScaled);
+        float fresnel = pow(clamp(1.0 - surfNz, 0.0001, 1.0), 6.0);
         float rimW = clamp(du, 1.1, 1.2 * unit);
         float rimLine = 1.0 - smoothstep(0.0, rimW * 1.6, abs(distPx + rimW * 1.8));
         float lyNorm = localBody.y / max(uBody.w * 0.5, 1.0);
@@ -729,25 +927,32 @@ half4 main(float2 px) {
         float front = mix(right, facing, kitLean);
         float back = mix(left, away, kitLean);
 
-        float3 bounce = float3(1.0);
-        if (uSolidTint < 0.5 && uFaceBend.w > 0.5) {
-            float3 sOut = evalFrost((px - n * distPx) + n * 32.0 * unit);
-            float sMax = max(max(sOut.r, sOut.g), sOut.b);
-            bounce = mix(float3(1.0), sOut / max(sMax, 0.001), smoothstep(0.08, 0.5, sMax));
+        float rimWeight = rimLine * rimDir * uKitOptics.x + fresnel * front * 0.02;
+        if (rimWeight > 0.0005) {
+            float3 bounce = float3(1.0);
+            if (uSolidTint < 0.5 && uFaceBend.w > 0.5 && (down > 0.001 || back > 0.001)) {
+                float3 sOut = evalFrost((px - n * distPx) + n * 32.0 * unit);
+                float sMax = max(max(sOut.r, sOut.g), sOut.b);
+                bounce = mix(float3(1.0), sOut / max(sMax, 0.001), smoothstep(0.08, 0.5, sMax));
+            }
+            float3 rimCol = mix(float3(1.0), bounce, down * 0.6);
+            rimCol = mix(rimCol, bounce * 0.6, back * 0.85);
+            col += rimCol * rimWeight;
         }
-        float3 rimCol = mix(float3(1.0), bounce, down * 0.6);
-        rimCol = mix(rimCol, bounce * 0.6, back * 0.85);
-        col += rimCol * (rimLine * rimDir * uKitOptics.x + fresnel * front * 0.02);
         col += float3(1.0, 0.92, 0.86) * smoothstep(0.72, 0.98, depth01) * down * uKitOptics.w;
     }
 
     // Linear pointer light falloff (LIGHT in engine.ts)
-    if (uLight.w > 0.001) {
-        float lf = max(1.0 - length(px - uLight.xy) / max(uLight.z, 1.0), 0.0);
-        col = mix(col, float3(1.0), clamp(uLight.w * lf, 0.0, 1.0));
+    col = clamp(applyPointerLight(col, px), float3(0.0), float3(1.0));
+    if (mask >= 0.999) {
+        return half4(col, 1.0);
     }
-
-    col = clamp(col, float3(0.0), float3(1.0));
+    float shA = evalShadow(px);
+    float hairA = 0.0;
+    if (uHairline.x > 0.001) {
+        hairA = faceLine(distDp, 0.85, pxDp)
+              * min(uHairline.x * mix(uHairline.y, 1.0, 1.0 - abs(n.y)) / max(faceLuma(evalSharp(px)), 0.35), 0.9);
+    }
     float underA = clamp(shA + hairA * (1.0 - shA), 0.0, 1.0);
     return half4(col * mask, clamp(mask + underA * (1.0 - mask), 0.0, 1.0));
 }

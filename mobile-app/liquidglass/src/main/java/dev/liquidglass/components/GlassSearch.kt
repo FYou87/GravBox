@@ -23,6 +23,7 @@ import dev.liquidglass.core.SpringState
 import dev.liquidglass.core.dp
 import dev.liquidglass.core.dpPx
 import dev.liquidglass.core.glassHapticClick
+import java.lang.ref.WeakReference
 
 /**
  * `GlassSearch` (Find) — matches `glass-search.tsx`:
@@ -61,6 +62,10 @@ class GlassSearch @JvmOverloads constructor(
     private val drop1 = floatArrayOf(0f, 0f, 0f, 0f)
     private val drop2 = floatArrayOf(0f, 0f, 0f, 0f)
     private val drop3 = floatArrayOf(0f, 0f, 0f, 0f)
+    private val drops = arrayOf(drop1, drop2, drop3)
+    private val dropProgs = FloatArray(3)
+    private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
+    private var backdropResolved = false
 
     // 1 = droplets budded out, 0 = melted inside field
     private val bodySpring = SpringState(1f, 0f)
@@ -111,16 +116,39 @@ class GlassSearch @JvmOverloads constructor(
         editText.setHintTextColor(p.textMuted)
     }
 
+    private fun resolveBackdrop(): GlassBackdropLayout? {
+        val existing = cachedBackdrop?.get()
+        if (existing != null) return existing
+        if (cachedBackdrop != null) {
+            cachedBackdrop = null
+            backdropResolved = false
+        }
+        if (!backdropResolved && isAttachedToWindow) {
+            backdropResolved = true
+            val found = GlassBackdropLayout.findNearest(this)
+            if (found != null) cachedBackdrop = WeakReference(found)
+            return found
+        }
+        return null
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
+        val found = GlassBackdropLayout.findNearest(this)
+        cachedBackdrop = found?.let { WeakReference(it) }
+        backdropResolved = found != null
         applyColors()
         syncEditTextBounds()
     }
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
+        cachedBackdrop = null
+        backdropResolved = false
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
     }
 
@@ -173,6 +201,11 @@ class GlassSearch @JvmOverloads constructor(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -208,7 +241,6 @@ class GlassSearch @JvmOverloads constructor(
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
-            val drops = arrayOf(drop1, drop2, drop3)
             for (i in drops.indices) {
                 val dr = drops[i]
                 if (dr[2] > dp(10f)) {
@@ -223,7 +255,6 @@ class GlassSearch @JvmOverloads constructor(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_UP) {
-            val drops = arrayOf(drop1, drop2, drop3)
             for (i in drops.indices) {
                 val dr = drops[i]
                 if (dr[2] > dp(10f)) {
@@ -286,7 +317,7 @@ class GlassSearch @JvmOverloads constructor(
         drop3[2] = dropR * c.coerceIn(0f, 1f)
         drop3[3] = drop3[2]
 
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        val pair = resolveBackdrop()?.getBackdropPairFor(this)
         renderer.drawMetaball(
             canvas = canvas,
             viewW = width.toFloat(),
@@ -314,11 +345,12 @@ class GlassSearch @JvmOverloads constructor(
         GlassIcons.draw(canvas, GlassIconType.SEARCH, inset + dp(23f), cy, dp(18f), p.textMuted, dp(2f))
 
         // Droplet icons (`iconFrom = 0.65..0.99`, `iconScale = 0.4..1.0` from `glass-search.tsx:184-187`)
-        val drops = arrayOf(drop1, drop2, drop3)
-        val progs = floatArrayOf(p1.coerceIn(0f, 1f), p2.coerceIn(0f, 1f), c.coerceIn(0f, 1f))
+        dropProgs[0] = p1.coerceIn(0f, 1f)
+        dropProgs[1] = p2.coerceIn(0f, 1f)
+        dropProgs[2] = c.coerceIn(0f, 1f)
         for (i in 0..2) {
             val dr = drops[i]
-            val out = progs[i]
+            val out = dropProgs[i]
             val focus = ((out - 0.55f) / 0.44f).coerceIn(0f, 1f)
             if (dr[2] > dp(10f) && focus > 0.02f) {
                 val iconScale = 0.45f + 0.55f * focus

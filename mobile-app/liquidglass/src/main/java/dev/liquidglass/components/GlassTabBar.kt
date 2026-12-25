@@ -29,6 +29,7 @@ import dev.liquidglass.core.dp
 import dev.liquidglass.core.glassHapticTick
 import dev.liquidglass.core.glassSp
 import dev.liquidglass.core.withAlpha
+import java.lang.ref.WeakReference
 import kotlin.math.abs
 
 data class GlassTabItem(val label: String, val icon: GlassIconType)
@@ -96,6 +97,15 @@ class GlassTabBar @JvmOverloads constructor(
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textSize = context.glassSp(10.5f)
     }
+    private val fontMetrics = Paint.FontMetrics()
+    private val accentDarkColor = 0xFF7AC0FF.toInt()
+    private val accentLightColor = 0xFF0055B3.toInt()
+    private val darkBackFallback = 0xFF1D1F24.toInt()
+    private val lightBackFallback = 0xFFECEEF2.toInt()
+    private val barOpticsLiquid = GlassOptics.LIQUID.copy(bevelDp = 14f, refractionDp = 6f, frostAmount = 0.22f)
+    private val barOpticsFrosted = GlassOptics.FROSTED.copy(bevelDp = 14f, refractionDp = 6f, frostAmount = 1.0f)
+    private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
+    private var backdropResolved = false
 
     private var barBmp: Bitmap? = null
     private var barCanvas: Canvas? = null
@@ -135,18 +145,58 @@ class GlassTabBar @JvmOverloads constructor(
         invalidate()
     }
 
+    private fun resolveBackdrop(): GlassBackdropLayout? {
+        val existing = cachedBackdrop?.get()
+        if (existing != null) return existing
+        if (cachedBackdrop != null) {
+            cachedBackdrop = null
+            backdropResolved = false
+        }
+        if (!backdropResolved && isAttachedToWindow) {
+            backdropResolved = true
+            val found = GlassBackdropLayout.findNearest(this)
+            if (found != null) cachedBackdrop = WeakReference(found)
+            return found
+        }
+        return null
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
+        val found = GlassBackdropLayout.findNearest(this)
+        cachedBackdrop = found?.let { WeakReference(it) }
+        backdropResolved = found != null
     }
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
+        cachedBackdrop = null
+        backdropResolved = false
         barBmp = null
         barCanvas = null
         barShader = null
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE && animating && !held) {
+            removeCallbacks(tick)
+            animating = false
+            lastFrameNs = 0L
+            raised = false
+            lowering = false
+            posSpring.snap(selectedIndex.toFloat())
+            liftSpring.snap(0f)
+            clearSpring.snap(0f)
+            pullXSpring.snap(0f)
+            pullYSpring.snap(0f)
+            barGrowSpring.snap(1f)
+        }
     }
 
     private fun scheduleTick() {
@@ -159,6 +209,11 @@ class GlassTabBar @JvmOverloads constructor(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -317,11 +372,7 @@ class GlassTabBar @JvmOverloads constructor(
                 cornerRadius = barH * 0.5f,
                 density = d,
                 surface = barSurface,
-                optics = GlassOptics.forSurface(barSurface).copy(
-                    bevelDp = 14f,
-                    refractionDp = 6f,
-                    frostAmount = if (barSurface == GlassSurface.LIQUID) 0.22f else 1.0f
-                ),
+                optics = if (barSurface == GlassSurface.LIQUID) barOpticsLiquid else barOpticsFrosted,
                 palette = p,
                 shadowOffset = 8f,
                 shadowSoft = 18f,
@@ -343,13 +394,13 @@ class GlassTabBar @JvmOverloads constructor(
         }
 
         // 3. Tab icons & labels (`#0055B3` light / `#7AC0FF` dark per `glass-tab-bar.tsx:482`)
-        val accentCol = if (p.isDark) Color.parseColor("#7AC0FF") else Color.parseColor("#0055B3")
+        val accentCol = if (p.isDark) accentDarkColor else accentLightColor
         val inactiveCol = withAlpha(p.text, if (p.isDark) 0.68f else 0.62f)
         val rowIn = dp(8f) * sx
         val segW = (barW * sx - rowIn * 2f) / items.size.coerceAtLeast(1)
         val rowLeft = barCx - (barW * sx) * 0.5f + rowIn
-        val fm = labelPaint.fontMetrics
-        val textBaseOff = dp(15.5f) - (fm.ascent + fm.descent) * 0.5f
+        labelPaint.getFontMetrics(fontMetrics)
+        val textBaseOff = dp(15.5f) - (fontMetrics.ascent + fontMetrics.descent) * 0.5f
 
         items.forEachIndexed { i, item ->
             val cx = rowLeft + segW * (i + 0.5f)
@@ -412,7 +463,7 @@ class GlassTabBar @JvmOverloads constructor(
         val lensHw = (basePillHw + liftGrowPx * 0.5f) * flexX
         val lensHh = (basePillHh + liftGrowPx * 0.5f) * flexY
 
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this, forceRefresh = false)
+        val pair = resolveBackdrop()?.getBackdropPairFor(this, forceRefresh = false)
 
         // Draw the bar + resting pill + tabs onto screen
         drawBarAndItems(
@@ -483,7 +534,7 @@ class GlassTabBar @JvmOverloads constructor(
                     shadowOffset = 5f * up,
                     shadowSoft = 10f * up,
                     shadowOpacity = (if (p.isDark) 0.18f else 0.10f) * up,
-                    backFallbackColor = if (p.isDark) Color.parseColor("#1D1F24") else Color.parseColor("#ECEEF2")
+                    backFallbackColor = if (p.isDark) darkBackFallback else lightBackFallback
                 ),
                 barShader
             )

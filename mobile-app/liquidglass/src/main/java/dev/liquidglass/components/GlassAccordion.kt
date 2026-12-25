@@ -25,6 +25,7 @@ import dev.liquidglass.core.dp
 import dev.liquidglass.core.glassHapticClick
 import dev.liquidglass.core.glassSp
 import dev.liquidglass.core.withAlpha
+import java.lang.ref.WeakReference
 
 data class GlassAccordionItem(val title: String, val body: String)
 
@@ -57,6 +58,7 @@ class GlassAccordion @JvmOverloads constructor(
     )
         set(value) {
             field = value
+            bodyLayoutCache.clear()
             springs = MutableList(value.size) { SpringState(if (it == expandedIndex) 1f else 0f, 0f) }
             requestLayout()
             invalidate()
@@ -110,9 +112,21 @@ class GlassAccordion @JvmOverloads constructor(
         style = Paint.Style.STROKE
     }
     private val closeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val fontMetrics = Paint.FontMetrics()
+    private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
+    private var backdropResolved = false
+
+    private data class BodyLayoutKey(
+        val text: String,
+        val width: Int,
+        val densityBits: Int,
+        val scaledDensityBits: Int
+    )
+    private val bodyLayoutCache = HashMap<BodyLayoutKey, StaticLayout>()
 
     private var springs = MutableList(items.size) { SpringState(if (it == expandedIndex) 1f else 0f, 0f) }
     private val itemHitRects = mutableListOf<RectF>()
+    private var itemHitCount = 0
     private var animating = false
     private var lastFrameNs = 0L
 
@@ -120,15 +134,49 @@ class GlassAccordion @JvmOverloads constructor(
         invalidate()
     }
 
+    private fun resolveBackdrop(): GlassBackdropLayout? {
+        val existing = cachedBackdrop?.get()
+        if (existing != null) return existing
+        if (cachedBackdrop != null) {
+            cachedBackdrop = null
+            backdropResolved = false
+        }
+        if (!backdropResolved && isAttachedToWindow) {
+            backdropResolved = true
+            val found = GlassBackdropLayout.findNearest(this)
+            if (found != null) cachedBackdrop = WeakReference(found)
+            return found
+        }
+        return null
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
+        val found = GlassBackdropLayout.findNearest(this)
+        cachedBackdrop = found?.let { WeakReference(it) }
+        backdropResolved = found != null
     }
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
+        cachedBackdrop = null
+        backdropResolved = false
+        bodyLayoutCache.clear()
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE && animating) {
+            removeCallbacks(tick)
+            animating = false
+            lastFrameNs = 0L
+            springs.forEachIndexed { i, sp -> sp.snap(if (i == expandedIndex) 1f else 0f) }
+        }
     }
 
     private fun scheduleTick() {
@@ -141,6 +189,11 @@ class GlassAccordion @JvmOverloads constructor(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -161,9 +214,14 @@ class GlassAccordion @JvmOverloads constructor(
     }
 
     private fun bodyLayout(text: String, maxW: Int): StaticLayout {
-        return StaticLayout.Builder.obtain(text, 0, text.length, bodyPaint, maxW.coerceAtLeast(40))
-            .setLineSpacing(dp(3.5f), 1f)
-            .build()
+        val clampedW = maxW.coerceAtLeast(40)
+        val dm = resources.displayMetrics
+        val key = BodyLayoutKey(text, clampedW, dm.density.toBits(), dm.scaledDensity.toBits())
+        return bodyLayoutCache.getOrPut(key) {
+            StaticLayout.Builder.obtain(text, 0, text.length, bodyPaint, clampedW)
+                .setLineSpacing(dp(3.5f), 1f)
+                .build()
+        }
     }
 
     private fun closedPillWidth(title: String): Float {
@@ -194,8 +252,8 @@ class GlassAccordion @JvmOverloads constructor(
         if (event.actionMasked == MotionEvent.ACTION_UP) {
             val x = event.x
             val y = event.y
-            itemHitRects.forEachIndexed { i, rect ->
-                if (rect.contains(x, y)) {
+            for (i in 0 until itemHitCount) {
+                if (itemHitRects[i].contains(x, y)) {
                     expandedIndex = if (expandedIndex == i) -1 else i
                     glassHapticClick()
                     return true
@@ -215,9 +273,17 @@ class GlassAccordion @JvmOverloads constructor(
         val contentW = (fullCardW - dp(44f)).toInt()
         val baseGap = if (variant == GlassAccordionVariant.PILLS) dp(10f) else dp(2f)
         val effectiveSurface = if (surfaceOverride != null) surface else GlassSurface.FROSTED
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        val itemOptics = GlassOptics.forSurface(effectiveSurface).copy(
+            bevelDp = 15f,
+            refractionDp = 6f,
+            frostAmount = if (effectiveSurface == GlassSurface.CLEAR) 0f else 0.92f
+        )
+        val pair = resolveBackdrop()?.getBackdropPairFor(this)
 
-        itemHitRects.clear()
+        while (itemHitRects.size < items.size) {
+            itemHitRects.add(RectF())
+        }
+        itemHitCount = items.size
         var y = dp(6f)
 
         items.forEachIndexed { i, item ->
@@ -256,11 +322,7 @@ class GlassAccordion @JvmOverloads constructor(
                     cornerRadius = cr,
                     density = d,
                     surface = effectiveSurface,
-                    optics = GlassOptics.forSurface(effectiveSurface).copy(
-                        bevelDp = 15f,
-                        refractionDp = 6f,
-                        frostAmount = if (effectiveSurface == GlassSurface.CLEAR) 0f else 0.92f
-                    ),
+                    optics = itemOptics,
                     palette = p,
                     shadowOffset = 4f,
                     shadowSoft = 8f,
@@ -286,8 +348,8 @@ class GlassAccordion @JvmOverloads constructor(
                     GlassIcons.draw(canvas, GlassIconType.PLUS, iconCx, headerCy, dp(13f), fgCol, dp(1.7f))
 
                     titlePaint.color = fgCol
-                    val fm = titlePaint.fontMetrics
-                    canvas.drawText(item.title, left + dp(50f), headerCy - (fm.ascent + fm.descent) * 0.5f, titlePaint)
+                    titlePaint.getFontMetrics(fontMetrics)
+                    canvas.drawText(item.title, left + dp(50f), headerCy - (fontMetrics.ascent + fontMetrics.descent) * 0.5f, titlePaint)
                     canvas.restore()
                 }
 
@@ -300,8 +362,8 @@ class GlassAccordion @JvmOverloads constructor(
 
                     val headerCy = y + dp(28f) + riseY * 0.4f
                     cardTitlePaint.color = withAlpha(p.text, cardAlpha)
-                    val fm = cardTitlePaint.fontMetrics
-                    canvas.drawText(item.title, left + dp(22f), headerCy - (fm.ascent + fm.descent) * 0.5f, cardTitlePaint)
+                    cardTitlePaint.getFontMetrics(fontMetrics)
+                    canvas.drawText(item.title, left + dp(22f), headerCy - (fontMetrics.ascent + fontMetrics.descent) * 0.5f, cardTitlePaint)
 
                     // Circular collapse (`×`) control in top-right corner of open card
                     val closeCx = left + curW - dp(26f)
@@ -318,8 +380,8 @@ class GlassAccordion @JvmOverloads constructor(
                 // `TILES` variant: full-width header + rotating chevron + expanding answer
                 val headerCy = y + pillH * 0.5f
                 titlePaint.color = p.text
-                val fm = titlePaint.fontMetrics
-                canvas.drawText(item.title, left + dp(20f), headerCy - (fm.ascent + fm.descent) * 0.5f, titlePaint)
+                titlePaint.getFontMetrics(fontMetrics)
+                canvas.drawText(item.title, left + dp(20f), headerCy - (fontMetrics.ascent + fontMetrics.descent) * 0.5f, titlePaint)
 
                 canvas.save()
                 canvas.translate(left + curW - dp(24f), headerCy)
@@ -338,7 +400,7 @@ class GlassAccordion @JvmOverloads constructor(
                 }
             }
 
-            itemHitRects.add(RectF(left, y, left + curW, y + curH))
+            itemHitRects[i].set(left, y, left + curW, y + curH)
             val extraGap = if (variant == GlassAccordionVariant.TILES) dp(10f) * openClamped else dp(2f) * openClamped
             y += curH + baseGap + extraGap
         }

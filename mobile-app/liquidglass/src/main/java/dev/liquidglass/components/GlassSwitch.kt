@@ -67,6 +67,12 @@ class GlassSwitch @JvmOverloads constructor(
     private val pillBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rect = RectF()
+    private val pillBottomColor = 0xFFECEEF2.toInt()
+    private val darkBackFallback = 0xFF23252A.toInt()
+    private val lightBackFallback = 0xFFF5F6F9.toInt()
+    private var cachedPillGradient: LinearGradient? = null
+    private var cachedPillTop = Float.NaN
+    private var cachedPillBottom = Float.NaN
     private var sceneBmp: Bitmap? = null
     private var sceneCanvas: Canvas? = null
     private var sceneShader: BitmapShader? = null
@@ -96,11 +102,27 @@ class GlassSwitch @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
         sceneBmp = null
         sceneCanvas = null
         sceneShader = null
+        cachedPillGradient = null
+        cachedPillTop = Float.NaN
+        cachedPillBottom = Float.NaN
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE && animating && !pressed && !dragging) {
+            removeCallbacks(tick)
+            animating = false
+            lastFrameNs = 0L
+            posSpring.snap(if (checked) 1f else 0f)
+            lensSpring.snap(0f)
+        }
     }
 
     fun setCheckedImmediate(value: Boolean) {
@@ -120,6 +142,11 @@ class GlassSwitch @JvmOverloads constructor(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -224,21 +251,9 @@ class GlassSwitch @JvmOverloads constructor(
         val lens = lensSpring.x.coerceIn(-0.10f, 1.18f)
         val pc = lens.coerceIn(0f, 1f)
 
-        if (sceneBmp == null || sceneBmp?.width != width || sceneBmp?.height != height) {
-            val b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            sceneBmp = b
-            sceneCanvas = Canvas(b)
-            sceneShader = BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-        }
-        val sc = sceneCanvas ?: return
-        sceneBmp?.eraseColor(Color.TRANSPARENT)
-
         // Clean capsule track (`Switch.tsx:99-107`: zero inner glyphs!)
         trackPaint.color = blendColor(p.track, activeColor, tc)
         rect.set(trackLeft, cy - trackH * 0.5f, trackLeft + trackW, cy + trackH * 0.5f)
-        sc.drawRoundRect(rect, trackH * 0.5f, trackH * 0.5f, trackPaint)
-
-        sceneBmp?.let { canvas.drawBitmap(it, 0f, 0f, null) }
 
         // Wide pill knob (`KNOB = 81:51` -> `40x25.2dp` at rest, swelling `1.48x` when pressed/crossing)
         val knobPad = dp(2.4f)
@@ -251,6 +266,17 @@ class GlassSwitch @JvmOverloads constructor(
         val knobCx = trackLeft + knobPad + restHw + travel * t
 
         if (pc > 0.01f) {
+            if (sceneBmp == null || sceneBmp?.width != width || sceneBmp?.height != height) {
+                val b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                sceneBmp = b
+                sceneCanvas = Canvas(b)
+                sceneShader = BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            }
+            val sc = sceneCanvas ?: return
+            sceneBmp?.eraseColor(Color.TRANSPARENT)
+            sc.drawRoundRect(rect, trackH * 0.5f, trackH * 0.5f, trackPaint)
+            sceneBmp?.let { canvas.drawBitmap(it, 0f, 0f, null) }
+
             renderer.drawLens(
                 canvas,
                 GlassDrawParams(
@@ -275,10 +301,13 @@ class GlassSwitch @JvmOverloads constructor(
                     shadowOffset = 3.5f * pc,
                     shadowSoft = 7f,
                     shadowOpacity = (if (p.isDark) 0.20f else 0.11f) * pc,
-                    backFallbackColor = if (p.isDark) Color.parseColor("#23252A") else Color.parseColor("#F5F6F9")
+                    backFallbackColor = if (p.isDark) darkBackFallback else lightBackFallback
                 ),
                 sceneShader
             )
+        } else {
+            // Resting fast path: draw track directly onto canvas (zero offscreen bitmap allocation/upload!)
+            canvas.drawRoundRect(rect, trackH * 0.5f, trackH * 0.5f, trackPaint)
         }
 
         // Resting creamy white pill (`frostCenter=#FFFFFF`, `frostEdge=#E9EBEF` in both themes)
@@ -297,14 +326,22 @@ class GlassSwitch @JvmOverloads constructor(
                 shadowPaint
             )
 
-            pillPaint.shader = LinearGradient(
-                rect.left, rect.top, rect.left, rect.bottom,
-                withAlpha(Color.WHITE, a),
-                withAlpha(Color.parseColor("#ECEEF2"), a),
-                Shader.TileMode.CLAMP
-            )
+            val gradBottom = maxOf(rect.bottom, rect.top + 1f)
+            if (cachedPillGradient == null || cachedPillTop != rect.top || cachedPillBottom != gradBottom) {
+                cachedPillTop = rect.top
+                cachedPillBottom = gradBottom
+                cachedPillGradient = LinearGradient(
+                    0f, rect.top, 0f, gradBottom,
+                    Color.WHITE,
+                    pillBottomColor,
+                    Shader.TileMode.CLAMP
+                )
+            }
+            pillPaint.shader = cachedPillGradient
+            pillPaint.alpha = (a * 255f).toInt().coerceIn(0, 255)
             canvas.drawRoundRect(rect, knobHh, knobHh, pillPaint)
             pillPaint.shader = null
+            pillPaint.alpha = 255
 
             pillBorderPaint.strokeWidth = dp(0.8f)
             pillBorderPaint.color = withAlpha(Color.BLACK, 0.08f * a)

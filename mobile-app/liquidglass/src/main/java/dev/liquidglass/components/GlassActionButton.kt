@@ -23,6 +23,7 @@ import dev.liquidglass.core.dp
 import dev.liquidglass.core.glassHapticClick
 import dev.liquidglass.core.glassHapticConfirm
 import dev.liquidglass.core.glassSp
+import java.lang.ref.WeakReference
 
 enum class GlassActionState {
     IDLE,
@@ -90,10 +91,14 @@ class GlassActionButton @JvmOverloads constructor(
         strokeCap = Paint.Cap.ROUND
     }
     private val arcRect = RectF()
+    private val fontMetrics = Paint.FontMetrics()
     private val emptyDrop = floatArrayOf(0f, 0f, 0f, 0f)
     private val arrowDrop = floatArrayOf(0f, 0f, 0f, 0f)
+    private var cachedBackdrop: WeakReference<GlassBackdropLayout>? = null
+    private var backdropResolved = false
 
     private val widthSpringParams = SpringParams(omega = 18f, zeta = 0.88f)
+    private val checkSpringParams = SpringParams(omega = 16f, zeta = 0.95f)
     private val lightRiseParams = SpringParams(omega = 26.18f, zeta = 0.80f)
     private val lightFadeParams = SpringParams(omega = 14.96f, zeta = 1.0f)
 
@@ -132,16 +137,51 @@ class GlassActionButton @JvmOverloads constructor(
         labelWidthSpring.snap(initW)
     }
 
+    private fun resolveBackdrop(): GlassBackdropLayout? {
+        val existing = cachedBackdrop?.get()
+        if (existing != null) return existing
+        if (cachedBackdrop != null) {
+            cachedBackdrop = null
+            backdropResolved = false
+        }
+        if (!backdropResolved && isAttachedToWindow) {
+            backdropResolved = true
+            val found = GlassBackdropLayout.findNearest(this)
+            if (found != null) cachedBackdrop = WeakReference(found)
+            return found
+        }
+        return null
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
+        val found = GlassBackdropLayout.findNearest(this)
+        cachedBackdrop = found?.let { WeakReference(it) }
+        backdropResolved = found != null
+        if (state == GlassActionState.LOADING && isShown) scheduleTick()
     }
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
+        cachedBackdrop = null
+        backdropResolved = false
         actionSeq++
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE && isShown && isAttachedToWindow && state == GlassActionState.LOADING) {
+            scheduleTick()
+        } else if (!isShown && animating && state == GlassActionState.LOADING) {
+            removeCallbacks(tick)
+            animating = false
+            lastFrameNs = 0L
+        }
     }
 
     private fun activeLabel(): String = when (state) {
@@ -213,6 +253,11 @@ class GlassActionButton @JvmOverloads constructor(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -227,7 +272,7 @@ class GlassActionButton @JvmOverloads constructor(
             )
             val m2 = pressSpring.step(pressTarget, GlassSprings.PRESS, dt, rm)
             val m3 = pulseSpring.step(if (pulseHoldSec > 0f) 1f else 0f, GlassSprings.PRESS, dt, rm)
-            val m4 = checkSpring.step(checkTarget, SpringParams(omega = 16f, zeta = 0.95f), dt, rm)
+            val m4 = checkSpring.step(checkTarget, checkSpringParams, dt, rm)
             val m5 = lightSpring.step(
                 lightTarget,
                 if (lightTarget > lightSpring.x) lightRiseParams else lightFadeParams,
@@ -236,7 +281,7 @@ class GlassActionButton @JvmOverloads constructor(
             )
             val m6 = labelWidthSpring.step(labelWidthTarget, widthSpringParams, dt, rm)
 
-            val loading = state == GlassActionState.LOADING
+            val loading = state == GlassActionState.LOADING && isShown
             if (loading) spinDeg = (spinDeg + dt * 420f) % 360f
             if (swapActive) {
                 val elapsed = (now - swapStartNs) / 1e9f
@@ -304,6 +349,7 @@ class GlassActionButton @JvmOverloads constructor(
     }
 
     override fun onDraw(canvas: Canvas) {
+        if (width <= 0 || height <= 0) return
         val d = resources.displayMetrics.density
         val inset = dp(8f)
         val p = GlassConfig.palette
@@ -334,7 +380,7 @@ class GlassActionButton @JvmOverloads constructor(
         arrowDrop[2] = dropRadius
         arrowDrop[3] = dropRadius
 
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        val pair = resolveBackdrop()?.getBackdropPairFor(this)
 
         renderer.drawMetaball(
             canvas = canvas,
@@ -362,8 +408,8 @@ class GlassActionButton @JvmOverloads constructor(
         val label = activeLabel()
         val fg = p.text
         textPaint.color = fg
-        val fm = textPaint.fontMetrics
-        val baseY = cy - (fm.ascent + fm.descent) * 0.5f
+        textPaint.getFontMetrics(fontMetrics)
+        val baseY = cy - (fontMetrics.ascent + fontMetrics.descent) * 0.5f
         val contentScale = 1f + pulseSpring.x * 0.025f
 
         canvas.save()
@@ -374,12 +420,11 @@ class GlassActionButton @JvmOverloads constructor(
             val rgb = fg and 0x00FFFFFF
             val baseA = (fg ushr 24) and 0xFF
             for (i in label.indices) {
-                val ch = label[i].toString()
-                val cw = textPaint.measureText(ch)
+                val cw = textPaint.measureText(label, i, i + 1)
                 val prog = ((elapsed - i * 0.010f) / 0.25f).coerceIn(0f, 1f)
                 val ease = 1f - (1f - prog) * (1f - prog) * (1f - prog)
                 textPaint.color = rgb or (((baseA * ease).toInt()) shl 24)
-                canvas.drawText(ch, x, baseY + (1f - ease) * dp(4f), textPaint)
+                canvas.drawText(label, i, i + 1, x, baseY + (1f - ease) * dp(4f), textPaint)
                 x += cw
             }
         } else {

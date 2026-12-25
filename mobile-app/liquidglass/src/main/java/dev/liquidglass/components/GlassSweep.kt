@@ -87,6 +87,22 @@ private class SweepWaveOverlay(
     private var backShader: BitmapShader? = null
     private val shaderMatrix = Matrix()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val col1 = colors.getOrElse(0) { Color.CYAN }
+    private val col2 = colors.getOrElse(1) { Color.BLUE }
+    private val col3 = colors.getOrElse(2) { Color.MAGENTA }
+    private val col4 = colors.getOrElse(3) { Color.GREEN }
+    private val c1R = Color.red(col1) / 255f
+    private val c1G = Color.green(col1) / 255f
+    private val c1B = Color.blue(col1) / 255f
+    private val c2R = Color.red(col2) / 255f
+    private val c2G = Color.green(col2) / 255f
+    private val c2B = Color.blue(col2) / 255f
+    private val c3R = Color.red(col3) / 255f
+    private val c3G = Color.green(col3) / 255f
+    private val c3B = Color.blue(col3) / 255f
+    private val c4R = Color.red(col4) / 255f
+    private val c4G = Color.green(col4) / 255f
+    private val c4B = Color.blue(col4) / 255f
     private var progress = 0f
     private var swapped = false
     private var running = false
@@ -108,6 +124,7 @@ private class SweepWaveOverlay(
 
     override fun onDetachedFromWindow() {
         running = false
+        removeCallbacks(tick)
         releaseResources()
         super.onDetachedFromWindow()
     }
@@ -122,7 +139,10 @@ private class SweepWaveOverlay(
 
     private val tick = object : Runnable {
         override fun run() {
-            if (!running) return
+            if (!running || !isAttachedToWindow) {
+                running = false
+                return
+            }
             val elapsedMs = (System.nanoTime() - startNs) / 1e6f
             val raw = (elapsedMs / durationMs.toFloat()).coerceIn(0f, 1f)
             progress = raw * raw * (3f - 2f * raw)
@@ -155,19 +175,15 @@ private class SweepWaveOverlay(
         if (shader != null && bg != null && snap != null && canvas.isHardwareAccelerated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             shaderMatrix.setScale(w / snap.width.toFloat(), h / snap.height.toFloat())
             bg.setLocalMatrix(shaderMatrix)
-            val c1 = GlassShaders.colorToRgb(colors.getOrElse(0) { Color.CYAN })
-            val c2 = GlassShaders.colorToRgb(colors.getOrElse(1) { Color.BLUE })
-            val c3 = GlassShaders.colorToRgb(colors.getOrElse(2) { Color.MAGENTA })
-            val c4 = GlassShaders.colorToRgb(colors.getOrElse(3) { Color.GREEN })
             shader.setInputShader("uBack", bg)
             shader.setFloatUniform("uSize", w, h)
             shader.setFloatUniform("uProgress", progress)
             shader.setFloatUniform("uOrigin", w * 0.5f, h * 0.5f)
             shader.setFloatUniform("uDir", direction.code)
-            shader.setFloatUniform("uCol1", c1.first, c1.second, c1.third)
-            shader.setFloatUniform("uCol2", c2.first, c2.second, c2.third)
-            shader.setFloatUniform("uCol3", c3.first, c3.second, c3.third)
-            shader.setFloatUniform("uCol4", c4.first, c4.second, c4.third)
+            shader.setFloatUniform("uCol1", c1R, c1G, c1B)
+            shader.setFloatUniform("uCol2", c2R, c2G, c2B)
+            shader.setFloatUniform("uCol3", c3R, c3G, c3B)
+            shader.setFloatUniform("uCol4", c4R, c4G, c4B)
             shader.setFloatUniform("uBandW", 0.22f)
             paint.shader = shader
             canvas.drawRect(0f, 0f, w, h, paint)

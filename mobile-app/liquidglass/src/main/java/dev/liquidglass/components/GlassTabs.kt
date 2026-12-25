@@ -84,6 +84,10 @@ class GlassTabs @JvmOverloads constructor(
     }
     private val trackRect = RectF()
     private val pillRect = RectF()
+    private val fontMetrics = Paint.FontMetrics()
+    private val darkLiquidPillColor = 0xFF3E4047.toInt()
+    private val darkBackFallback = 0xFF22242A.toInt()
+    private val lightBackFallback = 0xFFF3F4F7.toInt()
     private var sceneBmp: Bitmap? = null
     private var sceneCanvas: Canvas? = null
     private var sceneShader: BitmapShader? = null
@@ -126,11 +130,25 @@ class GlassTabs @JvmOverloads constructor(
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
         removeCallbacks(holdRunnable)
+        removeCallbacks(tick)
         sceneBmp = null
         sceneCanvas = null
         sceneShader = null
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE && animating && !pressed && !dragging) {
+            removeCallbacks(holdRunnable)
+            removeCallbacks(tick)
+            animating = false
+            lastFrameNs = 0L
+            posSpring.snap(selectedIndex.toFloat())
+            liftSpring.snap(0f)
+        }
     }
 
     fun select(index: Int, notify: Boolean = true) {
@@ -154,6 +172,11 @@ class GlassTabs @JvmOverloads constructor(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -248,6 +271,73 @@ class GlassTabs @JvmOverloads constructor(
         )
     }
 
+    private fun drawTabsScene(
+        target: Canvas,
+        padX: Float,
+        trackTop: Float,
+        trackBottom: Float,
+        trackH: Float,
+        segW: Float,
+        lensCx: Float,
+        lensCy: Float,
+        baseHw: Float,
+        baseHh: Float,
+        lensHw: Float,
+        lensHh: Float,
+        stretchX: Float,
+        stretchY: Float,
+        pc: Float,
+        isLiquid: Boolean
+    ) {
+        val p = GlassConfig.palette
+
+        // 1. Track fill + subtle hairline border
+        trackRect.set(padX, trackTop, width - padX, trackBottom)
+        trackPaint.color = if (isLiquid) {
+            if (p.isDark) withAlpha(Color.WHITE, 0.08f) else withAlpha(Color.BLACK, 0.055f)
+        } else {
+            if (p.isDark) Color.argb(175, 36, 38, 43) else Color.argb(185, 244, 245, 248)
+        }
+        target.drawRoundRect(trackRect, trackH * 0.5f, trackH * 0.5f, trackPaint)
+        borderPaint.strokeWidth = dp(0.85f)
+        borderPaint.color = withAlpha(if (p.isDark) Color.WHITE else Color.BLACK, if (p.isDark) 0.13f else 0.08f)
+        target.drawRoundRect(trackRect, trackH * 0.5f, trackH * 0.5f, borderPaint)
+
+        // 2. Resting highlight pill (`data-glass-highlight`) fades out as clear lens opens (`1 - pc`)
+        val pillAlpha = (1f - pc).coerceIn(0f, 1f)
+        if (pillAlpha > 0.01f) {
+            pillRect.set(lensCx - baseHw, lensCy - baseHh, lensCx + baseHw, lensCy + baseHh)
+            if (isLiquid) {
+                pillPaint.color = withAlpha(if (p.isDark) darkLiquidPillColor else Color.WHITE, pillAlpha)
+            } else {
+                pillPaint.color = withAlpha(Color.BLACK, (if (p.isDark) 0.34f else 0.075f) * pillAlpha)
+            }
+            target.drawRoundRect(pillRect, baseHh, baseHh, pillPaint)
+        }
+
+        // 3. Labels: muted outside the lens, sharp selected color inside lens bounds!
+        textPaint.getFontMetrics(fontMetrics)
+        val baseY = lensCy - (fontMetrics.ascent + fontMetrics.descent) * 0.5f
+        textPaint.color = p.textMuted
+        for (i in options.indices) {
+            val cx = padX + segW * (i + 0.5f)
+            target.drawText(options[i], cx, baseY, textPaint)
+        }
+        target.save()
+        target.clipRect(
+            lensCx - lensHw * stretchX,
+            lensCy - lensHh * stretchY,
+            lensCx + lensHw * stretchX,
+            lensCy + lensHh * stretchY
+        )
+        textPaint.color = p.text
+        for (i in options.indices) {
+            val cx = padX + segW * (i + 0.5f)
+            target.drawText(options[i], cx, baseY, textPaint)
+        }
+        target.restore()
+    }
+
     override fun onDraw(canvas: Canvas) {
         if (width <= 0 || height <= 0) return
         val p = GlassConfig.palette
@@ -278,6 +368,29 @@ class GlassTabs @JvmOverloads constructor(
         val lensHw = baseHw * swellW
         val lensHh = baseHh * swellH
 
+        if (pc <= 0.015f) {
+            // Resting fast path: draw track + resting pill + labels directly onto canvas (zero offscreen bitmap!)
+            drawTabsScene(
+                target = canvas,
+                padX = padX,
+                trackTop = trackTop,
+                trackBottom = trackBottom,
+                trackH = trackH,
+                segW = segW,
+                lensCx = lensCx,
+                lensCy = lensCy,
+                baseHw = baseHw,
+                baseHh = baseHh,
+                lensHw = lensHw,
+                lensHh = lensHh,
+                stretchX = stretchX,
+                stretchY = stretchY,
+                pc = pc,
+                isLiquid = isLiquid
+            )
+            return
+        }
+
         if (sceneBmp == null || sceneBmp?.width != width || sceneBmp?.height != height) {
             val b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             sceneBmp = b
@@ -287,91 +400,62 @@ class GlassTabs @JvmOverloads constructor(
         val sc = sceneCanvas ?: return
         sceneBmp?.eraseColor(Color.TRANSPARENT)
 
-        // 1. Track fill + subtle hairline border
-        trackRect.set(padX, trackTop, width - padX, trackBottom)
-        trackPaint.color = if (isLiquid) {
-            if (p.isDark) withAlpha(Color.WHITE, 0.08f) else withAlpha(Color.BLACK, 0.055f)
-        } else {
-            if (p.isDark) Color.argb(175, 36, 38, 43) else Color.argb(185, 244, 245, 248)
-        }
-        sc.drawRoundRect(trackRect, trackH * 0.5f, trackH * 0.5f, trackPaint)
-        borderPaint.strokeWidth = dp(0.85f)
-        borderPaint.color = withAlpha(if (p.isDark) Color.WHITE else Color.BLACK, if (p.isDark) 0.13f else 0.08f)
-        sc.drawRoundRect(trackRect, trackH * 0.5f, trackH * 0.5f, borderPaint)
-
-        // 2. Resting highlight pill (`data-glass-highlight`) fades out as clear lens opens (`1 - pc`)
-        val pillAlpha = (1f - pc).coerceIn(0f, 1f)
-        if (pillAlpha > 0.01f) {
-            pillRect.set(lensCx - baseHw, lensCy - baseHh, lensCx + baseHw, lensCy + baseHh)
-            if (isLiquid) {
-                pillPaint.color = withAlpha(if (p.isDark) Color.parseColor("#3E4047") else Color.WHITE, pillAlpha)
-            } else {
-                pillPaint.color = withAlpha(Color.BLACK, (if (p.isDark) 0.34f else 0.075f) * pillAlpha)
-            }
-            sc.drawRoundRect(pillRect, baseHh, baseHh, pillPaint)
-        }
-
-        // 3. Labels painted into `sceneCanvas`: muted outside the lens, sharp selected color inside lens bounds!
-        val fm = textPaint.fontMetrics
-        val baseY = lensCy - (fm.ascent + fm.descent) * 0.5f
-        textPaint.color = p.textMuted
-        options.forEachIndexed { i, label ->
-            val cx = padX + segW * (i + 0.5f)
-            sc.drawText(label, cx, baseY, textPaint)
-        }
-        sc.save()
-        sc.clipRect(
-            lensCx - lensHw * stretchX,
-            lensCy - lensHh * stretchY,
-            lensCx + lensHw * stretchX,
-            lensCy + lensHh * stretchY
+        drawTabsScene(
+            target = sc,
+            padX = padX,
+            trackTop = trackTop,
+            trackBottom = trackBottom,
+            trackH = trackH,
+            segW = segW,
+            lensCx = lensCx,
+            lensCy = lensCy,
+            baseHw = baseHw,
+            baseHh = baseHh,
+            lensHw = lensHw,
+            lensHh = lensHh,
+            stretchX = stretchX,
+            stretchY = stretchY,
+            pc = pc,
+            isLiquid = isLiquid
         )
-        textPaint.color = p.text
-        options.forEachIndexed { i, label ->
-            val cx = padX + segW * (i + 0.5f)
-            sc.drawText(label, cx, baseY, textPaint)
-        }
-        sc.restore()
 
         // Draw track + resting pill + labels to screen
         sceneBmp?.let { canvas.drawBitmap(it, 0f, 0f, null) }
 
         // 4. When lifted/traveling, render the overhanging magnifying refractive lens (no unrefracted overlay text!)
-        if (pc > 0.015f) {
-            val optics = GlassOptics.LENS_CAPSULE.copy(
-                bevelDp = 12f + 10f * pc,
-                refractionDp = (4f + 18f * pc) * pc,
-                magnification = 0.12f * pc,
-                dispersion = 0.24f * pc,
-                frostAmount = 0f,
-                blurPx = 0f,
-                rimIntensity = 0.85f * pc
-            )
-            renderer.drawLens(
-                canvas,
-                GlassDrawParams(
-                    viewWidth = width.toFloat(),
-                    viewHeight = height.toFloat(),
-                    centerX = lensCx,
-                    centerY = lensCy,
-                    halfW = lensHw,
-                    halfH = lensHh,
-                    stretchX = stretchX,
-                    stretchY = stretchY,
-                    cornerRadius = lensHh,
-                    density = d,
-                    surface = GlassSurface.CLEAR,
-                    optics = optics,
-                    palette = p,
-                    pointerStrength = pc * 0.10f,
-                    pointerRadius = lensHw * 1.4f,
-                    shadowOffset = 4f * pc,
-                    shadowSoft = 8f * pc,
-                    shadowOpacity = (if (p.isDark) 0.16f else 0.08f) * pc,
-                    backFallbackColor = if (p.isDark) Color.parseColor("#22242A") else Color.parseColor("#F3F4F7")
-                ),
-                sceneShader
-            )
-        }
+        val optics = GlassOptics.LENS_CAPSULE.copy(
+            bevelDp = 12f + 10f * pc,
+            refractionDp = (4f + 18f * pc) * pc,
+            magnification = 0.12f * pc,
+            dispersion = 0.24f * pc,
+            frostAmount = 0f,
+            blurPx = 0f,
+            rimIntensity = 0.85f * pc
+        )
+        renderer.drawLens(
+            canvas,
+            GlassDrawParams(
+                viewWidth = width.toFloat(),
+                viewHeight = height.toFloat(),
+                centerX = lensCx,
+                centerY = lensCy,
+                halfW = lensHw,
+                halfH = lensHh,
+                stretchX = stretchX,
+                stretchY = stretchY,
+                cornerRadius = lensHh,
+                density = d,
+                surface = GlassSurface.CLEAR,
+                optics = optics,
+                palette = p,
+                pointerStrength = pc * 0.10f,
+                pointerRadius = lensHw * 1.4f,
+                shadowOffset = 4f * pc,
+                shadowSoft = 8f * pc,
+                shadowOpacity = (if (p.isDark) 0.16f else 0.08f) * pc,
+                backFallbackColor = if (p.isDark) darkBackFallback else lightBackFallback
+            ),
+            sceneShader
+        )
     }
 }

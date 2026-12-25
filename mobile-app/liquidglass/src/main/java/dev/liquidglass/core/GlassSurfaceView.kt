@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.widget.FrameLayout
+import java.lang.ref.WeakReference
 import kotlin.math.hypot
 
 /**
@@ -99,10 +100,14 @@ open class GlassSurfaceView @JvmOverloads constructor(
     private var lastFrameNs = 0L
     private var animating = false
 
+    private var cachedBackdropRef: WeakReference<GlassBackdropLayout>? = null
+    private var cachedDrawParams: GlassDrawParams? = null
+
     private val themeListener: () -> Unit = {
         if (explicitSurface == null) {
             optics = GlassOptics.forSurface(glassSurface)
         }
+        cachedDrawParams = null
         invalidate()
     }
 
@@ -112,17 +117,30 @@ open class GlassSurfaceView @JvmOverloads constructor(
         clipToPadding = false
     }
 
+    private fun resolveBackdrop(): GlassBackdropLayout? {
+        val cached = cachedBackdropRef?.get()
+        if (cached != null && cached.isAttachedToWindow) return cached
+        val found = GlassBackdropLayout.findNearest(this)
+        cachedBackdropRef = if (found != null) WeakReference(found) else null
+        return found
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
+        cachedBackdropRef = GlassBackdropLayout.findNearest(this)?.let { WeakReference(it) }
         if (explicitSurface == null) {
             optics = GlassOptics.forSurface(glassSurface)
         }
     }
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(frameTick)
         GlassConfig.removeThemeListener(themeListener)
+        cachedBackdropRef = null
+        cachedDrawParams = null
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
     }
 
@@ -205,14 +223,27 @@ open class GlassSurfaceView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
         val d = resources.displayMetrics.density
-        val pad = dp(shadowInsetDp)
+        val pad = shadowInsetDp * d
         val halfW = (w * 0.5f - pad).coerceAtLeast(1f)
         val halfH = (h * 0.5f - pad).coerceAtLeast(1f)
         val scale = 1f + pressSpring.x * 0.045f
-        val lightLen = hypot(pointerX.toDouble(), pointerY.toDouble()).toFloat()
-        val ldX = if (lightSpring.x > 0.01f && lightLen > 4f) pointerX / lightLen else 0.55f
-        val ldY = if (lightSpring.x > 0.01f && lightLen > 4f) pointerY / lightLen else -0.83f
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this, forceRefresh = liveBackdrop)
+        val lightActive = lightSpring.x > 0.01f
+        val ldX: Float
+        val ldY: Float
+        if (lightActive) {
+            val lightLen = hypot(pointerX.toDouble(), pointerY.toDouble()).toFloat()
+            if (lightLen > 4f) {
+                ldX = pointerX / lightLen
+                ldY = pointerY / lightLen
+            } else {
+                ldX = 0.55f
+                ldY = -0.83f
+            }
+        } else {
+            ldX = 0.55f
+            ldY = -0.83f
+        }
+        val pair = resolveBackdrop()?.getBackdropPairFor(this, forceRefresh = liveBackdrop)
         val maxSide = maxOf(halfW, halfH) * 2f
         val radiusPx = (maxSide * GlassLightSpec.SIZE_RATIO).coerceIn(GlassLightSpec.SIZE_MIN_DP * d, GlassLightSpec.SIZE_MAX_DP * d)
         val p = GlassConfig.palette
@@ -224,8 +255,44 @@ open class GlassSurfaceView @JvmOverloads constructor(
             shadowOpacity
         }
 
-        renderer.drawLens(
-            canvas,
+        val surfaceNow = glassSurface
+        val materialNow = glassMaterial
+        val tintColorNow = glassTintColor
+        val tintMixNow = glassTintMix
+        val opticsNow = optics
+        val cornerRadiusPx = cornerRadiusDp * d
+        val lightMixNow = if (lightActive) 0.72f else 0.0f
+        val pointerStrengthNow = lightSpring.x.coerceIn(0f, 1f)
+
+        val cached = cachedDrawParams
+        val params = if (cached != null &&
+            cached.viewWidth == w &&
+            cached.viewHeight == h &&
+            cached.halfW == halfW &&
+            cached.halfH == halfH &&
+            cached.stretchX == scale &&
+            cached.cornerRadius == cornerRadiusPx &&
+            cached.density == d &&
+            cached.surface == surfaceNow &&
+            cached.material == materialNow &&
+            cached.tintColor == tintColorNow &&
+            cached.tintMix == tintMixNow &&
+            cached.optics === opticsNow &&
+            cached.palette === p &&
+            cached.lightDirX == ldX &&
+            cached.lightDirY == ldY &&
+            cached.lightMix == lightMixNow &&
+            cached.pointerX == pressOriginX &&
+            cached.pointerY == pressOriginY &&
+            cached.pointerRadius == radiusPx &&
+            cached.pointerStrength == pointerStrengthNow &&
+            cached.shadowOffset == shadowOffsetDp &&
+            cached.shadowSoft == shadowSoftDp &&
+            cached.shadowOpacity == effectiveShadowOp &&
+            cached.squircle == squircleCorners
+        ) {
+            cached
+        } else {
             GlassDrawParams(
                 viewWidth = w,
                 viewHeight = h,
@@ -235,33 +302,34 @@ open class GlassSurfaceView @JvmOverloads constructor(
                 halfH = halfH,
                 stretchX = scale,
                 stretchY = scale,
-                cornerRadius = cornerRadiusDp * d,
+                cornerRadius = cornerRadiusPx,
                 density = d,
-                surface = glassSurface,
-                material = glassMaterial,
-                tintColor = glassTintColor,
-                tintMix = glassTintMix,
-                optics = optics,
+                surface = surfaceNow,
+                material = materialNow,
+                tintColor = tintColorNow,
+                tintMix = tintMixNow,
+                optics = opticsNow,
                 palette = p,
                 lightDirX = ldX,
                 lightDirY = ldY,
-                lightMix = if (lightSpring.x > 0.01f) 0.72f else 0.0f,
+                lightMix = lightMixNow,
                 pointerX = pressOriginX,
                 pointerY = pressOriginY,
                 pointerRadius = radiusPx,
-                pointerStrength = lightSpring.x.coerceIn(0f, 1f),
+                pointerStrength = pointerStrengthNow,
                 shadowOffset = shadowOffsetDp,
                 shadowSoft = shadowSoftDp,
                 shadowOpacity = effectiveShadowOp,
                 squircle = squircleCorners
-            ),
-            pair
-        )
+            ).also { cachedDrawParams = it }
+        }
+
+        renderer.drawLens(canvas, params, pair)
     }
 
     /** Ensure glass background updates cleanly if parent scrolls (`liveBackdrop = true`). */
     fun refreshBackdrop() {
-        GlassBackdropLayout.findNearest(this)?.markBackdropDirty()
+        resolveBackdrop()?.markBackdropDirty()
         invalidate()
     }
 

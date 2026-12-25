@@ -21,8 +21,6 @@ import dev.liquidglass.core.dp
 import dev.liquidglass.core.glassHapticTick
 import dev.liquidglass.core.glassSp
 import dev.liquidglass.core.withAlpha
-import java.util.Calendar
-import java.util.GregorianCalendar
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.asin
@@ -78,6 +76,9 @@ class GlassDateReel @JvmOverloads constructor(
     }
     private val bandRect = RectF()
     private val bandPath = Path()
+    private val fontMetrics = Paint.FontMetrics()
+    private var cachedBandW = -1
+    private var cachedBandH = -1
 
     // Exact `DATE_REEL` constants from `glass-date-reel.tsx:74-88`
     private val rowAngleRad = (20.0 * PI / 180.0).toFloat()
@@ -110,9 +111,11 @@ class GlassDateReel @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
         velocityTracker?.recycle()
         velocityTracker = null
         animating = false
+        lastFrameNs = 0L
         super.onDetachedFromWindow()
     }
 
@@ -138,8 +141,12 @@ class GlassDateReel @JvmOverloads constructor(
         if (maxDefined != 31) return maxDefined
         val y = currentYearInt()
         val m = currentMonth1Based()
-        val cal = GregorianCalendar(y, (m - 1).coerceIn(0, 11), 1)
-        return cal.getActualMaximum(Calendar.DAY_OF_MONTH).coerceAtMost(maxDefined)
+        val dim = when (m) {
+            2 -> if ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)) 29 else 28
+            4, 6, 9, 11 -> 30
+            else -> 31
+        }
+        return dim.coerceAtMost(maxDefined)
     }
 
     private fun columnCount(col: Int): Int = when (col) {
@@ -187,6 +194,11 @@ class GlassDateReel @JvmOverloads constructor(
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!animating || !isAttachedToWindow) {
+                animating = false
+                lastFrameNs = 0L
+                return
+            }
             val now = System.nanoTime()
             val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
             lastFrameNs = now
@@ -316,14 +328,15 @@ class GlassDateReel @JvmOverloads constructor(
         val eyeD = depthRadii * drumR
         val colW = width / 3f
         val cy = height * 0.5f
-        val fm = textPaint.fontMetrics
-        val baselineOff = -(fm.ascent + fm.descent) * 0.5f
+        textPaint.getFontMetrics(fontMetrics)
+        val baselineOff = -(fontMetrics.ascent + fontMetrics.descent) * 0.5f
+        val span = if (inLensBand) 2 else sideRows
 
         for (c in 0..2) {
             val colCx = colW * (c + 0.5f)
             val pos = springs[c].x
             val base = pos.roundToInt()
-            for (k in -sideRows..sideRows) {
+            for (k in -span..span) {
                 val idx = base + k
                 val label = labelAt(c, idx)
                 if (label.isEmpty()) continue
@@ -353,13 +366,17 @@ class GlassDateReel @JvmOverloads constructor(
     override fun onDraw(canvas: Canvas) {
         if (width <= 0 || height <= 0) return
         val p = GlassConfig.palette
-        val rowH = dp(36f)
-        val cy = height * 0.5f
-        val bandInset = dp(6f)
-        val bandR = dp(12f)
-        bandRect.set(bandInset, cy - rowH * 0.5f, width - bandInset, cy + rowH * 0.5f)
-        bandPath.reset()
-        bandPath.addRoundRect(bandRect, bandR, bandR, Path.Direction.CW)
+        if (cachedBandW != width || cachedBandH != height) {
+            cachedBandW = width
+            cachedBandH = height
+            val rowH = dp(36f)
+            val cy = height * 0.5f
+            val bandInset = dp(6f)
+            val bandR = dp(12f)
+            bandRect.set(bandInset, cy - rowH * 0.5f, width - bandInset, cy + rowH * 0.5f)
+            bandPath.reset()
+            bandPath.addRoundRect(bandRect, bandR, bandR, Path.Direction.CW)
+        }
 
         // 1. Quiet flat selection band across all 3 reels (`bg-black/[0.05]` / `dark:bg-white/[0.10]`)
         bandPaint.color = if (p.isDark) withAlpha(Color.WHITE, 0.10f) else withAlpha(Color.BLACK, 0.055f)
