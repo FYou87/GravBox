@@ -6,62 +6,62 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
 /**
- * Authentic Apple iOS 26 Liquid Glass Palette (aligned with Kyant0/AndroidLiquidGlass).
+ * Refined Apple Pearl-Aurora Liquid Glass Palette.
  *
- * Translucent luminous crystal panels & controls over a sculptural iridescent silk backdrop:
- * vivid sapphire/aqua/violet/coral light glows through real GPU-refracted glass while
- * dark slate-ink typography stays razor-sharp.
+ * Serene, light-key translucent crystal glass over soft pearl-sky/mint/lavender silk curves:
+ * unmistakable optical refraction with calm, eye-friendly contrast across all states.
  */
 object GravBoxColors {
-    // Fallback canvas tones (wallpaper covers full viewport)
-    val CanvasTop = Color(0xFFE3F5FA)
-    val Canvas = Color(0xFFD6EEF8)
-    val CanvasBottom = Color(0xFFE9E7FA)
+    // Serene luminous pearl-sky fallback tones
+    val CanvasTop = Color(0xFFF0F6FB)
+    val Canvas = Color(0xFFE9F2FA)
+    val CanvasBottom = Color(0xFFF3EFF8)
 
-    // True translucent Liquid Glass veils (lets the colorful silk backdrop glow & refract through!)
-    val Panel = Color(0x73FFFFFF)           // ~45% luminous frosted crystal veil over pre-blurred silk
+    // Translucent Liquid Glass veils
+    val Panel = Color(0x78FFFFFF)           // ~47% crisp luminous frosted glass over pre-blurred silk
     val PanelBorder = Color(0xCCFFFFFF)
-    val Hairline = Color(0x1C0F172A)
+    val Hairline = Color(0x160F172A)
 
-    val GlassClearVeil = Color(0x47FFFFFF)  // ~28% water-clear crystal buttons & tabs
-    val GlassDockVeil = Color(0x4CFFFFFF)   // ~30% crystal floating dock (shows colors & cards clearly!)
-    val GlassOrbVeil = Color(0x2EFFFFFF)    // ~18% ultra-clear spherical magnifying orb
+    val GlassClearVeil = Color(0x52FFFFFF)  // ~32% crystal clear capsules & header pills
+    val GlassDockVeil = Color(0x52FFFFFF)   // ~32% floating dock glass (clear refraction, zero mud)
+    val GlassOrbVeil = Color(0xA8FFFFFF)    // ~66% milky crystal orb so stop icon never clashes with backdrop!
 
-    // Translucent tinted glass CTAs (light & wallpaper refract right through the colored glass!)
-    val Primary = Color(0xFF007AFF)
-    val PrimaryGlass = Color(0xB8007AFF)    // ~72% luminous liquid sapphire glass
+    // Translucent tinted glass CTAs & calm semantic accents
+    val Primary = Color(0xFF0A7AFF)
+    val PrimaryGlass = Color(0xB80A7AFF)    // ~72% luminous liquid sapphire glass
     val PrimaryPressed = Color(0xFF005EC4)
-    val PrimaryTint = Color(0x20007AFF)
+    val PrimaryTint = Color(0x1F0A7AFF)
 
     val Success = Color(0xFF16A34A)
-    val SuccessGlass = Color(0xB816A34A)    // ~72% luminous liquid emerald glass
-    val SuccessTint = Color(0x2016A34A)
+    val SuccessGlass = Color(0xB816A34A)
+    val SuccessTint = Color(0x1F16A34A)
 
-    val Danger = Color(0xFFE11D48)
-    val DangerGlass = Color(0xBCE11D48)     // ~74% luminous liquid ruby glass
-    val DangerTint = Color(0x1FE11D48)
-    val DangerSoft = Color(0x78FFE4E8)
+    // Calm refined coral-vermilion (replaces harsh neon magenta-crimson on emergency stop!)
+    val Danger = Color(0xFFD94A4A)
+    val DangerGlass = Color(0xBCD94A4A)
+    val DangerTint = Color(0x18D94A4A)
+    val DangerSoft = Color(0x84FFF3F2)
 
     val Warning = Color(0xFFD97706)
-    val WarningTint = Color(0x22D97706)
+    val WarningTint = Color(0x20D97706)
     val Neutral = Color(0xFF64748B)
 
-    // Translucent recessed surfaces over glass cards
-    val Track = Color(0x240F172A)
-    val InputFill = Color(0x88FFFFFF)       // crisp bright frosty glass input box
-    val InputBorder = Color(0xB8FFFFFF)
-    val SwitchOff = Color(0x2E0F172A)
+    // Translucent recessed surfaces over glass panels
+    val Track = Color(0x1F0F172A)
+    val InputFill = Color(0x8CFFFFFF)
+    val InputBorder = Color(0xC0FFFFFF)
+    val SwitchOff = Color(0x2A0F172A)
 
-    // Crisp deep ink typography over luminous glass
+    // Crisp slate-obsidian typography
     val TextPrimary = Color(0xFF0F172A)
     val TextSecondary = Color(0xFF334155)
     val TextTertiary = Color(0xFF64748B)
 
     // Luminous glass optics & soft shadows
     val RimLight = Color(0xFFFFFFFF)
-    val RimShade = Color(0x330F172A)
-    val GlassAmbient = Color(0x180F172A)
-    val GlassSpot = Color(0x220F172A)
+    val RimShade = Color(0x2E0F172A)
+    val GlassAmbient = Color(0x160F172A)
+    val GlassSpot = Color(0x200F172A)
 
     // Smoked glass terminal inset
     val Terminal = Color(0xDE0F172A)

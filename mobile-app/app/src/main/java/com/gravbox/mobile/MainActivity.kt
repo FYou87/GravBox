@@ -88,10 +88,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -308,82 +312,88 @@ private fun GravBoxMainScreen() {
         LocalScrollHub provides scrollHub,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // Layer 0 (Sibling!): Pre-bake sharp & pre-blurred silk wallpaper ONCE outside contentBackdrop!
+            // Layer 0: Pre-bake serene Pearl-Aurora silk backdrop ONCE (sharp + pre-blurred 22dp)
             PreBakedLiquidSilkWallpaper(
                 sharpBackdrop = sharpBackdrop,
                 frostedBackdrop = frostedBackdrop,
             )
 
-            // Layer 1 (Sibling!): Scene recorded into contentBackdrop (single outer liquidBackdropSource!)
-            // Blits the pre-baked silk layer behind the scrolling translucent glass panels so the
-            // floating bottom GlassTabBar refracts BOTH the vivid silk AND scrolled cards seamlessly!
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .liquidBackdropSource(contentBackdrop, observeScroll = true)
-                    .drawBehind {
-                        if (sharpBackdrop.recordedSize.width > 0) {
-                            drawLayer(sharpBackdrop.graphicsLayer)
-                        }
-                    },
+                    .statusBarsPadding(),
             ) {
-                Column(
+                // Static top header OUTSIDE contentBackdrop -> breathing dot NEVER re-records contentBackdrop!
+                Row(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .statusBarsPadding(),
+                        .fillMaxWidth()
+                        .padding(horizontal = ScreenHPad, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    // Clean airy top header sitting strictly above content (zero card overlap!)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = ScreenHPad, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "GravBox",
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = GravBoxColors.TextPrimary,
-                            maxLines = 1,
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            GlassStatusCapsule(
-                                label = statusLabel,
-                                color = statusColor,
-                                breathing = statusBreathing,
-                            )
-                            LanguageGlassPill(
-                                zh = tr.zh,
-                                onToggle = {
-                                    setLanguage(if (tr.zh) NodeConfig.LANG_EN else NodeConfig.LANG_ZH)
-                                },
-                            )
-                        }
-                    }
-
-                    // Top 2-mode real Liquid Glass segmented switcher
-                    GlassTabs(
-                        items = listOf(tr.bigTabPeripheral, tr.bigTabPhoneServer),
-                        icons = listOf(Icons.Rounded.PhoneAndroid, Icons.Rounded.Dns),
-                        dotColors = listOf(peripheralDotColor, serverDotColor),
-                        selectedIndex = selectedMode.ordinal,
-                        onSelect = { selectedModeIndex = it },
-                        modifier = Modifier.padding(horizontal = ScreenHPad),
+                    Text(
+                        text = "GravBox",
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = GravBoxColors.TextPrimary,
+                        maxLines = 1,
                     )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    // Scrollable translucent glass panels (each samples pre-blurred frostedBackdrop -> 120fps!)
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .imePadding(),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        GlassStatusCapsule(
+                            label = statusLabel,
+                            color = statusColor,
+                            breathing = statusBreathing,
+                        )
+                        LanguageGlassPill(
+                            zh = tr.zh,
+                            onToggle = {
+                                setLanguage(if (tr.zh) NodeConfig.LANG_EN else NodeConfig.LANG_ZH)
+                            },
+                        )
+                    }
+                }
+
+                // Static top 2-mode crystal switcher (observeScroll = false -> 0ms redraw during scroll!)
+                GlassTabs(
+                    items = listOf(tr.bigTabPeripheral, tr.bigTabPhoneServer),
+                    icons = listOf(Icons.Rounded.PhoneAndroid, Icons.Rounded.Dns),
+                    dotColors = listOf(peripheralDotColor, serverDotColor),
+                    selectedIndex = selectedMode.ordinal,
+                    onSelect = { selectedModeIndex = it },
+                    modifier = Modifier.padding(horizontal = ScreenHPad),
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // ONLY the scrollable viewport records into contentBackdrop for the floating bottom GlassTabBar!
+                var viewportCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .imePadding()
+                        .onGloballyPositioned { coords ->
+                            if (coords.isAttached) viewportCoords = coords
+                        }
+                        .liquidBackdropSource(contentBackdrop, observeScroll = true)
+                        .drawBehind {
+                            if (sharpBackdrop.recordedSize.width > 0) {
+                                val srcCoords = sharpBackdrop.coordinates
+                                val myCoords = viewportCoords
+                                val offsetY = if (srcCoords != null && srcCoords.isAttached && myCoords != null && myCoords.isAttached) {
+                                    runCatching { srcCoords.localPositionOf(myCoords, Offset.Zero).y }.getOrDefault(0f)
+                                } else {
+                                    0f
+                                }
+                                translate(top = -offsetY) {
+                                    drawLayer(sharpBackdrop.graphicsLayer)
+                                }
+                            }
+                        },
+                ) {
                         AnimatedContent(
                             targetState = selectedMode,
                             transitionSpec = {
@@ -481,7 +491,6 @@ private fun GravBoxMainScreen() {
                             }
                         }
                     }
-                }
             }
 
             // Hero floating water-clear iOS 26 AGSL Liquid Glass bottom dock
@@ -535,7 +544,7 @@ private fun LanguageGlassPill(
         modifier = modifier
             .height(GlassSize.Sm.height)
             .liquidPress(interaction)
-            .crystalControl(CapsuleShape, tint = null, elevation = 3.dp)
+            .crystalControl(CapsuleShape, tint = null, elevation = 4.dp, observeScroll = false)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -550,18 +559,18 @@ private fun LanguageGlassPill(
             text = "中",
             fontSize = 12.sp,
             fontWeight = if (zh) FontWeight.Bold else FontWeight.Medium,
-            color = if (zh) GravBoxColors.TextPrimary else GravBoxColors.TextTertiary,
+            color = if (zh) GravBoxColors.TextPrimary else GravBoxColors.TextSecondary,
         )
         Text(
             text = "/",
             fontSize = 11.sp,
-            color = GravBoxColors.TextTertiary,
+            color = GravBoxColors.TextSecondary,
         )
         Text(
             text = "EN",
             fontSize = 12.sp,
             fontWeight = if (!zh) FontWeight.Bold else FontWeight.Medium,
-            color = if (!zh) GravBoxColors.TextPrimary else GravBoxColors.TextTertiary,
+            color = if (!zh) GravBoxColors.TextPrimary else GravBoxColors.TextSecondary,
         )
     }
 }

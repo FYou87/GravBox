@@ -25,6 +25,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RenderEffect as ComposeRenderEffect
 import androidx.compose.ui.graphics.Shape
@@ -49,22 +50,18 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 // ---------------------------------------------------------------------------------------------
-// Pre-Blurred 120FPS Android 13+ AGSL Liquid Glass Engine
+// Zero-Allocation 120FPS Android 13+ AGSL Liquid Glass Engine
 //
-// Performance breakthrough:
-// 1. The sculptural iOS-26-style Liquid Silk Wallpaper is painted ONCE into `sharpBackdrop`
-//    and blurred ONCE (22dp hardware blur) into `frostedBackdrop` when screen size changes.
-//    -> 0.0ms wallpaper redraw & 0.0ms card blur cost during scrolling!
-// 2. Every frosted GlassPanel samples `frostedBackdrop` with a CACHED 1-tap AGSL refraction
-//    shader (~0.15ms/card), visibly bending the glowing aqua/violet/coral silk ribbons around
-//    every curved card edge with crisp luminous specular rims.
-// 3. Crystal buttons/tabs/capsules sample `sharpBackdrop` with a CACHED 3-tap prismatic lens
-//    shader (0 blur passes!), visibly magnifying & refracting the colorful curves underneath.
-// 4. Only the single floating bottom GlassTabBar runs a small cached blur(6dp) + 3-tap lens
-//    over `contentBackdrop` so scrolling cards visibly refract inside the floating glass dock.
+// - Pre-bakes a serene, bright Apple Pearl-Aurora silk backdrop ONCE into `sharpBackdrop`
+//   and pre-blurred `frostedBackdrop` (CompositingStrategy.Offscreen -> 0ms blur per scroll!).
+// - Caches Path, Outline, Brush, RenderEffect, AND last recorded (x, y) offset per lens node
+//   so scrolling allocates ZERO Path/Brush objects and skips redundant layer recordings.
+// - Clamps sample coordinates strictly inside backdrop bounds & fills safe canvas color behind
+//   sampled layers so animated transitions can NEVER expose a dark edge stripe.
 // ---------------------------------------------------------------------------------------------
 
 @Stable
@@ -73,6 +70,7 @@ class LiquidBackdropState internal constructor(
 ) {
     var coordinates: LayoutCoordinates? by mutableStateOf(null)
     var recordedSize: IntSize by mutableStateOf(IntSize.Zero)
+    var contentVersion: Int = 0
 }
 
 @Stable
@@ -99,13 +97,13 @@ fun rememberLiquidBackdrop(): LiquidBackdropState {
 }
 
 /**
- * Records a live subtree into [state] for a floating overlay (e.g. bottom GlassTabBar or
- * active Slide-to-Confirm orb).
+ * Records the scrollable content area into [state] strictly for the floating bottom GlassTabBar.
+ * Keep static headers / breathing indicators OUTSIDE this modifier so idle animations never
+ * re-record the backdrop.
  */
 fun Modifier.liquidBackdropSource(
     state: LiquidBackdropState,
     observeScroll: Boolean = false,
-    invalidationKey: (() -> Int)? = null,
 ): Modifier = composed {
     val scrollHub = if (observeScroll) LocalScrollHub.current else null
     this
@@ -117,8 +115,6 @@ fun Modifier.liquidBackdropSource(
         .drawWithContent {
             @Suppress("UNUSED_VARIABLE")
             val scrollTick = scrollHub?.tick ?: 0
-            @Suppress("UNUSED_VARIABLE")
-            val customTick = invalidationKey?.invoke() ?: 0
             val w = size.width.roundToInt()
             val h = size.height.roundToInt()
             if (w >= 2 && h >= 2) {
@@ -126,6 +122,7 @@ fun Modifier.liquidBackdropSource(
                     this@drawWithContent.drawContent()
                 }
                 state.recordedSize = IntSize(w, h)
+                state.contentVersion++
                 drawLayer(state.graphicsLayer)
             } else {
                 drawContent()
@@ -134,11 +131,11 @@ fun Modifier.liquidBackdropSource(
 }
 
 /**
- * Ultra-fast 1-tap / 3-tap AGSL Liquid Glass Lens Shader (Android 13+ / API 33+, Adreno-safe):
- * - Rounded-rect SDF convex Snell refraction (`circleMap` bevel curve)
- * - Optional fast 3-channel RGB prismatic chromatic dispersion at high-curvature corners
- * - Vibrant glass clarity lift + clean translucent crystal tint
- * - Pure bright 45-degree Fresnel specular highlight (ZERO murky dark border!)
+ * Fast 1-tap / 3-tap AGSL Liquid Glass Lens Shader (Android 13+ / API 33+, Adreno NaN-free):
+ * - Rounded-rect SDF convex edge refraction
+ * - Optional fast 3-channel RGB prismatic dispersion at high-curvature corners
+ * - Clean luminous vibrancy + translucent crystal veil
+ * - Crisp 45-degree bright Fresnel rim (zero dark muddy ring)
  */
 private const val LIQUID_GLASS_AGSL = """
 uniform shader content;
@@ -211,11 +208,11 @@ half4 main(float2 coord) {
 
         if (chromaticAberration > 0.001) {
             float cornerFactor = clamp(
-                abs((centeredCoord.x * centeredCoord.y) / max(halfSize.x * halfSize.y, 1.0)) * 2.2 + 0.35,
+                abs((centeredCoord.x * centeredCoord.y) / max(halfSize.x * halfSize.y, 1.0)) * 2.0 + 0.30,
                 0.0,
-                1.5
+                1.4
             );
-            float2 disp = d * grad * (chromaticAberration * cornerFactor * 0.22);
+            float2 disp = d * grad * (chromaticAberration * cornerFactor * 0.20);
             half4 cR = content.eval(refractedCoord + disp);
             half4 cG = content.eval(refractedCoord);
             half4 cB = content.eval(refractedCoord - disp);
@@ -225,38 +222,56 @@ half4 main(float2 coord) {
         }
     }
 
-    // Apple iOS 26 vibrancy lift (keeps colors sparkling luminous inside glass)
     float luma = dot(rgb, float3(0.299, 0.587, 0.114));
-    rgb = mix(float3(luma), rgb, 1.18);
-
-    // Translucent crystal or colored-glass tint blend
+    rgb = mix(float3(luma), rgb, 1.15);
     rgb = mix(rgb, tintColor.rgb, tintColor.a);
 
-    // Crisp luminous 45-degree Fresnel glass rim & delicate top glaze (ZERO dark muddy ring!)
     float rimGlow = smoothstep(0.55, 1.0, edgeT);
     float fineRim = smoothstep(0.80, 1.0, edgeT);
     float2 lightDir = float2(-0.7071, -0.7071);
     float ndl = dot(rawGrad, lightDir);
     float primarySpec = pow(max(ndl, 0.0), 1.45) * fineRim;
-    float oppositeSpec = pow(max(-ndl, 0.0), 1.95) * fineRim * 0.72;
-    float topSheen = clamp(1.0 - ((coord.y + offset.y) / max(size.y, 1.0)) * 2.3, 0.0, 1.0) * 0.14;
+    float oppositeSpec = pow(max(-ndl, 0.0), 1.95) * fineRim * 0.70;
+    float topSheen = clamp(1.0 - ((coord.y + offset.y) / max(size.y, 1.0)) * 2.3, 0.0, 1.0) * 0.12;
 
-    rgb += float3((primarySpec * 0.78 + oppositeSpec * 0.52 + rimGlow * 0.10 + topSheen) * specularStrength);
+    rgb += float3((primarySpec * 0.75 + oppositeSpec * 0.50 + rimGlow * 0.09 + topSheen) * specularStrength);
     return half4(clamp(rgb, float3(0.0), float3(1.0)), 1.0);
 }
 """
 
-private data class CachedLensKey(
-    val w: Int,
-    val h: Int,
-    val pad: Int,
-    val blurPx: Int,
-    val rHeightPx: Int,
-    val rAmountPx: Int,
-    val tintArgb: Int,
-    val chromaBits: Int,
-    val specBits: Int,
-)
+private class LensDrawCache {
+    var geomW: Int = -1
+    var geomH: Int = -1
+    var geomDark: Boolean = false
+    var outline: Outline? = null
+    var innerOutline: Outline? = null
+    val clipPath: Path = Path()
+    var outerRimBrush: Brush? = null
+    var innerRimBrush: Brush? = null
+    var fallbackBrush: Brush? = null
+    var fallbackTintHash: Int = 0
+
+    var effectW: Int = -1
+    var effectH: Int = -1
+    var effectPad: Int = -1
+    var effectBlur: Int = -1
+    var effectRH: Int = -1
+    var effectRA: Int = -1
+    var effectTintHash: Int = 0
+    var effectChroma: Int = -1
+    var effectSpec: Int = -1
+    var renderEffect: ComposeRenderEffect? = null
+
+    // Skip redundant localLayer.record when neither position nor source content changed
+    var lastDrawX: Float = Float.NaN
+    var lastDrawY: Float = Float.NaN
+    var lastRecW: Int = -1
+    var lastRecH: Int = -1
+    var lastSrcVersion: Int = -1
+    var lastSrcWidth: Int = -1
+    var lastSrcHeight: Int = -1
+    var hasRecordedLayer: Boolean = false
+}
 
 private fun extractCornerRadiiPx(
     shape: Shape,
@@ -331,9 +346,9 @@ private fun buildCachedLiquidEffect(
 }
 
 /**
- * 120FPS cached AGSL Liquid Glass lens modifier.
- * Caches its RenderEffect across frames and pairs with pre-blurred static wallpaper backdrops
- * so every card, button, tab bar, and drag orb refracts real vibrant light smoothly at 120fps.
+ * Zero-allocation 120FPS cached AGSL Liquid Glass lens modifier.
+ * Strictly clamps sample coordinates within backdrop bounds so tab switches and animations
+ * NEVER produce a dark edge stripe.
  */
 fun Modifier.liquidGlassLens(
     backdrop: LiquidBackdropState?,
@@ -353,6 +368,7 @@ fun Modifier.liquidGlassLens(
     val appDensity = LocalDensity.current
     val scrollHub = if (observeScroll) LocalScrollHub.current else null
     var nodeCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val cache = remember { LensDrawCache() }
     val runtimeShader = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching { RuntimeShader(LIQUID_GLASS_AGSL) }.getOrNull()
@@ -360,8 +376,6 @@ fun Modifier.liquidGlassLens(
             null
         }
     }
-    val cachedKey = remember { mutableStateOf<CachedLensKey?>(null) }
-    val cachedEffect = remember { mutableStateOf<ComposeRenderEffect?>(null) }
 
     this
         .onGloballyPositioned { coords ->
@@ -380,8 +394,45 @@ fun Modifier.liquidGlassLens(
                 return@drawWithContent
             }
 
-            val outline = shape.createOutline(size, layoutDirection, this)
-            val clipOutlinePath = Path().apply { addOutline(outline) }
+            val wi = w.roundToInt()
+            val hi = h.roundToInt()
+            val rimPx = 1.dp.toPx()
+            val innerInset = rimPx * 1.4f
+
+            // Rebuild geometry & specular brushes ONLY when size or darkGlass changes (0 allocs on scroll!)
+            if (cache.geomW != wi || cache.geomH != hi || cache.geomDark != darkGlass || cache.outline == null) {
+                val out = shape.createOutline(size, layoutDirection, this)
+                cache.outline = out
+                cache.clipPath.reset()
+                cache.clipPath.addOutline(out)
+                cache.innerOutline = if (w > innerInset * 4f && h > innerInset * 4f) {
+                    shape.createOutline(
+                        Size(w - innerInset * 2f, h - innerInset * 2f),
+                        layoutDirection,
+                        this,
+                    )
+                } else {
+                    null
+                }
+                cache.outerRimBrush = Brush.linearGradient(
+                    0.0f to Color.White.copy(alpha = if (darkGlass) 0.72f else 0.98f),
+                    0.35f to Color.White.copy(alpha = if (darkGlass) 0.22f else 0.45f),
+                    0.68f to Color.White.copy(alpha = if (darkGlass) 0.10f else 0.20f),
+                    1.0f to Color.White.copy(alpha = if (darkGlass) 0.50f else 0.85f),
+                    start = Offset.Zero,
+                    end = Offset(w, h),
+                )
+                cache.innerRimBrush = Brush.linearGradient(
+                    0.0f to Color.White.copy(alpha = if (darkGlass) 0.25f else 0.58f),
+                    0.55f to Color.Transparent,
+                    1.0f to Color.White.copy(alpha = if (darkGlass) 0.12f else 0.30f),
+                    start = Offset.Zero,
+                    end = Offset((w - innerInset * 2f).coerceAtLeast(1f), (h - innerInset * 2f).coerceAtLeast(1f)),
+                )
+                cache.geomW = wi
+                cache.geomH = hi
+                cache.geomDark = darkGlass
+            }
 
             val src = backdrop
             val srcCoords = src?.coordinates
@@ -399,33 +450,48 @@ fun Modifier.liquidGlassLens(
             var renderedGpu = false
             if (canSampleGpu && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 renderedGpu = runCatching {
-                    val relOffset = runCatching {
+                    val rawOffset = runCatching {
                         srcCoords!!.localPositionOf(myCoords!!, Offset.Zero)
                     }.getOrElse {
                         myCoords!!.positionInWindow() - srcCoords!!.positionInWindow()
                     }
 
-                    val padPx = samplePadding.toPx().coerceIn(4f, 24f)
+                    val padPx = samplePadding.toPx().coerceIn(4f, 20f)
                     val recW = (w + padPx * 2f).roundToInt().coerceAtLeast(2)
                     val recH = (h + padPx * 2f).roundToInt().coerceAtLeast(2)
+                    val srcW = src!!.recordedSize.width.toFloat()
+                    val srcH = src.recordedSize.height.toFloat()
+
+                    // Clamp translation strictly within backdrop bounds -> ZERO dark-edge cutoff ever!
+                    val minTx = (recW.toFloat() - srcW).coerceAtMost(0f)
+                    val minTy = (recH.toFloat() - srcH).coerceAtMost(0f)
+                    val drawTx = (padPx - rawOffset.x).coerceIn(minTx, 0f)
+                    val drawTy = (padPx - rawOffset.y).coerceIn(minTy, 0f)
+
                     val blurPx = blurRadius.toPx()
                     val rHeightPx = refractionHeight.toPx()
                     val rAmountPx = refractionAmount.toPx()
+                    val padI = padPx.roundToInt()
+                    val blurI = blurPx.roundToInt()
+                    val rhI = rHeightPx.roundToInt()
+                    val raI = rAmountPx.roundToInt()
+                    val tintH = tintColor.hashCode()
+                    val chromaI = (chromaticAberration * 100f).roundToInt()
+                    val specI = (specularStrength * 100f).roundToInt()
 
-                    val key = CachedLensKey(
-                        w = w.roundToInt(),
-                        h = h.roundToInt(),
-                        pad = padPx.roundToInt(),
-                        blurPx = blurPx.roundToInt(),
-                        rHeightPx = rHeightPx.roundToInt(),
-                        rAmountPx = rAmountPx.roundToInt(),
-                        tintArgb = tintColor.hashCode(),
-                        chromaBits = (chromaticAberration * 100f).roundToInt(),
-                        specBits = (specularStrength * 100f).roundToInt(),
-                    )
-                    if (cachedKey.value != key || cachedEffect.value == null) {
+                    if (cache.renderEffect == null ||
+                        cache.effectW != wi ||
+                        cache.effectH != hi ||
+                        cache.effectPad != padI ||
+                        cache.effectBlur != blurI ||
+                        cache.effectRH != rhI ||
+                        cache.effectRA != raI ||
+                        cache.effectTintHash != tintH ||
+                        cache.effectChroma != chromaI ||
+                        cache.effectSpec != specI
+                    ) {
                         val radii = extractCornerRadiiPx(shape, size, layoutDirection, this)
-                        cachedEffect.value = buildCachedLiquidEffect(
+                        cache.renderEffect = buildCachedLiquidEffect(
                             shader = runtimeShader!!,
                             widthPx = w,
                             heightPx = h,
@@ -439,21 +505,50 @@ fun Modifier.liquidGlassLens(
                             tintColor = tintColor,
                             blurRadiusPx = blurPx,
                         )
-                        cachedKey.value = key
+                        cache.effectW = wi
+                        cache.effectH = hi
+                        cache.effectPad = padI
+                        cache.effectBlur = blurI
+                        cache.effectRH = rhI
+                        cache.effectRA = raI
+                        cache.effectTintHash = tintH
+                        cache.effectChroma = chromaI
+                        cache.effectSpec = specI
+                        localLayer.renderEffect = cache.renderEffect
                     }
 
-                    localLayer.renderEffect = cachedEffect.value
-                    localLayer.record(
-                        density = appDensity,
-                        layoutDirection = layoutDirection,
-                        size = IntSize(recW, recH),
-                    ) {
-                        translate(left = padPx - relOffset.x, top = padPx - relOffset.y) {
-                            drawLayer(src!!.graphicsLayer)
+                    val moved = !cache.hasRecordedLayer ||
+                        cache.lastRecW != recW ||
+                        cache.lastRecH != recH ||
+                        cache.lastSrcVersion != src.contentVersion ||
+                        cache.lastSrcWidth != src.recordedSize.width ||
+                        cache.lastSrcHeight != src.recordedSize.height ||
+                        abs(cache.lastDrawX - drawTx) >= 0.5f ||
+                        abs(cache.lastDrawY - drawTy) >= 0.5f
+
+                    if (moved) {
+                        localLayer.record(
+                            density = appDensity,
+                            layoutDirection = layoutDirection,
+                            size = IntSize(recW, recH),
+                        ) {
+                            // Safe luminous base prevents any transparent black seam even at extreme bounds
+                            drawRect(GravBoxColors.Canvas)
+                            translate(left = drawTx, top = drawTy) {
+                                drawLayer(src.graphicsLayer)
+                            }
                         }
+                        cache.lastDrawX = drawTx
+                        cache.lastDrawY = drawTy
+                        cache.lastRecW = recW
+                        cache.lastRecH = recH
+                        cache.lastSrcVersion = src.contentVersion
+                        cache.lastSrcWidth = src.recordedSize.width
+                        cache.lastSrcHeight = src.recordedSize.height
+                        cache.hasRecordedLayer = true
                     }
 
-                    clipPath(clipOutlinePath) {
+                    clipPath(cache.clipPath) {
                         translate(left = -padPx, top = -padPx) {
                             drawLayer(localLayer)
                         }
@@ -463,48 +558,32 @@ fun Modifier.liquidGlassLens(
             }
 
             if (!renderedGpu) {
-                clipPath(clipOutlinePath) {
+                val tintH = tintColor.hashCode()
+                if (cache.fallbackBrush == null || cache.fallbackTintHash != tintH) {
                     val fallbackAlpha = (tintColor.alpha + 0.30f).coerceIn(0.65f, 0.90f)
-                    drawRect(
-                        Brush.verticalGradient(
-                            listOf(
-                                tintColor.copy(alpha = fallbackAlpha),
-                                tintColor.copy(alpha = (fallbackAlpha - 0.08f).coerceAtLeast(0.55f)),
-                            ),
+                    cache.fallbackBrush = Brush.verticalGradient(
+                        listOf(
+                            tintColor.copy(alpha = fallbackAlpha),
+                            tintColor.copy(alpha = (fallbackAlpha - 0.08f).coerceAtLeast(0.55f)),
                         ),
                     )
+                    cache.fallbackTintHash = tintH
+                }
+                clipPath(cache.clipPath) {
+                    drawRect(cache.fallbackBrush!!)
                 }
             }
 
-            // Crisp foreground content
             drawContent()
 
-            // Razor-thin luminous Apple iOS 26 specular double edge (high-key sparkle, zero mud)
-            val rimPx = 1.dp.toPx()
-            val outerRim = Brush.linearGradient(
-                0.0f to Color.White.copy(alpha = if (darkGlass) 0.72f else 0.98f),
-                0.35f to Color.White.copy(alpha = if (darkGlass) 0.20f else 0.42f),
-                0.68f to Color.White.copy(alpha = if (darkGlass) 0.10f else 0.18f),
-                1.0f to Color.White.copy(alpha = if (darkGlass) 0.50f else 0.85f),
-                start = Offset.Zero,
-                end = Offset(w, h),
-            )
-            clipPath(clipOutlinePath) {
-                drawOutline(outline = outline, brush = outerRim, style = Stroke(width = rimPx * 1.9f))
-                val innerInset = rimPx * 1.4f
-                if (w > innerInset * 4f && h > innerInset * 4f) {
+            clipPath(cache.clipPath) {
+                drawOutline(outline = cache.outline!!, brush = cache.outerRimBrush!!, style = Stroke(width = rimPx * 1.9f))
+                val inner = cache.innerOutline
+                if (inner != null) {
                     inset(innerInset) {
-                        val innerOutline = shape.createOutline(size, layoutDirection, this)
-                        val innerRim = Brush.linearGradient(
-                            0.0f to Color.White.copy(alpha = if (darkGlass) 0.25f else 0.55f),
-                            0.55f to Color.Transparent,
-                            1.0f to Color.White.copy(alpha = if (darkGlass) 0.12f else 0.28f),
-                            start = Offset.Zero,
-                            end = Offset(size.width, size.height),
-                        )
                         drawOutline(
-                            outline = innerOutline,
-                            brush = innerRim,
+                            outline = inner,
+                            brush = cache.innerRimBrush!!,
                             style = Stroke(width = rimPx * 0.7f),
                         )
                     }
@@ -514,9 +593,8 @@ fun Modifier.liquidGlassLens(
 }
 
 /**
- * Renders the sculptural iOS-26-inspired Liquid Silk Wallpaper ONCE into both [sharpBackdrop]
- * (crystal-clear ribbons for buttons/tabs/orbs) and [frostedBackdrop] (pre-blurred 22dp ONCE
- * for frosted glass cards — 0.0ms per-frame blur cost during scrolling!).
+ * Pre-bakes the serene Apple Pearl-Aurora silk backdrop ONCE into `sharpBackdrop` and
+ * pre-blurred `frostedBackdrop` (CompositingStrategy.Offscreen -> 0ms blur cost on scroll!).
  */
 @Composable
 fun PreBakedLiquidSilkWallpaper(
@@ -529,8 +607,8 @@ fun PreBakedLiquidSilkWallpaper(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
                 AndroidRenderEffect.createBlurEffect(
-                    56f,
-                    56f,
+                    52f,
+                    52f,
                     Shader.TileMode.CLAMP,
                 ).asComposeRenderEffect()
             }.getOrNull()
@@ -540,7 +618,6 @@ fun PreBakedLiquidSilkWallpaper(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Record sharp wallpaper ONCE per screen size, then pre-bake frosted wallpaper ONCE
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -568,6 +645,7 @@ fun PreBakedLiquidSilkWallpaper(
                             drawLiquidSilkScene()
                         }
                         sharpBackdrop.recordedSize = targetSize
+                        sharpBackdrop.contentVersion++
 
                         frostedBackdrop.graphicsLayer.compositingStrategy = LayerCompositingStrategy.Offscreen
                         frostedBackdrop.graphicsLayer.renderEffect = frostedBlurEffect
@@ -579,143 +657,133 @@ fun PreBakedLiquidSilkWallpaper(
                             drawLayer(sharpBackdrop.graphicsLayer)
                         }
                         frostedBackdrop.recordedSize = targetSize
+                        frostedBackdrop.contentVersion++
                     }
-                    // Blit pre-baked wallpaper (single GPU quad, ~0.05ms!)
                     drawLayer(sharpBackdrop.graphicsLayer)
                 },
         ) {
-            // Drawing is performed once inside drawWithContent into sharpBackdrop
+            // Pre-baked once inside drawWithContent
         }
     }
 }
 
 /**
- * Vibrant sculptural iOS-26 Liquid Silk Wallpaper:
- * Luminous sunlit sky-mint base + sweeping curved aqua/cobalt-iris/coral-peach silk domes
- * with crisp curved boundaries so every overlying Liquid Glass edge visibly bends and
- * disperses rich light (matching Kyant0 AndroidLiquidGlass catalog_app.jpg!).
+ * Serene, luminous Apple Pearl-Aurora light studio backdrop:
+ * bright pearl-ice base with gentle glacier-sky, whisper-mint, soft iris-lavender, and warm
+ * champagne silk curves (NO harsh dark navy patch behind header, NO clashing neon cyan!).
+ * Gives every Liquid Glass edge soft iridescent light to refract while keeping header text
+ * (`GravBox`, `中 / EN`, `手机服务端`) and emergency stop icons effortless and comfortable.
  */
 private fun DrawScope.drawLiquidSilkScene() {
     val w = size.width
     val h = size.height
 
-    // 1. Bright luminous glacier-pearl base gradient (keeps the whole app airy & radiant)
+    // 1. Bright luminous pearl-porcelain base
     drawRect(
         brush = Brush.linearGradient(
-            0.0f to Color(0xFFE3F5FA),
-            0.35f to Color(0xFFD3EEF8),
-            0.70f to Color(0xFFE6E8FC),
-            1.0f to Color(0xFFF6E7F5),
+            0.0f to Color(0xFFF0F6FB),
+            0.38f to Color(0xFFE9F2FA),
+            0.72f to Color(0xFFF0EEFA),
+            1.0f to Color(0xFFF8EFF6),
             start = Offset(0f, 0f),
             end = Offset(w, h),
         ),
     )
 
-    // 2. Sculptural upper-right cobalt-indigo / azure liquid dome (exact iOS 26 curved fold!)
+    // 2. Soft glacier-sky / periwinkle silk dome (light & luminous so header text stays 100% crisp!)
     val topDome = Path().apply {
-        moveTo(w * 0.22f, -h * 0.04f)
-        cubicTo(w * 0.14f, h * 0.20f, w * 0.36f, h * 0.42f, w * 0.78f, h * 0.44f)
-        cubicTo(w * 0.96f, h * 0.45f, w * 1.06f, h * 0.38f, w * 1.08f, h * 0.28f)
+        moveTo(w * 0.24f, -h * 0.04f)
+        cubicTo(w * 0.16f, h * 0.18f, w * 0.40f, h * 0.40f, w * 0.80f, h * 0.42f)
+        cubicTo(w * 0.96f, h * 0.43f, w * 1.06f, h * 0.36f, w * 1.08f, h * 0.26f)
         lineTo(w * 1.08f, -h * 0.04f)
         close()
     }
     drawPath(
         path = topDome,
         brush = Brush.linearGradient(
-            0.0f to Color(0xFF0E49B5),
-            0.38f to Color(0xFF2B7FFF),
-            0.75f to Color(0xFF56B4FF),
-            1.0f to Color(0xFF9BE7FF),
-            start = Offset(w * 0.85f, 0f),
-            end = Offset(w * 0.20f, h * 0.42f),
+            0.0f to Color(0xFF7CB8FA),
+            0.42f to Color(0xFF9ACBF9),
+            0.78f to Color(0xFFC2E2FC),
+            1.0f to Color(0xFFE0F2FE),
+            start = Offset(w * 0.88f, 0f),
+            end = Offset(w * 0.20f, h * 0.40f),
         ),
     )
-    // Soft luminous diagonal glass-caustic stripe inside the dome
-    drawCircle(
-        brush = Brush.radialGradient(
-            colors = listOf(Color(0x887DD3FC), Color(0x2838BDF8), Color.Transparent),
-            center = Offset(w * 0.72f, h * 0.22f),
-            radius = w * 0.56f,
-        ),
-        radius = w * 0.56f,
-        center = Offset(w * 0.72f, h * 0.22f),
-    )
-    // Crisp specular edge trace on the dome curve (dramatic refraction target!)
     drawPath(
         path = topDome,
         brush = Brush.linearGradient(
-            listOf(Color.White.copy(alpha = 0.75f), Color(0x6638BDF8), Color.Transparent),
-            start = Offset(w * 0.20f, h * 0.18f),
-            end = Offset(w * 0.95f, h * 0.42f),
+            listOf(Color.White.copy(alpha = 0.85f), Color(0x6693C5FD), Color.Transparent),
+            start = Offset(w * 0.22f, h * 0.16f),
+            end = Offset(w * 0.96f, h * 0.40f),
         ),
-        style = Stroke(width = 2.5.dp.toPx()),
+        style = Stroke(width = 2.2.dp.toPx()),
     )
 
-    // 3. Sweeping mid-left luminous emerald-mint / seafoam silk wave
+    // 3. Soft sage-mist / pale aqua silk wave (gentle pastel — never clashes with coral stop icon!)
     val mintWave = Path().apply {
         moveTo(-w * 0.08f, h * 0.24f)
-        cubicTo(w * 0.46f, h * 0.28f, w * 0.76f, h * 0.52f, w * 0.46f, h * 0.76f)
-        cubicTo(w * 0.26f, h * 0.90f, -w * 0.06f, h * 0.86f, -w * 0.08f, h * 0.80f)
+        cubicTo(w * 0.44f, h * 0.28f, w * 0.74f, h * 0.52f, w * 0.44f, h * 0.76f)
+        cubicTo(w * 0.24f, h * 0.90f, -w * 0.06f, h * 0.86f, -w * 0.08f, h * 0.80f)
         close()
     }
     drawPath(
         path = mintWave,
         brush = Brush.linearGradient(
-            0.0f to Color(0xFF8EF0E4),
-            0.45f to Color(0xFF34D3C8),
-            0.85f to Color(0xFF0EA5B7),
-            1.0f to Color(0xFF0284C7),
+            0.0f to Color(0xFFCFF4EE),
+            0.48f to Color(0xFF9DE2DC),
+            0.85f to Color(0xFF7EC8DF),
+            1.0f to Color(0xFF8BB8F4),
             start = Offset(0f, h * 0.28f),
-            end = Offset(w * 0.62f, h * 0.80f),
+            end = Offset(w * 0.60f, h * 0.78f),
         ),
     )
     drawPath(
         path = mintWave,
-        color = Color.White.copy(alpha = 0.58f),
+        color = Color.White.copy(alpha = 0.72f),
         style = Stroke(width = 2.dp.toPx()),
     )
 
-    // 4. Warm iridescent coral-violet / rose-pearl silk fold sweeping bottom-right
+    // 4. Soft champagne-lavender / iris-pearl fold sweeping bottom-right
     val warmRibbon = Path().apply {
         moveTo(w * 1.08f, h * 0.46f)
-        cubicTo(w * 0.54f, h * 0.50f, w * 0.34f, h * 0.74f, w * 0.12f, h * 1.06f)
+        cubicTo(w * 0.56f, h * 0.50f, w * 0.36f, h * 0.74f, w * 0.14f, h * 1.06f)
         lineTo(w * 1.08f, h * 1.06f)
         close()
     }
     drawPath(
         path = warmRibbon,
         brush = Brush.linearGradient(
-            0.0f to Color(0xFFFDA4AF),
-            0.38f to Color(0xFFC084FC),
-            0.76f to Color(0xFF6366F1),
-            1.0f to Color(0xFF2563EB),
+            0.0f to Color(0xFFFBD5DC),
+            0.38f to Color(0xFFDCC4FA),
+            0.74f to Color(0xFFA7B8F8),
+            1.0f to Color(0xFF8BB4F6),
             start = Offset(w * 0.96f, h * 0.48f),
             end = Offset(w * 0.22f, h * 1.02f),
         ),
     )
     drawPath(
         path = warmRibbon,
-        color = Color.White.copy(alpha = 0.55f),
+        color = Color.White.copy(alpha = 0.68f),
         style = Stroke(width = 2.dp.toPx()),
     )
 
-    // 5. Luminous central pearl-sunlight bloom to keep foreground typography effortless to read
+    // 5. Luminous central pearl-white gallery radiance
     drawCircle(
         brush = Brush.radialGradient(
-            colors = listOf(Color(0x96FFFFFF), Color(0x38FFFFFF), Color.Transparent),
-            center = Offset(w * 0.46f, h * 0.44f),
-            radius = w * 0.72f,
+            colors = listOf(Color(0xA6FFFFFF), Color(0x40FFFFFF), Color.Transparent),
+            center = Offset(w * 0.46f, h * 0.42f),
+            radius = w * 0.74f,
         ),
-        radius = w * 0.72f,
-        center = Offset(w * 0.46f, h * 0.44f),
+        radius = w * 0.74f,
+        center = Offset(w * 0.46f, h * 0.42f),
     )
     drawCircle(
         brush = Brush.radialGradient(
             colors = listOf(Color(0x66FEF3C7), Color.Transparent),
-            center = Offset(w * 0.85f, h * 0.68f),
-            radius = w * 0.55f,
+            center = Offset(w * 0.84f, h * 0.66f),
+            radius = w * 0.54f,
         ),
-        radius = w * 0.55f,
-        center = Offset(w * 0.85f, h * 0.68f),
+        radius = w * 0.54f,
+        center = Offset(w * 0.84f, h * 0.66f),
     )
 }

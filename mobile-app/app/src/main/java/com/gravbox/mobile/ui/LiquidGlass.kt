@@ -78,13 +78,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
@@ -167,9 +172,8 @@ private val LiquidPressSpecX = spring<Float>(dampingRatio = 0.52f, stiffness = 4
 private val LiquidPressSpecY = spring<Float>(dampingRatio = 0.46f, stiffness = 320f)
 
 /**
- * 120FPS real AGSL refractive crystal control sampling [LocalSharpBackdrop] (0 blur passes!).
- * Visibly refracts & prism-bends the vibrant sculptural silk wallpaper right through every
- * crystal or tinted liquid-glass button, capsule, and tab pill!
+ * 120FPS real AGSL refractive crystal control sampling [LocalSharpBackdrop].
+ * Set [observeScroll] = false for fixed header controls (zero redraws during scroll!).
  */
 @Composable
 fun Modifier.crystalControl(
@@ -178,7 +182,8 @@ fun Modifier.crystalControl(
     elevation: Dp = 6.dp,
     refractionHeight: Dp = 14.dp,
     refractionAmount: Dp = 20.dp,
-    chromaticAberration: Float = 0.90f,
+    chromaticAberration: Float = 0.85f,
+    observeScroll: Boolean = true,
     backdrop: LiquidBackdropState? = LocalSharpBackdrop.current,
 ): Modifier {
     val isTinted = tint != null
@@ -195,17 +200,62 @@ fun Modifier.crystalControl(
             backdrop = backdrop,
             shape = shape,
             tintColor = effectiveTint,
-            blurRadius = 0.dp, // 0ms blur cost — crisp water-clear refraction!
+            blurRadius = 0.dp,
             refractionHeight = refractionHeight,
             refractionAmount = refractionAmount,
             depthEffect = if (shape === CircleShape) 1.0f else 0.65f,
             chromaticAberration = chromaticAberration,
-            specularStrength = if (isTinted) 0.85f else 1.05f,
+            specularStrength = if (isTinted) 0.85f else 1.0f,
             samplePadding = 10.dp,
             darkGlass = isTinted,
-            observeScroll = true,
+            observeScroll = observeScroll,
         )
 }
+
+/**
+ * Zero-allocation lightweight translucent crystal glass pill for secondary inline controls
+ * inside scrolling cards (avoids spawning 6-8 redundant GraphicsLayer passes per scroll frame!).
+ */
+fun Modifier.lightCrystalPill(
+    shape: Shape = CapsuleShape,
+    tint: Color? = null,
+    elevation: Dp = 4.dp,
+): Modifier = this
+    .shadow(
+        elevation = elevation,
+        shape = shape,
+        clip = false,
+        ambientColor = GravBoxColors.GlassAmbient,
+        spotColor = GravBoxColors.GlassSpot,
+    )
+    .clip(shape)
+    .drawWithCache {
+        val w = size.width
+        val h = size.height
+        val rimPx = 1.dp.toPx()
+        val outline = shape.createOutline(size, layoutDirection, this)
+        val fill = if (tint == null) {
+            Brush.verticalGradient(
+                listOf(Color.White.copy(alpha = 0.72f), Color.White.copy(alpha = 0.44f)),
+            )
+        } else {
+            Brush.verticalGradient(
+                listOf(lerp(tint, Color.White, 0.16f).copy(alpha = 0.82f), tint.copy(alpha = 0.76f)),
+            )
+        }
+        val rim = Brush.linearGradient(
+            0.0f to Color.White.copy(alpha = if (tint == null) 0.96f else 0.65f),
+            0.45f to Color.White.copy(alpha = 0.24f),
+            1.0f to Color.White.copy(alpha = if (tint == null) 0.80f else 0.42f),
+            start = Offset.Zero,
+            end = Offset(w, h),
+        )
+        onDrawWithContent {
+            drawOutline(outline = outline, brush = fill)
+            drawContent()
+            drawOutline(outline = outline, brush = rim, style = Stroke(width = rimPx * 1.6f))
+        }
+    }
 
 /** Asymmetric organic squash-and-rebound liquid press feedback. */
 @Composable
@@ -223,17 +273,13 @@ fun Modifier.liquidPress(
     }
 }
 
-/** Subtle spring slide + fade used for mode and sub-tab switches. */
-fun glassContentTransform(forward: Boolean): ContentTransform {
-    val dir = if (forward) 1 else -1
-    val enter = slideInHorizontally(
-        animationSpec = spring(dampingRatio = 0.86f, stiffness = 380f),
-        initialOffsetX = { width -> dir * width / 5 },
-    ) + fadeIn(tween(200))
-    val exit = slideOutHorizontally(
-        animationSpec = spring(dampingRatio = 0.86f, stiffness = 380f),
-        targetOffsetX = { width -> -dir * width / 5 },
-    ) + fadeOut(tween(140))
+/** Crisp Apple-native cross-fade + subtle optical scale (zero horizontal edge-shift artifacts!). */
+fun glassContentTransform(@Suppress("UNUSED_PARAMETER") forward: Boolean): ContentTransform {
+    val enter = fadeIn(tween(190)) + scaleIn(
+        initialScale = 0.985f,
+        animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
+    )
+    val exit = fadeOut(tween(120))
     return enter togetherWith exit
 }
 
@@ -591,7 +637,7 @@ fun GlassBanner(
 // Real Refractive Liquid Glass Interactive Controls (120FPS!)
 // ---------------------------------------------------------------------------------------------
 
-/** verb: press — translucent refracting crystal or tinted liquid-glass button. */
+/** verb: press — lightweight translucent crystal pill (keeps inline card scroll at 120fps). */
 @Composable
 fun GlassButton(
     text: String,
@@ -603,20 +649,30 @@ fun GlassButton(
     enabled: Boolean = true,
     loading: Boolean = false,
     contentColor: Color? = null,
+    heroRefraction: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val tint = tone.glassTint()
     val fg = contentColor ?: if (tint != null) Color.White else GravBoxColors.TextPrimary
+    val surfaceMod = if (heroRefraction) {
+        Modifier.crystalControl(
+            shape = CapsuleShape,
+            tint = tint,
+            elevation = if (enabled) size.elevation else 0.dp,
+        )
+    } else {
+        Modifier.lightCrystalPill(
+            shape = CapsuleShape,
+            tint = tint,
+            elevation = if (enabled) size.elevation else 0.dp,
+        )
+    }
     Box(
         modifier = modifier
             .height(size.height)
             .liquidPress(interaction, enabled && !loading)
             .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
-            .crystalControl(
-                shape = CapsuleShape,
-                tint = tint,
-                elevation = if (enabled) size.elevation else 0.dp,
-            )
+            .then(surfaceMod)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -652,7 +708,7 @@ fun GlassButton(
     }
 }
 
-/** verb: merge — luminous tinted liquid-glass primary CTA (refraction visible through color!). */
+/** verb: merge — hero luminous tinted liquid-glass CTA with real AGSL refraction! */
 @Composable
 fun GlassActionButton(
     text: String,
@@ -672,10 +728,11 @@ fun GlassActionButton(
         size = GlassSize.Lg,
         enabled = enabled,
         loading = loading,
+        heroRefraction = true,
     )
 }
 
-/** Circular refracting crystal icon button. */
+/** Circular lightweight crystal icon button (0 extra GraphicsLayer passes during scroll!). */
 @Composable
 fun GlassIconButton(
     icon: ImageVector,
@@ -696,7 +753,7 @@ fun GlassIconButton(
             .size(size.height)
             .liquidPress(interaction, enabled && !loading)
             .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
-            .crystalControl(
+            .lightCrystalPill(
                 shape = CircleShape,
                 tint = tint,
                 elevation = if (enabled) size.elevation else 0.dp,
@@ -746,7 +803,7 @@ fun GlassButtonGroup(
     Row(
         modifier = modifier
             .height(size.height)
-            .crystalControl(CapsuleShape, tint = null, elevation = size.elevation),
+            .lightCrystalPill(CapsuleShape, tint = null, elevation = size.elevation),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         actions.forEachIndexed { index, action ->
@@ -813,7 +870,7 @@ fun GlassChip(
         .height(GlassSize.Sm.height)
         .liquidPress(interaction)
     val surface = if (selected) {
-        base.crystalControl(CapsuleShape, tint = Color(0x99FFFFFF), elevation = 4.dp)
+        base.lightCrystalPill(CapsuleShape, tint = Color(0xCCFFFFFF), elevation = 4.dp)
     } else {
         base
             .clip(CapsuleShape)
@@ -910,7 +967,7 @@ fun GlassStatusCapsule(
     Row(
         modifier = modifier
             .height(GlassSize.Sm.height)
-            .crystalControl(CapsuleShape, tint = null, elevation = 5.dp)
+            .crystalControl(CapsuleShape, tint = null, elevation = 5.dp, observeScroll = false)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -963,11 +1020,12 @@ fun GlassTabs(
             .height(46.dp)
             .crystalControl(
                 shape = CapsuleShape,
-                tint = Color(0x45FFFFFF),
+                tint = Color(0x4CFFFFFF),
                 elevation = 8.dp,
                 refractionHeight = 14.dp,
                 refractionAmount = 18.dp,
                 chromaticAberration = 0.85f,
+                observeScroll = false,
             )
             .padding(4.dp),
     ) {
@@ -1305,12 +1363,12 @@ fun GlassSlideToConfirm(
                     shape = CircleShape,
                     tintColor = GravBoxColors.GlassOrbVeil,
                     blurRadius = 0.dp,
-                    refractionHeight = 20.dp,
-                    refractionAmount = 28.dp,
-                    depthEffect = 1.0f,
-                    chromaticAberration = 1.25f,
-                    specularStrength = 1.20f,
-                    samplePadding = 12.dp,
+                    refractionHeight = 18.dp,
+                    refractionAmount = 22.dp,
+                    depthEffect = 0.90f,
+                    chromaticAberration = 0.85f,
+                    specularStrength = 1.15f,
+                    samplePadding = 10.dp,
                     darkGlass = false,
                     observeScroll = true,
                 )

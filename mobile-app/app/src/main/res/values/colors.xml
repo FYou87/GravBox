@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="gravbox_bg">#E3F5FA</color>
-    <color name="gravbox_ink">#007AFF</color>
+    <color name="gravbox_bg">#F0F6FB</color>
+    <color name="gravbox_ink">#0A7AFF</color>
     <color name="gravbox_teal">#16A34A</color>
 </resources>
