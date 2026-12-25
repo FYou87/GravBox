@@ -18,6 +18,10 @@ data class NodeConfig(
     val paused: Boolean = false,
     val permissions: DevicePermissions = DevicePermissions.DEFAULT,
     val language: String = defaultLanguage(),
+    val darkMode: Boolean = false,
+    val backdropStyle: String = BACKDROP_AURORA,
+    val glassSurface: String = SURFACE_HYBRID,
+    val lastUpdateCheckMs: Long = 0L,
 ) {
     val isPaired: Boolean
         get() = deviceId.isNotBlank() && deviceToken.isNotBlank() && serverWsUrl.isNotBlank()
@@ -26,6 +30,14 @@ data class NodeConfig(
         const val LANG_ZH = "zh"
         const val LANG_EN = "en"
 
+        const val BACKDROP_AURORA = "aurora"
+        const val BACKDROP_GRID = "grid"
+
+        const val SURFACE_HYBRID = "hybrid"
+        const val SURFACE_LIQUID = "liquid"
+        const val SURFACE_CLEAR = "clear"
+        const val SURFACE_FROSTED = "frosted"
+
         fun defaultLanguage(): String =
             if (Locale.getDefault().language.equals("zh", ignoreCase = true)) LANG_ZH else LANG_EN
 
@@ -33,6 +45,19 @@ data class NodeConfig(
             LANG_ZH -> LANG_ZH
             LANG_EN -> LANG_EN
             else -> defaultLanguage()
+        }
+
+        fun normalizeBackdrop(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            BACKDROP_GRID -> BACKDROP_GRID
+            BACKDROP_AURORA -> BACKDROP_AURORA
+            else -> BACKDROP_AURORA
+        }
+
+        fun normalizeSurface(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            SURFACE_LIQUID -> SURFACE_LIQUID
+            SURFACE_CLEAR -> SURFACE_CLEAR
+            SURFACE_FROSTED -> SURFACE_FROSTED
+            else -> SURFACE_HYBRID
         }
 
         fun defaultDeviceName(): String {
@@ -74,6 +99,23 @@ class NodeConfigStore(context: Context) {
     @Synchronized
     fun setLanguage(language: String): NodeConfig =
         update { it.copy(language = NodeConfig.normalizeLanguage(language)) }
+
+    @Synchronized
+    fun setAppearance(
+        darkMode: Boolean = current.darkMode,
+        backdropStyle: String = current.backdropStyle,
+        glassSurface: String = current.glassSurface,
+    ): NodeConfig = update {
+        it.copy(
+            darkMode = darkMode,
+            backdropStyle = NodeConfig.normalizeBackdrop(backdropStyle),
+            glassSurface = NodeConfig.normalizeSurface(glassSurface),
+        )
+    }
+
+    @Synchronized
+    fun recordUpdateCheck(timestampMs: Long): NodeConfig =
+        update { it.copy(lastUpdateCheckMs = timestampMs) }
 
     @Synchronized
     fun setPermission(key: String, enabled: Boolean): NodeConfig =
@@ -124,6 +166,10 @@ class NodeConfigStore(context: Context) {
                 location = prefs.getBoolean(KEY_PERM_LOCATION, false),
             ),
             language = NodeConfig.normalizeLanguage(prefs.getString(KEY_LANGUAGE, null)),
+            darkMode = prefs.getBoolean(KEY_DARK_MODE, false),
+            backdropStyle = NodeConfig.normalizeBackdrop(prefs.getString(KEY_BACKDROP_STYLE, null)),
+            glassSurface = NodeConfig.normalizeSurface(prefs.getString(KEY_GLASS_SURFACE, null)),
+            lastUpdateCheckMs = prefs.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L),
         )
     }
 
@@ -142,6 +188,10 @@ class NodeConfigStore(context: Context) {
             .putBoolean(KEY_PERM_CAMERA, cfg.permissions.camera)
             .putBoolean(KEY_PERM_LOCATION, cfg.permissions.location)
             .putString(KEY_LANGUAGE, cfg.language)
+            .putBoolean(KEY_DARK_MODE, cfg.darkMode)
+            .putString(KEY_BACKDROP_STYLE, cfg.backdropStyle)
+            .putString(KEY_GLASS_SURFACE, cfg.glassSurface)
+            .putLong(KEY_LAST_UPDATE_CHECK_MS, cfg.lastUpdateCheckMs)
             .apply()
     }
 
@@ -160,5 +210,9 @@ class NodeConfigStore(context: Context) {
         private const val KEY_PERM_CAMERA = "perm_camera"
         private const val KEY_PERM_LOCATION = "perm_location"
         private const val KEY_LANGUAGE = "ui_language"
+        private const val KEY_DARK_MODE = "ui_dark_mode"
+        private const val KEY_BACKDROP_STYLE = "ui_backdrop_style"
+        private const val KEY_GLASS_SURFACE = "ui_glass_surface"
+        private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
     }
 }

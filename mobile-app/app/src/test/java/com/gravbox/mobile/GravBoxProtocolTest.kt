@@ -146,7 +146,7 @@ class GravBoxProtocolTest {
         assertEquals("GB-AB12-CD34", pairJson.getString("pair_code"))
         assertEquals("Pixel Test", pairJson.getString("device_name"))
         assertEquals("android-apk", pairJson.getString("platform"))
-        assertEquals("1.0.0", pairJson.getString("app_version"))
+        assertEquals(GravBoxProtocol.APP_VERSION, pairJson.getString("app_version"))
         assertFalse(pairJson.getJSONObject("permissions").getBoolean("sms"))
 
         val authJson = JSONObject(

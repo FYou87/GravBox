@@ -92,7 +92,7 @@ sealed class ServerMessage {
 
 object GravBoxProtocol {
     const val PLATFORM = "android-apk"
-    const val APP_VERSION = "1.0.0"
+    const val APP_VERSION = "1.1.0"
 
     const val ERROR_PAUSED_BY_DEVICE = "paused_by_device"
     const val ERROR_PERMISSION_PREFIX = "permission_disabled_on_device:"

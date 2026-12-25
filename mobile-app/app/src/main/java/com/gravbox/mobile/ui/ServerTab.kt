@@ -1,75 +1,38 @@
 package com.gravbox.mobile.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Save
-import androidx.compose.material.icons.rounded.StopCircle
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Warning
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import android.app.Activity
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import com.gravbox.mobile.data.AuditStatus
 import com.gravbox.mobile.data.LocalNodeState
 import com.gravbox.mobile.data.LocalServerClient
 import com.gravbox.mobile.data.LocalServerConfig
 import com.gravbox.mobile.data.TermuxLaunchResult
+import dev.liquidglass.components.GlassButton
+import dev.liquidglass.components.GlassButtonGroup
+import dev.liquidglass.components.GlassButtonSize
+import dev.liquidglass.components.GlassGroupAction
+import dev.liquidglass.components.GlassInput
+import dev.liquidglass.components.GlassSelect
+import dev.liquidglass.components.GlassSwitch
+import dev.liquidglass.components.GlassToaster
+import dev.liquidglass.core.GlassConfig
+import dev.liquidglass.core.GlassIconType
+import dev.liquidglass.core.glassDp
+import dev.liquidglass.core.glassDpPx
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -78,64 +41,70 @@ internal enum class PhoneServerSubTab {
     LOGS,
 }
 
-private val TerminalErrorColor = Color(0xFFFF6B6B)
-private val TerminalWarnColor = Color(0xFFFBBF24)
-private val TerminalAccentColor = Color(0xFF6EE7B7)
-
-@Composable
-internal fun PhoneServerScreen(
-    context: Context,
-    activeSubTab: PhoneServerSubTab,
-    initialNodeState: LocalNodeState,
-    topClearance: Dp,
-    bottomClearance: Dp,
-    onNodeStateChanged: (LocalNodeState) -> Unit,
-    onAudit: (action: String, summary: String, status: AuditStatus, code: Int, detail: String) -> Unit,
+/**
+ * Pure native Android View controller for Mode B ("Phone Server" / local Termux GravBox Feishu server).
+ * Preserves 100% of loopback 127.0.0.1:8765 HTTP API, Termux RUN_COMMAND bridge, native Feishu &
+ * Backend config form, and colored dark-terminal runtime logs using `dev.liquidglass` components.
+ */
+internal class PhoneServerController(
+    private val activity: Activity,
+    private val scope: CoroutineScope,
+    private val getTr: () -> Tr,
+    private val requestTermuxPermission: () -> Unit,
+    private val onStateChanged: () -> Unit,
+    private val onAudit: (action: String, summary: String, status: AuditStatus, code: Int, detail: String) -> Unit,
 ) {
-    val tr = LocalTr.current
-    val scope = rememberCoroutineScope()
-    val lifecycleOwner = LocalLifecycleOwner.current
+    var termuxInstalled: Boolean =
+        LocalServerClient.isPackageInstalled(activity, LocalServerClient.TERMUX_PACKAGE)
+        private set
 
-    var termuxInstalled by remember {
-        mutableStateOf(LocalServerClient.isPackageInstalled(context, LocalServerClient.TERMUX_PACKAGE))
-    }
-    var nodeState by remember { mutableStateOf(initialNodeState) }
-    var loadedConfig by remember { mutableStateOf(LocalServerConfig()) }
-    var configLoadedOnce by remember { mutableStateOf(false) }
-    var configDirty by remember { mutableStateOf(false) }
+    var nodeState: LocalNodeState = LocalNodeState()
+        private set
 
-    // Form draft state (secret kept strictly in memory, never saved in Bundle)
-    var appIdInput by rememberSaveable { mutableStateOf("") }
-    var appSecretInput by remember { mutableStateOf("") }
-    var secretVisible by remember { mutableStateOf(false) }
-    var ownerIdsInput by rememberSaveable { mutableStateOf("") }
-    var selectedBackend by rememberSaveable { mutableStateOf("agy") }
-    var unifiedBrain by rememberSaveable { mutableStateOf(false) }
-    var androidGatewayEnabled by rememberSaveable { mutableStateOf(false) }
-    var androidGatewayPort by rememberSaveable { mutableIntStateOf(8766) }
-    var androidGatewayPublicWsUrl by rememberSaveable { mutableStateOf("") }
+    var loadedConfig: LocalServerConfig = LocalServerConfig()
+        private set
 
-    // Input validation shake & rising errors
-    var appIdError by remember { mutableStateOf<String?>(null) }
-    var appSecretError by remember { mutableStateOf<String?>(null) }
-    var appIdShakeKey by remember { mutableIntStateOf(0) }
-    var appSecretShakeKey by remember { mutableIntStateOf(0) }
+    var configLoadedOnce: Boolean = false
+        private set
 
-    var serverLogs by remember { mutableStateOf<List<String>>(emptyList()) }
-    var isProbing by remember { mutableStateOf(false) }
-    var isLogsRefreshing by remember { mutableStateOf(false) }
-    var isActionBusy by remember { mutableStateOf(false) }
+    var configDirty: Boolean = false
+        private set
 
-    var feedbackMessage by remember { mutableStateOf<String?>(null) }
-    var feedbackIsError by remember { mutableStateOf(false) }
-    var configFeedbackMessage by remember { mutableStateOf<String?>(null) }
-    var configFeedbackIsError by remember { mutableStateOf(false) }
-    var showOpenTermuxHint by remember { mutableStateOf(false) }
-    var logsFeedback by remember { mutableStateOf<String?>(null) }
+    var isProbing: Boolean = false
+        private set
 
-    val applyConfigToDraft: (LocalServerConfig) -> Unit = { cfg ->
-        appIdInput = cfg.appId
-        ownerIdsInput = cfg.ownerOpenIds.joinToString(", ")
+    var isLogsRefreshing: Boolean = false
+        private set
+
+    var isActionBusy: Boolean = false
+        private set
+
+    // Form draft values (appSecret stays strictly in memory, never saved to Bundle)
+    var appIdDraft: String = ""
+    var appSecretDraft: String = ""
+    var secretVisible: Boolean = false
+    var ownerIdsDraft: String = ""
+    var selectedBackend: String = "agy"
+    var unifiedBrain: Boolean = false
+    var androidGatewayEnabled: Boolean = false
+    var androidGatewayPort: Int = 8766
+    var androidGatewayPublicWsUrl: String = ""
+
+    var appIdError: String? = null
+    var appSecretError: String? = null
+    var feedbackMessage: String? = null
+    var feedbackIsError: Boolean = false
+    var configFeedbackMessage: String? = null
+    var configFeedbackIsError: Boolean = false
+    var showOpenTermuxHint: Boolean = false
+    var serverLogs: List<String> = emptyList()
+        private set
+
+    var termuxHelperExpanded: Boolean = !termuxInstalled
+
+    private fun applyConfigToDraft(cfg: LocalServerConfig) {
+        appIdDraft = cfg.appId
+        ownerIdsDraft = cfg.ownerOpenIds.joinToString(", ")
         selectedBackend = if (cfg.backend in LocalServerClient.VALID_BACKENDS) cfg.backend else "agy"
         unifiedBrain = cfg.unifiedBrain
         androidGatewayEnabled = cfg.androidGatewayEnabled
@@ -146,39 +115,31 @@ internal fun PhoneServerScreen(
         appSecretError = null
     }
 
-    val flagMissingCredentials: () -> Unit = {
-        val missingId = appIdInput.trim().isEmpty()
-        val missingSecret = appSecretInput.trim().isEmpty() &&
+    private fun flagMissingCredentials() {
+        val tr = getTr()
+        val missingId = appIdDraft.trim().isEmpty()
+        val missingSecret = appSecretDraft.trim().isEmpty() &&
             !(nodeState.server.hasAppSecret || loadedConfig.hasAppSecret)
-        if (missingId) {
-            appIdError = tr.appIdRequiredError
-            appIdShakeKey++
-        }
-        if (missingSecret) {
-            appSecretError = tr.appSecretRequiredError
-            appSecretShakeKey++
-        }
-        if (!missingId && !missingSecret) {
-            appIdShakeKey++
-            appSecretShakeKey++
+        if (missingId) appIdError = tr.appIdRequiredError
+        if (missingSecret) appSecretError = tr.appSecretRequiredError
+    }
+
+    fun refreshAll(forceEnv: Boolean = false, forceReloadConfig: Boolean = false) {
+        scope.launch {
+            refreshAllSuspend(forceEnv = forceEnv, forceReloadConfig = forceReloadConfig)
         }
     }
 
-    val refreshLogs: suspend () -> Unit = {
-        isLogsRefreshing = true
-        val logsRes = LocalServerClient.fetchLogs(limit = 120)
-        if (logsRes.ok) {
-            serverLogs = logsRes.logs
-        }
-        isLogsRefreshing = false
-    }
-
-    val refreshAll: suspend (Boolean, Boolean) -> LocalNodeState = { forceEnv, forceReloadConfig ->
-        termuxInstalled = LocalServerClient.isPackageInstalled(context, LocalServerClient.TERMUX_PACKAGE)
+    suspend fun refreshAllSuspend(
+        forceEnv: Boolean = false,
+        forceReloadConfig: Boolean = false,
+    ): LocalNodeState {
+        termuxInstalled = LocalServerClient.isPackageInstalled(activity, LocalServerClient.TERMUX_PACKAGE)
         isProbing = true
+        onStateChanged()
+
         val state = LocalServerClient.fetchState(refreshEnv = forceEnv)
         nodeState = state
-        onNodeStateChanged(state)
 
         if (state.reachable) {
             if (!configLoadedOnce || forceReloadConfig) {
@@ -189,7 +150,7 @@ internal fun PhoneServerScreen(
                     if (!configDirty || forceReloadConfig) {
                         applyConfigToDraft(cfgRes.config)
                         if (forceReloadConfig) {
-                            appSecretInput = ""
+                            appSecretDraft = ""
                             secretVisible = false
                         }
                     }
@@ -205,23 +166,77 @@ internal fun PhoneServerScreen(
             configLoadedOnce = false
             serverLogs = emptyList()
         }
+
         isProbing = false
-        state
+        onStateChanged()
+        return state
     }
 
-    val performTermuxLaunch: () -> Unit = {
-        when (val result = LocalServerClient.launchTermuxNode(context)) {
+    fun refreshLogs() {
+        scope.launch {
+            isLogsRefreshing = true
+            onStateChanged()
+            if (nodeState.reachable) {
+                val logsRes = LocalServerClient.fetchLogs(limit = 120)
+                if (logsRes.ok) {
+                    serverLogs = logsRes.logs
+                }
+                nodeState = LocalServerClient.fetchState(refreshEnv = false)
+            } else {
+                refreshAllSuspend(forceEnv = false, forceReloadConfig = false)
+            }
+            isLogsRefreshing = false
+            onStateChanged()
+        }
+    }
+
+    fun onLaunchEngineClick() {
+        val tr = getTr()
+        if (!termuxInstalled) {
+            feedbackMessage = tr.launchNotInstalledHint
+            feedbackIsError = true
+            showOpenTermuxHint = false
+            onStateChanged()
+        } else if (!LocalServerClient.hasTermuxRunCommandPermission(activity)) {
+            requestTermuxPermission()
+        } else {
+            performTermuxLaunch()
+        }
+    }
+
+    fun onTermuxPermissionResult(granted: Boolean) {
+        val tr = getTr()
+        if (granted) {
+            performTermuxLaunch()
+        } else {
+            feedbackMessage = tr.launchPermDeniedHint
+            feedbackIsError = true
+            showOpenTermuxHint = true
+            onAudit("launch_termux_engine", "RUN_COMMAND permission denied", AuditStatus.BLOCKED, 403, "")
+            onStateChanged()
+        }
+    }
+
+    private fun performTermuxLaunch() {
+        val tr = getTr()
+        when (val result = LocalServerClient.launchTermuxNode(activity)) {
             is TermuxLaunchResult.Launched -> {
                 feedbackMessage = tr.launchSentHint
                 feedbackIsError = false
                 showOpenTermuxHint = true
                 onAudit("launch_termux_engine", "RUN_COMMAND sent", AuditStatus.INFO, 200, "")
+                GlassToaster.of(activity).show(
+                    title = tr.launchTermuxEngine,
+                    description = tr.launchSentHint,
+                    icon = GlassIconType.TERMINAL,
+                )
+                onStateChanged()
                 scope.launch {
                     delay(2500L)
-                    val first = refreshAll(false, false)
+                    val first = refreshAllSuspend(forceEnv = false, forceReloadConfig = false)
                     if (!first.reachable) {
                         delay(3500L)
-                        refreshAll(false, false)
+                        refreshAllSuspend(forceEnv = false, forceReloadConfig = false)
                     }
                 }
             }
@@ -231,6 +246,7 @@ internal fun PhoneServerScreen(
                 feedbackIsError = true
                 showOpenTermuxHint = false
                 onAudit("launch_termux_engine", "termux not installed", AuditStatus.FAILED, 404, "")
+                onStateChanged()
             }
 
             is TermuxLaunchResult.PermissionDenied -> {
@@ -238,6 +254,7 @@ internal fun PhoneServerScreen(
                 feedbackIsError = true
                 showOpenTermuxHint = true
                 onAudit("launch_termux_engine", "RUN_COMMAND denied", AuditStatus.BLOCKED, 403, result.detail)
+                onStateChanged()
             }
 
             is TermuxLaunchResult.Failed -> {
@@ -245,63 +262,16 @@ internal fun PhoneServerScreen(
                 feedbackIsError = true
                 showOpenTermuxHint = true
                 onAudit("launch_termux_engine", "RUN_COMMAND failed", AuditStatus.FAILED, 500, result.detail)
+                onStateChanged()
             }
         }
     }
 
-    val runCommandPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            performTermuxLaunch()
-        } else {
-            feedbackMessage = tr.launchPermDeniedHint
-            feedbackIsError = true
-            showOpenTermuxHint = true
-            onAudit("launch_termux_engine", "RUN_COMMAND permission denied", AuditStatus.BLOCKED, 403, "")
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        refreshAll(false, false)
-    }
-
-    LaunchedEffect(activeSubTab) {
-        if (activeSubTab == PhoneServerSubTab.LOGS) {
-            logsFeedback = null
-            if (nodeState.reachable) {
-                refreshLogs()
-            } else {
-                refreshAll(false, false)
-            }
-        }
-    }
-
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                scope.launch { refreshAll(false, false) }
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    val onLaunchEngineClick: () -> Unit = {
-        if (!termuxInstalled) {
-            feedbackMessage = tr.launchNotInstalledHint
-            feedbackIsError = true
-            showOpenTermuxHint = false
-        } else if (!LocalServerClient.hasTermuxRunCommandPermission(context)) {
-            runCommandPermLauncher.launch(LocalServerClient.TERMUX_RUN_COMMAND_PERMISSION)
-        } else {
-            performTermuxLaunch()
-        }
-    }
-
-    val onStartBotClick: () -> Unit = {
+    private fun startBot() {
+        val tr = getTr()
         scope.launch {
             isActionBusy = true
+            onStateChanged()
             val hasStoredSecret = nodeState.server.hasAppSecret || loadedConfig.hasAppSecret
             val missingCreds = !nodeState.server.configExists ||
                 !hasStoredSecret ||
@@ -313,17 +283,16 @@ internal fun PhoneServerScreen(
                 flagMissingCredentials()
                 onAudit("local_server_start", "missing_app_id_or_secret", AuditStatus.BLOCKED, 400, "config incomplete")
                 isActionBusy = false
+                onStateChanged()
                 return@launch
             }
             val res = LocalServerClient.startServer()
             if (res.ok) {
-                feedbackMessage = if (res.message == "already_running") {
-                    tr.botAlreadyRunningHint
-                } else {
-                    tr.botStartedHint
-                }
+                val msg = if (res.message == "already_running") tr.botAlreadyRunningHint else tr.botStartedHint
+                feedbackMessage = msg
                 feedbackIsError = false
                 showOpenTermuxHint = false
+                GlassToaster.of(activity).show(tr.localBotLabel, msg, icon = GlassIconType.PLAY)
                 onAudit("local_server_start", res.message, AuditStatus.ALLOWED, 200, "")
             } else {
                 feedbackMessage = tr.friendlyServerError(res.message)
@@ -336,52 +305,54 @@ internal fun PhoneServerScreen(
                 }
                 onAudit("local_server_start", "failed", AuditStatus.FAILED, 400, res.message)
             }
-            refreshAll(false, false)
+            refreshAllSuspend(forceEnv = false, forceReloadConfig = false)
             isActionBusy = false
+            onStateChanged()
         }
     }
 
-    val onStopBotClick: () -> Unit = {
+    private fun stopBot() {
+        val tr = getTr()
         scope.launch {
             isActionBusy = true
+            onStateChanged()
             val res = LocalServerClient.stopServer()
             if (res.ok) {
                 feedbackMessage = tr.botStoppedHint
                 feedbackIsError = false
                 showOpenTermuxHint = false
+                GlassToaster.of(activity).show(tr.localBotLabel, tr.botStoppedHint, icon = GlassIconType.CHECK)
                 onAudit("local_server_stop", "stopped", AuditStatus.ALLOWED, 200, "")
             } else {
                 feedbackMessage = tr.friendlyServerError(res.message)
                 feedbackIsError = true
                 onAudit("local_server_stop", "failed", AuditStatus.FAILED, 400, res.message)
             }
-            refreshAll(false, false)
+            refreshAllSuspend(forceEnv = false, forceReloadConfig = false)
             isActionBusy = false
+            onStateChanged()
         }
     }
 
-    val onSaveConfigClick: (Boolean) -> Unit = { startAfterSave ->
+    private fun saveConfig(startAfterSave: Boolean) {
+        val tr = getTr()
         scope.launch {
-            val trimmedAppId = appIdInput.trim()
-            val trimmedSecret = appSecretInput.trim()
+            val trimmedAppId = appIdDraft.trim()
+            val trimmedSecret = appSecretDraft.trim()
             val hasEffectiveSecret = trimmedSecret.isNotEmpty() || loadedConfig.hasAppSecret
 
             if (startAfterSave && (trimmedAppId.isEmpty() || !hasEffectiveSecret)) {
                 configFeedbackMessage = tr.missingCredentialsBanner
                 configFeedbackIsError = true
-                if (trimmedAppId.isEmpty()) {
-                    appIdError = tr.appIdRequiredError
-                    appIdShakeKey++
-                }
-                if (!hasEffectiveSecret) {
-                    appSecretError = tr.appSecretRequiredError
-                    appSecretShakeKey++
-                }
+                appIdError = if (trimmedAppId.isEmpty()) tr.appIdRequiredError else null
+                appSecretError = if (!hasEffectiveSecret) tr.appSecretRequiredError else null
+                onStateChanged()
                 return@launch
             }
 
             isActionBusy = true
-            val parsedOwners = LocalServerClient.parseOwnerOpenIds(ownerIdsInput)
+            onStateChanged()
+            val parsedOwners = LocalServerClient.parseOwnerOpenIds(ownerIdsDraft)
             val saveRes = LocalServerClient.saveConfig(
                 appId = trimmedAppId,
                 appSecret = trimmedSecret.ifEmpty { null },
@@ -398,13 +369,14 @@ internal fun PhoneServerScreen(
                 configFeedbackIsError = true
                 onAudit("local_server_config_save", "failed", AuditStatus.FAILED, 400, saveRes.error)
                 isActionBusy = false
+                onStateChanged()
                 return@launch
             }
 
             loadedConfig = saveRes.config
             configLoadedOnce = true
             applyConfigToDraft(saveRes.config)
-            appSecretInput = ""
+            appSecretDraft = ""
             secretVisible = false
             onAudit("local_server_config_save", "backend=${saveRes.config.backend}", AuditStatus.ALLOWED, 200, "")
 
@@ -421,6 +393,7 @@ internal fun PhoneServerScreen(
                     feedbackMessage = okMsg
                     feedbackIsError = false
                     showOpenTermuxHint = false
+                    GlassToaster.of(activity).show(tr.configFormTitle, okMsg, icon = GlassIconType.CHECK)
                     onAudit("local_server_start", startRes.message, AuditStatus.ALLOWED, 200, "save_and_start")
                 } else {
                     val errMsg = tr.friendlyServerError(startRes.message)
@@ -438,808 +411,777 @@ internal fun PhoneServerScreen(
                 }
             } else {
                 val readyAfterSave = saveRes.config.appId.isNotBlank() && saveRes.config.hasAppSecret
-                configFeedbackMessage = if (readyAfterSave) tr.configSavedHint else tr.configSavedNeedCredsHint
+                val msg = if (readyAfterSave) tr.configSavedHint else tr.configSavedNeedCredsHint
+                configFeedbackMessage = msg
                 configFeedbackIsError = false
+                GlassToaster.of(activity).show(tr.configFormTitle, msg, icon = GlassIconType.CHECK)
             }
 
-            refreshAll(false, false)
+            refreshAllSuspend(forceEnv = false, forceReloadConfig = false)
             isActionBusy = false
+            onStateChanged()
         }
     }
 
-    AnimatedContent(
-        targetState = activeSubTab,
-        transitionSpec = {
-            glassContentTransform(forward = targetState.ordinal >= initialState.ordinal)
-        },
-        label = "serverSubTabSwitch",
-    ) { tab ->
-        when (tab) {
-            PhoneServerSubTab.SETUP -> {
-                PhoneServerSetupTab(
-                    context = context,
-                    termuxInstalled = termuxInstalled,
-                    nodeState = nodeState,
-                    loadedConfig = loadedConfig,
-                    configLoadedOnce = configLoadedOnce,
-                    configDirty = configDirty,
-                    isProbing = isProbing,
-                    isActionBusy = isActionBusy,
-                    topClearance = topClearance,
-                    bottomClearance = bottomClearance,
-                    feedbackMessage = feedbackMessage,
-                    feedbackIsError = feedbackIsError,
-                    configFeedbackMessage = configFeedbackMessage,
-                    configFeedbackIsError = configFeedbackIsError,
-                    showOpenTermuxHint = showOpenTermuxHint,
-                    appIdInput = appIdInput,
-                    appIdError = appIdError,
-                    appIdShakeKey = appIdShakeKey,
-                    onAppIdChange = {
-                        appIdInput = it
-                        appIdError = null
-                        configDirty = true
-                    },
-                    appSecretInput = appSecretInput,
-                    appSecretError = appSecretError,
-                    appSecretShakeKey = appSecretShakeKey,
-                    onAppSecretChange = {
-                        appSecretInput = it
-                        appSecretError = null
-                        configDirty = true
-                    },
-                    secretVisible = secretVisible,
-                    onToggleSecretVisible = { secretVisible = !secretVisible },
-                    ownerIdsInput = ownerIdsInput,
-                    onOwnerIdsChange = {
-                        ownerIdsInput = it
-                        configDirty = true
-                    },
-                    selectedBackend = selectedBackend,
-                    onSelectBackend = {
-                        selectedBackend = it
-                        configDirty = true
-                    },
-                    unifiedBrain = unifiedBrain,
-                    onUnifiedBrainChange = {
-                        unifiedBrain = it
-                        configDirty = true
-                    },
-                    androidGatewayEnabled = androidGatewayEnabled,
-                    onAndroidGatewayChange = {
-                        androidGatewayEnabled = it
-                        configDirty = true
-                    },
-                    onLaunchEngine = onLaunchEngineClick,
-                    onRefresh = { scope.launch { refreshAll(true, false) } },
-                    onReloadConfig = { scope.launch { refreshAll(false, true) } },
-                    onStartBot = onStartBotClick,
-                    onStopBot = onStopBotClick,
-                    onSaveConfig = { onSaveConfigClick(false) },
-                    onSaveAndStart = { onSaveConfigClick(true) },
-                    onCopyCommand = { cmd ->
-                        copyTextToClipboard(context, "GravBox Termux Command", cmd)
-                        feedbackMessage = tr.copiedToClipboardHint
-                        feedbackIsError = false
-                        showOpenTermuxHint = termuxInstalled
-                    },
-                )
-            }
-
-            PhoneServerSubTab.LOGS -> {
-                PhoneServerLogsTab(
-                    context = context,
-                    termuxInstalled = termuxInstalled,
-                    nodeState = nodeState,
-                    serverLogs = serverLogs,
-                    isRefreshing = isLogsRefreshing || isProbing,
-                    feedback = logsFeedback,
-                    topClearance = topClearance,
-                    bottomClearance = bottomClearance,
-                    onRefresh = {
-                        logsFeedback = null
-                        scope.launch {
-                            if (nodeState.reachable) {
-                                refreshLogs()
-                                val freshState = LocalServerClient.fetchState(refreshEnv = false)
-                                nodeState = freshState
-                                onNodeStateChanged(freshState)
-                            } else {
-                                refreshAll(false, false)
-                            }
-                        }
-                    },
-                    onCopyAll = {
-                        if (serverLogs.isNotEmpty()) {
-                            copyTextToClipboard(context, "GravBox Server Logs", serverLogs.joinToString("\n"))
-                            logsFeedback = tr.logsCopiedHint
-                        }
-                    },
-                )
-            }
+    fun renderSubTab(parent: LinearLayout, subTab: PhoneServerSubTab) {
+        when (subTab) {
+            PhoneServerSubTab.SETUP -> renderSetupTab(parent)
+            PhoneServerSubTab.LOGS -> renderLogsTab(parent)
         }
     }
-}
 
-@Composable
-private fun PhoneServerSetupTab(
-    context: Context,
-    termuxInstalled: Boolean,
-    nodeState: LocalNodeState,
-    loadedConfig: LocalServerConfig,
-    configLoadedOnce: Boolean,
-    configDirty: Boolean,
-    isProbing: Boolean,
-    isActionBusy: Boolean,
-    topClearance: Dp,
-    bottomClearance: Dp,
-    feedbackMessage: String?,
-    feedbackIsError: Boolean,
-    configFeedbackMessage: String?,
-    configFeedbackIsError: Boolean,
-    showOpenTermuxHint: Boolean,
-    appIdInput: String,
-    appIdError: String?,
-    appIdShakeKey: Int,
-    onAppIdChange: (String) -> Unit,
-    appSecretInput: String,
-    appSecretError: String?,
-    appSecretShakeKey: Int,
-    onAppSecretChange: (String) -> Unit,
-    secretVisible: Boolean,
-    onToggleSecretVisible: () -> Unit,
-    ownerIdsInput: String,
-    onOwnerIdsChange: (String) -> Unit,
-    selectedBackend: String,
-    onSelectBackend: (String) -> Unit,
-    unifiedBrain: Boolean,
-    onUnifiedBrainChange: (Boolean) -> Unit,
-    androidGatewayEnabled: Boolean,
-    onAndroidGatewayChange: (Boolean) -> Unit,
-    onLaunchEngine: () -> Unit,
-    onRefresh: () -> Unit,
-    onReloadConfig: () -> Unit,
-    onStartBot: () -> Unit,
-    onStopBot: () -> Unit,
-    onSaveConfig: () -> Unit,
-    onSaveAndStart: () -> Unit,
-    onCopyCommand: (String) -> Unit,
-) {
-    val tr = LocalTr.current
-    val scrollState = rememberScrollState()
-    val scrollHub = LocalScrollHub.current
-    LaunchedEffect(scrollState) {
-        snapshotFlow { scrollState.value }.collect { scrollHub?.notifyScrolled(it) }
-    }
-    val hasStoredSecret = nodeState.server.hasAppSecret || loadedConfig.hasAppSecret
-    val isConfigReady = nodeState.reachable &&
-        nodeState.server.configExists &&
-        hasStoredSecret &&
-        (!configLoadedOnce || loadedConfig.appId.isNotBlank())
+    private fun renderSetupTab(parent: LinearLayout) {
+        val ctx = activity
+        val tr = getTr()
+        val p = GlassConfig.palette
+        val hasStoredSecret = nodeState.server.hasAppSecret || loadedConfig.hasAppSecret
+        val isConfigReady = nodeState.reachable &&
+            nodeState.server.configExists &&
+            hasStoredSecret &&
+            (!configLoadedOnce || loadedConfig.appId.isBlank().not())
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(scrollState)
-            .padding(
-                start = ScreenHPad,
-                end = ScreenHPad,
-                top = topClearance,
-                bottom = bottomClearance,
-            ),
-        verticalArrangement = Arrangement.spacedBy(PanelGap),
-    ) {
-        // 1. Engine & Bot Status Panel
-        GlassPanel(
-            borderColor = if (nodeState.reachable && nodeState.server.running) {
-                GravBoxColors.Success.copy(alpha = 0.45f)
-            } else {
-                GravBoxColors.PanelBorder
-            },
+        // 1. Engine & Bot Status Card
+        val statusCard = GravBoxViewKit.buildGlassCard(
+            context = ctx,
+            tintColor = if (nodeState.reachable && nodeState.server.running) p.success else Color.TRANSPARENT,
+            tintMix = if (nodeState.reachable && nodeState.server.running) 0.06f else 0f,
         ) {
-            GlassPanelHeader(
-                title = tr.serverStatusTitle,
-                subtitle = tr.serverStatusSubtitle,
-                trailing = {
-                    GlassIconButton(
-                        icon = Icons.Rounded.Refresh,
-                        contentDescription = tr.refreshStatus,
-                        size = GlassSize.Md,
-                        loading = isProbing,
+            addView(
+                GravBoxViewKit.buildCardHeader(
+                    context = ctx,
+                    title = tr.serverStatusTitle,
+                    subtitle = tr.serverStatusSubtitle,
+                    trailing = GravBoxViewKit.buildClearButton(
+                        context = ctx,
+                        label = if (isProbing) tr.checkingStatus else tr.refreshStatus,
+                        size = GlassButtonSize.XS,
+                        icon = GlassIconType.REFRESH,
                         enabled = !isProbing && !isActionBusy,
-                        onClick = onRefresh,
-                    )
-                },
+                        onClick = { refreshAll(forceEnv = true, forceReloadConfig = false) },
+                    ),
+                ),
             )
+            addView(GravBoxViewKit.buildHairline(ctx, 10f, 10f))
 
-            GlassHairline()
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                GlassListRow(
+            addView(
+                GravBoxViewKit.buildListRow(
+                    context = ctx,
                     title = tr.termuxLabel,
-                    trailing = {
-                        GlassBadge(
-                            text = if (termuxInstalled) tr.badgeInstalled else tr.badgeNotInstalled,
-                            color = if (termuxInstalled) GravBoxColors.Success else GravBoxColors.Warning,
-                        )
-                    },
-                )
-                GlassHairline()
-                GlassListRow(
+                    trailing = GravBoxViewKit.buildStatusPill(
+                        ctx,
+                        if (termuxInstalled) tr.badgeInstalled else tr.badgeNotInstalled,
+                        if (termuxInstalled) p.success else p.warning,
+                    ),
+                ),
+            )
+            addView(GravBoxViewKit.buildHairline(ctx, 8f, 8f))
+
+            addView(
+                GravBoxViewKit.buildListRow(
+                    context = ctx,
                     title = tr.localEngineLabel,
                     subtitle = tr.localEngineSubtitle,
-                    trailing = {
-                        GlassBadge(
-                            text = if (nodeState.reachable) tr.badgeOnline else tr.badgeOffline,
-                            color = if (nodeState.reachable) GravBoxColors.Success else GravBoxColors.Warning,
-                        )
-                    },
-                )
-                GlassHairline()
+                    trailing = GravBoxViewKit.buildStatusPill(
+                        ctx,
+                        if (nodeState.reachable) tr.badgeOnline else tr.badgeOffline,
+                        if (nodeState.reachable) p.success else p.warning,
+                    ),
+                ),
+            )
+            addView(GravBoxViewKit.buildHairline(ctx, 8f, 8f))
 
-                val (botBadgeText, botBadgeColor) = when {
-                    !nodeState.reachable -> tr.badgeEngineOffline to GravBoxColors.Neutral
-                    nodeState.server.running -> tr.badgeRunning to GravBoxColors.Success
-                    else -> tr.badgeStopped to GravBoxColors.Warning
-                }
-                GlassListRow(
+            val (botBadgeText, botBadgeColor) = when {
+                !nodeState.reachable -> tr.badgeEngineOffline to p.textMuted
+                nodeState.server.running -> tr.badgeRunning to p.success
+                else -> tr.badgeStopped to p.warning
+            }
+            addView(
+                GravBoxViewKit.buildListRow(
+                    context = ctx,
                     title = tr.localBotLabel,
                     subtitle = if (nodeState.reachable && nodeState.server.running) {
                         tr.botDetailLine(nodeState.server.pid, nodeState.server.uptimeSecs)
                     } else {
                         "bot.py"
                     },
-                    trailing = {
-                        GlassBadge(text = botBadgeText, color = botBadgeColor)
-                    },
-                )
+                    trailing = GravBoxViewKit.buildStatusPill(ctx, botBadgeText, botBadgeColor),
+                ),
+            )
 
-                if (nodeState.reachable) {
-                    GlassHairline()
-                    GlassListRow(
+            if (nodeState.reachable) {
+                addView(GravBoxViewKit.buildHairline(ctx, 8f, 8f))
+                addView(
+                    GravBoxViewKit.buildListRow(
+                        context = ctx,
                         title = tr.configStatusLabel,
-                        trailing = {
-                            GlassBadge(
-                                text = if (isConfigReady) tr.badgeConfigReady else tr.badgeConfigNeeded,
-                                color = if (isConfigReady) GravBoxColors.Success else GravBoxColors.Warning,
-                            )
-                        },
-                    )
-                }
+                        trailing = GravBoxViewKit.buildStatusPill(
+                            ctx,
+                            if (isConfigReady) tr.badgeConfigReady else tr.badgeConfigNeeded,
+                            if (isConfigReady) p.success else p.warning,
+                        ),
+                    ),
+                )
             }
 
-            GlassHairline()
+            addView(GravBoxViewKit.buildHairline(ctx, 10f, 10f))
 
-            // Strictly one height per row (40dp Md), 8dp gap
             if (!nodeState.reachable) {
-                GlassButton(
-                    text = tr.launchTermuxEngine,
-                    icon = Icons.Rounded.Terminal,
-                    tone = GlassTone.Primary,
-                    size = GlassSize.Md,
-                    enabled = !isActionBusy,
-                    onClick = onLaunchEngine,
-                    modifier = Modifier.fillMaxWidth(),
+                addView(
+                    GravBoxViewKit.buildTintedButton(
+                        context = ctx,
+                        label = tr.launchTermuxEngine,
+                        tintColor = p.accent,
+                        size = GlassButtonSize.MD,
+                        icon = GlassIconType.TERMINAL,
+                        enabled = !isActionBusy,
+                        onClick = { onLaunchEngineClick() },
+                    ),
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ),
                 )
             } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    GlassButton(
-                        text = tr.startLocalBot,
-                        icon = Icons.Rounded.PlayArrow,
-                        tone = GlassTone.Success,
-                        size = GlassSize.Md,
-                        enabled = !nodeState.server.running && !isActionBusy,
-                        onClick = onStartBot,
-                        modifier = Modifier.weight(1.35f),
-                    )
-                    GlassButton(
-                        text = tr.stopLocalBot,
-                        icon = Icons.Rounded.StopCircle,
-                        tone = GlassTone.Clear,
-                        size = GlassSize.Md,
-                        contentColor = GravBoxColors.Danger,
-                        enabled = nodeState.server.running && !isActionBusy,
-                        onClick = onStopBot,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-
-            AnimatedVisibility(
-                visible = feedbackMessage != null,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut(),
-            ) {
-                if (feedbackMessage != null) {
-                    GlassBanner(
-                        message = feedbackMessage,
-                        color = if (feedbackIsError) GravBoxColors.Danger else GravBoxColors.Primary,
-                        icon = if (feedbackIsError) Icons.Rounded.ErrorOutline else Icons.Rounded.Info,
-                        action = if (showOpenTermuxHint && termuxInstalled) {
-                            {
-                                GlassButton(
-                                    text = tr.openTermuxDirect,
-                                    icon = Icons.Rounded.OpenInNew,
-                                    size = GlassSize.Sm,
-                                    tone = GlassTone.Clear,
-                                    onClick = { LocalServerClient.openTermuxApp(context) },
-                                )
-                            }
-                        } else {
-                            null
+                val actionRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    clipChildren = false
+                    clipToPadding = false
+                    addView(
+                        GravBoxViewKit.buildTintedButton(
+                            context = ctx,
+                            label = tr.startLocalBot,
+                            tintColor = p.success,
+                            size = GlassButtonSize.MD,
+                            icon = GlassIconType.PLAY,
+                            enabled = !nodeState.server.running && !isActionBusy,
+                            onClick = { startBot() },
+                        ),
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.35f).apply {
+                            marginEnd = ctx.glassDpPx(6f)
                         },
                     )
+                    addView(
+                        GravBoxViewKit.buildClearButton(
+                            context = ctx,
+                            label = tr.stopLocalBot,
+                            size = GlassButtonSize.MD,
+                            textColor = p.danger,
+                            enabled = nodeState.server.running && !isActionBusy,
+                            onClick = { stopBot() },
+                        ),
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                    )
                 }
+                addView(actionRow)
+            }
+
+            val msg = feedbackMessage
+            if (!msg.isNullOrBlank()) {
+                val openTermuxBtn = if (showOpenTermuxHint && termuxInstalled) {
+                    GravBoxViewKit.buildClearButton(
+                        context = ctx,
+                        label = tr.openTermuxDirect,
+                        size = GlassButtonSize.XS,
+                        icon = GlassIconType.TERMINAL,
+                        onClick = { LocalServerClient.openTermuxApp(ctx) },
+                    )
+                } else {
+                    null
+                }
+                addView(
+                    GravBoxViewKit.buildBanner(
+                        context = ctx,
+                        message = msg,
+                        color = if (feedbackIsError) p.danger else p.accent,
+                        actionButton = openTermuxBtn,
+                    ),
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = ctx.glassDpPx(10f) },
+                )
             }
         }
+        parent.addView(statusCard, GravBoxViewKit.cardParams(ctx, 8f))
 
-        // 2. 100% Native Feishu & Backend Config Panel
-        GlassPanel {
-            GlassPanelHeader(
-                title = tr.configFormTitle,
-                badge = if (nodeState.reachable && configLoadedOnce) {
-                    {
-                        GlassBadge(
-                            text = if (configDirty) tr.configUnsavedBadge else tr.configSyncedBadge,
-                            color = if (configDirty) GravBoxColors.Warning else GravBoxColors.Success,
-                        )
-                    }
-                } else {
-                    null
-                },
-                trailing = if (nodeState.reachable) {
-                    {
-                        GlassIconButton(
-                            icon = Icons.Rounded.Refresh,
-                            contentDescription = tr.configReloadAction,
-                            size = GlassSize.Sm,
+        // 2. Native Feishu & Backend Config Form Card
+        val configCard = GravBoxViewKit.buildGlassCard(context = ctx) {
+            val headerTrailing = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                if (nodeState.reachable && configLoadedOnce) {
+                    addView(
+                        GravBoxViewKit.buildStatusPill(
+                            ctx,
+                            if (configDirty) tr.configUnsavedBadge else tr.configSyncedBadge,
+                            if (configDirty) p.warning else p.success,
+                        ),
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { marginEnd = ctx.glassDpPx(6f) },
+                    )
+                }
+                if (nodeState.reachable) {
+                    addView(
+                        GravBoxViewKit.buildClearButton(
+                            context = ctx,
+                            label = tr.configReloadAction,
+                            size = GlassButtonSize.XS,
+                            icon = GlassIconType.REFRESH,
                             enabled = !isProbing && !isActionBusy,
-                            onClick = onReloadConfig,
-                        )
-                    }
-                } else {
-                    null
-                },
+                            onClick = { refreshAll(forceEnv = false, forceReloadConfig = true) },
+                        ),
+                    )
+                }
+            }
+            addView(
+                GravBoxViewKit.buildCardHeader(
+                    context = ctx,
+                    title = tr.configFormTitle,
+                    trailing = headerTrailing,
+                ),
             )
 
-            AnimatedVisibility(
-                visible = !nodeState.reachable,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut(),
-            ) {
-                GlassBanner(
-                    message = tr.configOfflineNotice,
-                    color = GravBoxColors.Warning,
-                    icon = Icons.Rounded.Warning,
+            if (!nodeState.reachable) {
+                addView(
+                    GravBoxViewKit.buildBanner(ctx, tr.configOfflineNotice, p.warning),
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = ctx.glassDpPx(10f) },
                 )
             }
 
-            GlassInput(
-                value = appIdInput,
-                onValueChange = onAppIdChange,
-                label = tr.feishuAppIdLabel,
-                placeholder = tr.feishuAppIdPlaceholder,
-                errorText = appIdError,
-                shakeKey = appIdShakeKey,
-                monospace = true,
+            // Feishu App ID
+            addView(GravBoxViewKit.buildFieldLabel(ctx, tr.feishuAppIdLabel, topDp = 12f))
+            val appIdInput = GlassInput(ctx).apply {
+                hint = tr.feishuAppIdPlaceholder
+                editText.typeface = Typeface.MONOSPACE
+                editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                text = appIdDraft
+                onTextChanged = { txt ->
+                    if (txt != appIdDraft) {
+                        appIdDraft = txt
+                        appIdError = null
+                        configDirty = true
+                    }
+                }
+            }
+            addView(
+                appIdInput,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
             )
+            appIdError?.let { err ->
+                addView(GravBoxViewKit.buildSupportingText(ctx, err, p.danger))
+            }
 
-            GlassInput(
-                value = appSecretInput,
-                onValueChange = onAppSecretChange,
-                label = tr.feishuAppSecretLabel,
-                placeholder = if (loadedConfig.hasAppSecret) {
+            // Feishu App Secret + show/hide toggle
+            val secretHeaderRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(ctx.glassDpPx(6f), ctx.glassDpPx(8f), ctx.glassDpPx(4f), ctx.glassDpPx(2f))
+                addView(
+                    TextView(ctx).apply {
+                        text = tr.feishuAppSecretLabel
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                        setTextColor(p.textMuted)
+                    },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+            }
+            val secretInput = GlassInput(ctx).apply {
+                hint = if (loadedConfig.hasAppSecret) {
                     tr.feishuAppSecretConfiguredPlaceholder
                 } else {
                     tr.feishuAppSecretEmptyPlaceholder
-                },
-                supportingText = if (loadedConfig.hasAppSecret) tr.secretConfiguredHint else null,
-                supportingColor = GravBoxColors.Success,
-                errorText = appSecretError,
-                shakeKey = appSecretShakeKey,
-                secret = true,
-                secretVisible = secretVisible,
-                onToggleSecretVisible = onToggleSecretVisible,
-                secretToggleDescription = if (secretVisible) tr.hideSecretDesc else tr.showSecretDesc,
-            )
-
-            GlassInput(
-                value = ownerIdsInput,
-                onValueChange = onOwnerIdsChange,
-                label = tr.ownerOpenIdsLabel,
-                placeholder = tr.ownerOpenIdsPlaceholder,
-                supportingText = tr.ownerOpenIdsHint,
-                monospace = true,
-            )
-
-            // 6 Backend Engine choices (32dp GlassChips, 8dp gap)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = tr.backendEngineLabel,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = GravBoxColors.TextSecondary,
-                    modifier = Modifier.padding(start = 4.dp),
-                )
-                LocalServerClient.VALID_BACKENDS.chunked(3).forEach { rowBackends ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        rowBackends.forEach { backendKey ->
-                            GlassChip(
-                                text = backendKey,
-                                selected = selectedBackend == backendKey,
-                                onClick = { onSelectBackend(backendKey) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
+                }
+                editText.typeface = Typeface.MONOSPACE
+                editText.inputType = if (secretVisible) {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                } else {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+                text = appSecretDraft
+                onTextChanged = { txt ->
+                    if (txt != appSecretDraft) {
+                        appSecretDraft = txt
+                        appSecretError = null
+                        configDirty = true
                     }
                 }
             }
-
-            GlassHairline()
-
-            GlassListRow(
-                title = tr.unifiedBrainTitle,
-                subtitle = tr.unifiedBrainDesc,
-                trailing = {
-                    GlassSwitch(
-                        checked = unifiedBrain,
-                        onCheckedChange = onUnifiedBrainChange,
-                    )
-                },
-            )
-
-            GlassHairline()
-
-            GlassListRow(
-                title = tr.androidGatewayTitle,
-                subtitle = tr.androidGatewayDesc,
-                trailing = {
-                    GlassSwitch(
-                        checked = androidGatewayEnabled,
-                        onCheckedChange = onAndroidGatewayChange,
-                    )
-                },
-            )
-
-            AnimatedVisibility(
-                visible = configFeedbackMessage != null,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut(),
-            ) {
-                if (configFeedbackMessage != null) {
-                    GlassBanner(
-                        message = configFeedbackMessage,
-                        color = if (configFeedbackIsError) GravBoxColors.Danger else GravBoxColors.Success,
-                        icon = if (configFeedbackIsError) Icons.Rounded.ErrorOutline else Icons.Rounded.Info,
-                    )
-                }
-            }
-
-            // Primary CTA row (both 48dp Lg, 8dp gap — single tinted GlassActionButton on screen)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                GlassButton(
-                    text = tr.saveConfigAction,
-                    icon = Icons.Rounded.Save,
-                    size = GlassSize.Lg,
-                    tone = GlassTone.Clear,
-                    enabled = nodeState.reachable && !isActionBusy,
-                    onClick = onSaveConfig,
-                    modifier = Modifier.weight(1f),
-                )
-                GlassActionButton(
-                    text = tr.saveAndStartAction,
-                    icon = Icons.Rounded.PlayArrow,
-                    tone = GlassTone.Primary,
-                    enabled = nodeState.reachable && !isActionBusy,
-                    loading = isActionBusy,
-                    onClick = onSaveAndStart,
-                    modifier = Modifier.weight(1.25f),
-                )
-            }
-        }
-
-        // 3. Collapsible Termux Helper Disclosure
-        GlassDisclosure(
-            title = tr.termuxHelperTitle,
-            subtitle = if (termuxInstalled) {
-                tr.termuxHelperSubtitleInstalled
-            } else {
-                tr.termuxHelperSubtitleMissing
-            },
-            icon = Icons.Rounded.Terminal,
-            iconTint = GravBoxColors.Primary,
-            initiallyExpanded = !termuxInstalled,
-        ) {
-            GlassHairline()
-            if (termuxInstalled) {
-                Text(
-                    text = tr.termuxHelperDescInstalled,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
-                    color = GravBoxColors.TextSecondary,
-                )
-                GlassButton(
-                    text = tr.openTermuxDirect,
-                    icon = Icons.Rounded.OpenInNew,
-                    size = GlassSize.Md,
-                    tone = GlassTone.Clear,
-                    onClick = { LocalServerClient.openTermuxApp(context) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (!nodeState.reachable) {
-                    Text(
-                        text = tr.termuxExternalAppsHint,
-                        fontSize = 12.sp,
-                        color = GravBoxColors.TextSecondary,
-                    )
-                    CopyableCommandInset(
-                        command = LocalServerClient.SETUP_EXTERNAL_APPS_CMD,
-                        copyLabel = tr.copyAction,
-                        onCopy = { onCopyCommand(LocalServerClient.SETUP_EXTERNAL_APPS_CMD) },
-                    )
-                }
-            } else {
-                Text(
-                    text = tr.termuxHelperDescNotInstalled,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
-                    color = GravBoxColors.TextSecondary,
-                )
-                CopyableCommandInset(
-                    command = LocalServerClient.SETUP_INSTALL_CMD,
-                    copyLabel = tr.copyAction,
-                    onCopy = { onCopyCommand(LocalServerClient.SETUP_INSTALL_CMD) },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun PhoneServerLogsTab(
-    context: Context,
-    termuxInstalled: Boolean,
-    nodeState: LocalNodeState,
-    serverLogs: List<String>,
-    isRefreshing: Boolean,
-    feedback: String?,
-    topClearance: Dp,
-    bottomClearance: Dp,
-    onRefresh: () -> Unit,
-    onCopyAll: () -> Unit,
-) {
-    val tr = LocalTr.current
-    val listState = rememberLazyListState()
-    val scrollHub = LocalScrollHub.current
-
-    LaunchedEffect(listState) {
-        snapshotFlow {
-            listState.firstVisibleItemIndex * 40 + listState.firstVisibleItemScrollOffset
-        }.collect { scrollHub?.notifyScrolled(it) }
-    }
-
-    LaunchedEffect(serverLogs.size) {
-        if (serverLogs.isNotEmpty()) {
-            listState.scrollToItem(serverLogs.lastIndex)
-        }
-    }
-
-    val (badgeText, badgeColor) = when {
-        !nodeState.reachable -> tr.badgeEngineOffline to GravBoxColors.Neutral
-        nodeState.server.running -> tr.badgeRunning to GravBoxColors.Success
-        else -> tr.badgeStopped to GravBoxColors.Warning
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(
-                start = ScreenHPad,
-                end = ScreenHPad,
-                top = topClearance,
-                bottom = bottomClearance,
-            ),
-        verticalArrangement = Arrangement.spacedBy(PanelGap),
-    ) {
-        // Header with 1-word badge + grouped liquid-glass utility icon buttons
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = tr.logsTitle,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = GravBoxColors.TextPrimary,
-                    )
-                    GlassBadge(text = badgeText, color = badgeColor)
-                }
-                Text(
-                    text = if (nodeState.reachable && nodeState.server.running && nodeState.server.pid != null) {
-                        "${tr.logsCount(serverLogs.size)} · PID ${nodeState.server.pid}"
+            val toggleSecretBtn = GravBoxViewKit.buildClearButton(
+                context = ctx,
+                label = if (secretVisible) tr.hideSecretDesc else tr.showSecretDesc,
+                size = GlassButtonSize.XS,
+                onClick = {
+                    secretVisible = !secretVisible
+                    val sel = secretInput.editText.selectionEnd.coerceAtLeast(0)
+                    secretInput.editText.inputType = if (secretVisible) {
+                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
                     } else {
-                        tr.logsCount(serverLogs.size)
-                    },
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = GravBoxColors.TextSecondary,
-                )
+                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    }
+                    secretInput.editText.typeface = Typeface.MONOSPACE
+                    secretInput.editText.setSelection(sel.coerceAtMost(secretInput.text.length))
+                },
+            ).apply {
+                val origClick = onClick
+                onClick = {
+                    origClick?.invoke()
+                    text = if (secretVisible) tr.hideSecretDesc else tr.showSecretDesc
+                }
             }
-            Spacer(modifier = Modifier.width(8.dp))
-            GlassButtonGroup(
-                size = GlassSize.Md,
-                actions = listOf(
-                    GlassGroupAction(
-                        icon = Icons.Rounded.Refresh,
-                        contentDescription = tr.refreshStatus,
-                        enabled = !isRefreshing,
-                        loading = isRefreshing,
-                        onClick = onRefresh,
-                    ),
-                    GlassGroupAction(
-                        icon = Icons.Rounded.ContentCopy,
-                        contentDescription = tr.copyAllLogs,
-                        enabled = serverLogs.isNotEmpty(),
-                        onClick = onCopyAll,
-                    ),
-                    GlassGroupAction(
-                        icon = Icons.Rounded.Terminal,
-                        contentDescription = tr.openTermuxDirect,
-                        enabled = termuxInstalled,
-                        onClick = { LocalServerClient.openTermuxApp(context) },
-                    ),
+            secretHeaderRow.addView(toggleSecretBtn)
+            addView(secretHeaderRow)
+            addView(
+                secretInput,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
+            if (appSecretError != null) {
+                addView(GravBoxViewKit.buildSupportingText(ctx, appSecretError!!, p.danger))
+            } else if (loadedConfig.hasAppSecret) {
+                addView(GravBoxViewKit.buildSupportingText(ctx, tr.secretConfiguredHint, p.success))
+            }
+
+            // Owner Open ID
+            addView(GravBoxViewKit.buildFieldLabel(ctx, tr.ownerOpenIdsLabel, topDp = 8f))
+            val ownersInput = GlassInput(ctx).apply {
+                hint = tr.ownerOpenIdsPlaceholder
+                editText.typeface = Typeface.MONOSPACE
+                editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                text = ownerIdsDraft
+                onTextChanged = { txt ->
+                    if (txt != ownerIdsDraft) {
+                        ownerIdsDraft = txt
+                        configDirty = true
+                    }
+                }
+            }
+            addView(
+                ownersInput,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
+            addView(GravBoxViewKit.buildSupportingText(ctx, tr.ownerOpenIdsHint))
+
+            // Backend Engine selector (11 Stretch GlassSelect!)
+            val backendRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(ctx.glassDpPx(4f), ctx.glassDpPx(10f), 0, ctx.glassDpPx(4f))
+                addView(
+                    TextView(ctx).apply {
+                        text = tr.backendEngineLabel
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                        setTextColor(p.text)
+                    },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                val select = GlassSelect(ctx).apply {
+                    buttonSize = GlassButtonSize.SM
+                    shadowInsetDp = 4f
+                    options = LocalServerClient.VALID_BACKENDS
+                    selectedIndex = LocalServerClient.VALID_BACKENDS.indexOf(selectedBackend).coerceAtLeast(0)
+                    onOptionSelected = { _, value ->
+                        if (selectedBackend != value) {
+                            selectedBackend = value
+                            configDirty = true
+                            onStateChanged()
+                        }
+                    }
+                }
+                addView(select)
+            }
+            addView(backendRow)
+
+            addView(GravBoxViewKit.buildHairline(ctx, 8f, 8f))
+
+            // Unified Brain toggle
+            val brainSwitch = GlassSwitch(ctx).apply {
+                setCheckedImmediate(unifiedBrain)
+                onCheckedChanged = { checked ->
+                    if (unifiedBrain != checked) {
+                        unifiedBrain = checked
+                        configDirty = true
+                    }
+                }
+            }
+            addView(
+                GravBoxViewKit.buildListRow(
+                    context = ctx,
+                    title = tr.unifiedBrainTitle,
+                    subtitle = tr.unifiedBrainDesc,
+                    trailing = brainSwitch,
                 ),
             )
-        }
 
-        AnimatedVisibility(
-            visible = feedback != null,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
-        ) {
-            if (feedback != null) {
-                GlassBanner(
-                    message = feedback,
-                    color = GravBoxColors.Primary,
-                    icon = Icons.Rounded.Info,
+            addView(GravBoxViewKit.buildHairline(ctx, 6f, 6f))
+
+            // Peripheral Gateway toggle
+            val gwSwitch = GlassSwitch(ctx).apply {
+                setCheckedImmediate(androidGatewayEnabled)
+                onCheckedChanged = { checked ->
+                    if (androidGatewayEnabled != checked) {
+                        androidGatewayEnabled = checked
+                        configDirty = true
+                    }
+                }
+            }
+            addView(
+                GravBoxViewKit.buildListRow(
+                    context = ctx,
+                    title = tr.androidGatewayTitle,
+                    subtitle = tr.androidGatewayDesc,
+                    trailing = gwSwitch,
+                ),
+            )
+
+            val cfgMsg = configFeedbackMessage
+            if (!cfgMsg.isNullOrBlank()) {
+                addView(
+                    GravBoxViewKit.buildBanner(
+                        ctx,
+                        cfgMsg,
+                        if (configFeedbackIsError) p.danger else p.success,
+                    ),
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = ctx.glassDpPx(10f) },
                 )
             }
+
+            // Primary CTA Row: Save | Save & Start
+            val ctaRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                clipChildren = false
+                clipToPadding = false
+                addView(
+                    GravBoxViewKit.buildClearButton(
+                        context = ctx,
+                        label = tr.saveConfigAction,
+                        size = GlassButtonSize.MD,
+                        enabled = nodeState.reachable && !isActionBusy,
+                        onClick = { saveConfig(startAfterSave = false) },
+                    ),
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = ctx.glassDpPx(6f)
+                    },
+                )
+                addView(
+                    GravBoxViewKit.buildTintedButton(
+                        context = ctx,
+                        label = tr.saveAndStartAction,
+                        tintColor = p.accent,
+                        size = GlassButtonSize.MD,
+                        icon = GlassIconType.PLAY,
+                        enabled = nodeState.reachable && !isActionBusy,
+                        onClick = { saveConfig(startAfterSave = true) },
+                    ),
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f),
+                )
+            }
+            addView(
+                ctaRow,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = ctx.glassDpPx(12f) },
+            )
+        }
+        parent.addView(configCard, GravBoxViewKit.cardParams(ctx, 12f))
+
+        // 3. Termux Helper Card
+        val helperCard = GravBoxViewKit.buildGlassCard(context = ctx) {
+            val toggleBtn = GravBoxViewKit.buildClearButton(
+                context = ctx,
+                label = if (termuxHelperExpanded) tr.t("Hide", "收起") else tr.t("Expand", "展开"),
+                icon = if (termuxHelperExpanded) GlassIconType.CHEVRON_UP else GlassIconType.CHEVRON_DOWN,
+                size = GlassButtonSize.XS,
+                onClick = {
+                    termuxHelperExpanded = !termuxHelperExpanded
+                    onStateChanged()
+                },
+            )
+            addView(
+                GravBoxViewKit.buildCardHeader(
+                    context = ctx,
+                    title = tr.termuxHelperTitle,
+                    subtitle = if (termuxInstalled) {
+                        tr.termuxHelperSubtitleInstalled
+                    } else {
+                        tr.termuxHelperSubtitleMissing
+                    },
+                    trailing = toggleBtn,
+                ),
+            )
+            if (termuxHelperExpanded) {
+                addView(GravBoxViewKit.buildHairline(ctx, 10f, 10f))
+                if (termuxInstalled) {
+                    addView(
+                        TextView(ctx).apply {
+                            text = tr.termuxHelperDescInstalled
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                            setLineSpacing(ctx.glassDp(2f), 1f)
+                            setTextColor(p.textMuted)
+                        },
+                    )
+                    addView(
+                        GravBoxViewKit.buildClearButton(
+                            context = ctx,
+                            label = tr.openTermuxDirect,
+                            icon = GlassIconType.TERMINAL,
+                            size = GlassButtonSize.SM,
+                            onClick = { LocalServerClient.openTermuxApp(ctx) },
+                        ),
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = ctx.glassDpPx(8f) },
+                    )
+                    if (!nodeState.reachable) {
+                        addView(
+                            TextView(ctx).apply {
+                                text = tr.termuxExternalAppsHint
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                                setTextColor(p.textMuted)
+                                setPadding(0, ctx.glassDpPx(10f), 0, ctx.glassDpPx(6f))
+                            },
+                        )
+                        addView(
+                            GravBoxViewKit.buildCopyableCommandBox(
+                                context = ctx,
+                                command = LocalServerClient.SETUP_EXTERNAL_APPS_CMD,
+                                copyLabel = tr.copyAction,
+                                onCopy = {
+                                    GravBoxViewKit.copyToClipboard(
+                                        ctx,
+                                        "GravBox Termux External Apps",
+                                        LocalServerClient.SETUP_EXTERNAL_APPS_CMD,
+                                    )
+                                    GlassToaster.of(ctx).show(
+                                        tr.copyAction,
+                                        tr.copiedToClipboardHint,
+                                        icon = GlassIconType.COPY,
+                                    )
+                                },
+                            ),
+                        )
+                    }
+                } else {
+                    addView(
+                        TextView(ctx).apply {
+                            text = tr.termuxHelperDescNotInstalled
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                            setLineSpacing(ctx.glassDp(2f), 1f)
+                            setTextColor(p.textMuted)
+                            setPadding(0, 0, 0, ctx.glassDpPx(8f))
+                        },
+                    )
+                    addView(
+                        GravBoxViewKit.buildCopyableCommandBox(
+                            context = ctx,
+                            command = LocalServerClient.SETUP_INSTALL_CMD,
+                            copyLabel = tr.copyAction,
+                            onCopy = {
+                                GravBoxViewKit.copyToClipboard(
+                                    ctx,
+                                    "GravBox Termux Install",
+                                    LocalServerClient.SETUP_INSTALL_CMD,
+                                )
+                                GlassToaster.of(ctx).show(
+                                    tr.copyAction,
+                                    tr.copiedToClipboardHint,
+                                    icon = GlassIconType.COPY,
+                                )
+                            },
+                        ),
+                    )
+                }
+            }
+        }
+        parent.addView(helperCard, GravBoxViewKit.cardParams(ctx, 12f))
+    }
+
+    private fun renderLogsTab(parent: LinearLayout) {
+        val ctx = activity
+        val tr = getTr()
+        val p = GlassConfig.palette
+
+        val (badgeText, badgeColor) = when {
+            !nodeState.reachable -> tr.badgeEngineOffline to p.textMuted
+            nodeState.server.running -> tr.badgeRunning to p.success
+            else -> tr.badgeStopped to p.warning
         }
 
-        // Apple dark terminal inset inside a plain crisp white panel frame
-        GlassPanel(
-            modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(8.dp),
-            verticalSpacing = 0.dp,
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(GravBoxColors.Terminal),
-            ) {
-                when {
-                    !nodeState.reachable -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(20.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = tr.logsEngineOffline,
-                                fontSize = 13.sp,
-                                lineHeight = 19.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = GravBoxColors.TerminalDim,
+        // Top Logs header + shared GlassButtonGroup (12 Share)
+        val headerRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(ctx.glassDpPx(4f), ctx.glassDpPx(6f), ctx.glassDpPx(4f), ctx.glassDpPx(6f))
+            val leftCol = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                val titleRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(
+                        TextView(ctx).apply {
+                            text = tr.logsTitle
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                            setTextColor(p.text)
+                        },
+                    )
+                    addView(
+                        GravBoxViewKit.buildStatusPill(ctx, badgeText, badgeColor),
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { marginStart = ctx.glassDpPx(8f) },
+                    )
+                }
+                addView(titleRow)
+                addView(
+                    TextView(ctx).apply {
+                        text = if (nodeState.reachable && nodeState.server.running && nodeState.server.pid != null) {
+                            "${tr.logsCount(serverLogs.size)} · PID ${nodeState.server.pid}"
+                        } else {
+                            tr.logsCount(serverLogs.size)
+                        }
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        typeface = Typeface.MONOSPACE
+                        setTextColor(p.textMuted)
+                        setPadding(0, ctx.glassDpPx(2f), 0, 0)
+                    },
+                )
+            }
+            addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        parent.addView(headerRow)
+
+        val group = GlassButtonGroup(ctx).apply {
+            actions = listOf(
+                GlassGroupAction(tr.refreshStatus, GlassIconType.REFRESH),
+                GlassGroupAction(tr.copyAllLogs, GlassIconType.COPY),
+                GlassGroupAction("Termux", GlassIconType.TERMINAL),
+            )
+            onActionClicked = { idx, _ ->
+                when (idx) {
+                    0 -> refreshLogs()
+                    1 -> {
+                        if (serverLogs.isNotEmpty()) {
+                            GravBoxViewKit.copyToClipboard(
+                                ctx,
+                                "GravBox Server Logs",
+                                serverLogs.joinToString("\n"),
+                            )
+                            GlassToaster.of(ctx).show(
+                                tr.logsTitle,
+                                tr.logsCopiedHint,
+                                icon = GlassIconType.COPY,
                             )
                         }
                     }
-
-                    serverLogs.isEmpty() -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(20.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = tr.noLogsYet,
-                                fontSize = 13.sp,
-                                lineHeight = 19.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = GravBoxColors.TerminalDim,
+                    2 -> {
+                        if (termuxInstalled) {
+                            LocalServerClient.openTermuxApp(ctx)
+                        } else {
+                            GlassToaster.of(ctx).show(
+                                tr.termuxLabel,
+                                tr.launchNotInstalledHint,
+                                icon = GlassIconType.INFO,
                             )
-                        }
-                    }
-
-                    else -> {
-                        SelectionContainer(modifier = Modifier.fillMaxSize()) {
-                            LazyColumn(
-                                state = listState,
-                                modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                itemsIndexed(serverLogs) { index, line ->
-                                    val lineColor = when {
-                                        line.contains("ERROR", ignoreCase = true) ||
-                                            line.contains("Traceback", ignoreCase = true) ||
-                                            line.contains("Exception", ignoreCase = true) ||
-                                            line.contains("CRITICAL", ignoreCase = true) -> TerminalErrorColor
-                                        line.contains("WARN", ignoreCase = true) -> TerminalWarnColor
-                                        line.startsWith("[mobile_node]") -> TerminalAccentColor
-                                        else -> GravBoxColors.TerminalText
-                                    }
-                                    Text(
-                                        text = "${index + 1}. $line",
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.sp,
-                                        lineHeight = 16.sp,
-                                        color = lineColor,
-                                    )
-                                }
-                            }
                         }
                     }
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun CopyableCommandInset(
-    command: String,
-    copyLabel: String,
-    onCopy: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(GravBoxColors.Terminal)
-            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = command,
-            fontSize = 11.sp,
-            lineHeight = 16.sp,
-            fontFamily = FontFamily.Monospace,
-            color = GravBoxColors.TerminalText,
-            modifier = Modifier.weight(1f),
+        parent.addView(
+            group,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
         )
-        GlassIconButton(
-            icon = Icons.Rounded.ContentCopy,
-            contentDescription = copyLabel,
-            size = GlassSize.Sm,
-            tone = GlassTone.Clear,
-            onClick = onCopy,
-        )
-    }
-}
 
-private fun copyTextToClipboard(context: Context, label: String, text: String) {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        // Dark Terminal inset inside a crisp GlassCard
+        val logsCard = GravBoxViewKit.buildGlassCard(context = ctx, padHDp = 12f, padVDp = 12f) {
+            val terminalScroll = ScrollView(ctx).apply {
+                background = GradientDrawable().apply {
+                    cornerRadius = ctx.glassDp(16f)
+                    setColor(GravBoxViewKit.TerminalBg)
+                }
+                setPadding(
+                    ctx.glassDpPx(12f),
+                    ctx.glassDpPx(12f),
+                    ctx.glassDpPx(12f),
+                    ctx.glassDpPx(12f),
+                )
+                isNestedScrollingEnabled = true
+            }
+            val terminalText = TextView(ctx).apply {
+                typeface = Typeface.MONOSPACE
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setLineSpacing(ctx.glassDp(3f), 1f)
+                setTextIsSelectable(true)
+                when {
+                    !nodeState.reachable -> {
+                        text = tr.logsEngineOffline
+                        setTextColor(GravBoxViewKit.TerminalDim)
+                    }
+                    serverLogs.isEmpty() -> {
+                        text = tr.noLogsYet
+                        setTextColor(GravBoxViewKit.TerminalDim)
+                    }
+                    else -> {
+                        val ssb = SpannableStringBuilder()
+                        serverLogs.forEachIndexed { idx, line ->
+                            val start = ssb.length
+                            ssb.append("${idx + 1}. $line")
+                            if (idx < serverLogs.lastIndex) ssb.append('\n')
+                            val color = when {
+                                line.contains("ERROR", ignoreCase = true) ||
+                                    line.contains("Traceback", ignoreCase = true) ||
+                                    line.contains("Exception", ignoreCase = true) ||
+                                    line.contains("CRITICAL", ignoreCase = true) -> GravBoxViewKit.TerminalError
+                                line.contains("WARN", ignoreCase = true) -> GravBoxViewKit.TerminalWarn
+                                line.startsWith("[mobile_node]") -> GravBoxViewKit.TerminalAccent
+                                else -> GravBoxViewKit.TerminalText
+                            }
+                            ssb.setSpan(
+                                ForegroundColorSpan(color),
+                                start,
+                                ssb.length,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                        }
+                        text = ssb
+                    }
+                }
+            }
+            terminalScroll.addView(
+                terminalText,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+            addView(
+                terminalScroll,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ctx.glassDpPx(380f),
+                ),
+            )
+            if (serverLogs.isNotEmpty()) {
+                terminalScroll.post { terminalScroll.fullScroll(View.FOCUS_DOWN) }
+            }
+        }
+        parent.addView(logsCard, GravBoxViewKit.cardParams(ctx, 8f))
+    }
 }

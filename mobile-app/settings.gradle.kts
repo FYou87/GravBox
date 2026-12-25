@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "GravBoxMobile"
-include(":app")
+include(":app", ":liquidglass")

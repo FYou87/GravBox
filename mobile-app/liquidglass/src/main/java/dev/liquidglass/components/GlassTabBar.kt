@@ -1,0 +1,492 @@
+package dev.liquidglass.components
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.util.AttributeSet
+import android.view.MotionEvent
+import android.view.View
+import dev.liquidglass.core.GlassBackdropLayout
+import dev.liquidglass.core.GlassConfig
+import dev.liquidglass.core.GlassDrawParams
+import dev.liquidglass.core.GlassIconType
+import dev.liquidglass.core.GlassIcons
+import dev.liquidglass.core.GlassMath
+import dev.liquidglass.core.GlassOptics
+import dev.liquidglass.core.GlassRenderer
+import dev.liquidglass.core.GlassSprings
+import dev.liquidglass.core.GlassSurface
+import dev.liquidglass.core.SpringParams
+import dev.liquidglass.core.SpringState
+import dev.liquidglass.core.blendColor
+import dev.liquidglass.core.dp
+import dev.liquidglass.core.glassHapticTick
+import dev.liquidglass.core.glassSp
+import dev.liquidglass.core.withAlpha
+import kotlin.math.abs
+
+data class GlassTabItem(val label: String, val icon: GlassIconType)
+
+/**
+ * `GlassTabBar` (Navigate) — matches `glass-tab-bar.tsx` + `glass-tab-bar-motion.ts`:
+ * - Resting selection is a quiet flat pill inside the frosted floating bar (`bg-black/[0.075]` light,
+ *   `dark:bg-black/[0.34]` dark, `#0055B3` / `#7AC0FF` active accent) — NEVER punches through to raw page text!
+ * - Pressing or dragging lifts the selection (`hang = 0.22s` minimum hold) into an overhanging clear
+ *   magnifying lens (`+16dp` lift, `magnify = 0.16`, velocity squash/stretch) that bends the bar & tab icons/labels!
+ * - Dragging inside or past any edge pulls and stretches the entire bar in 2D (`pullX` & `pullY`) with rubber-band resistance.
+ */
+class GlassTabBar @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0
+) : View(context, attrs, defStyleAttr) {
+
+    var items: List<GlassTabItem> = listOf(
+        GlassTabItem("Overview", GlassIconType.HOME),
+        GlassTabItem("Controls", GlassIconType.SLIDERS),
+        GlassTabItem("Pickers", GlassIconType.CALENDAR),
+        GlassTabItem("Overlays", GlassIconType.LAYERS)
+    )
+        set(value) {
+            field = value.ifEmpty { listOf(GlassTabItem("Home", GlassIconType.HOME)) }
+            selectedIndex = selectedIndex.coerceIn(0, field.lastIndex)
+            posSpring.snap(selectedIndex.toFloat())
+            invalidate()
+        }
+
+    var selectedIndex: Int = 0
+        set(value) {
+            val next = value.coerceIn(0, maxOf(0, items.lastIndex))
+            if (field != next) {
+                field = next
+                if (!isAttachedToWindow || GlassConfig.isReducedMotion()) {
+                    posSpring.snap(next.toFloat())
+                    invalidate()
+                } else {
+                    raised = true
+                    raisedForSec = 0f
+                    lowering = true
+                    scheduleTick()
+                }
+                onTabSelected?.invoke(next)
+            }
+        }
+
+    private var surfaceOverride: GlassSurface? = null
+    var surface: GlassSurface
+        get() = surfaceOverride ?: GlassConfig.defaultSurface
+        set(value) {
+            surfaceOverride = value
+            invalidate()
+        }
+
+    var onTabSelected: ((Int) -> Unit)? = null
+
+    private val renderer = GlassRenderer()
+    private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val pillRect = RectF()
+    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textSize = context.glassSp(10.5f)
+    }
+
+    private var barBmp: Bitmap? = null
+    private var barCanvas: Canvas? = null
+    private var barShader: BitmapShader? = null
+
+    // Exact period springs from `glass-tab-bar-motion.ts`: omega = 2*PI / response
+    private val settleParams = SpringParams(omega = 15.71f, zeta = 0.85f) // response 0.40, damping 0.85
+    private val followParams = SpringParams(omega = 31.42f, zeta = 0.85f) // response 0.20, damping 0.85
+    private val riseParams = SpringParams(omega = 25.13f, zeta = 1.0f)    // response 0.25, damping 1.0
+    private val fadeParams = SpringParams(omega = 15.71f, zeta = 1.0f)    // response 0.40, damping 1.0
+    private val barHoldParams = SpringParams(omega = 20.5f, zeta = 0.625f)
+    private val barReleaseParams = SpringParams(omega = 17.4f, zeta = 0.55f)
+
+    private val posSpring = SpringState(0f, 0f)
+    private val pullXSpring = SpringState(0f, 0f)
+    private val pullYSpring = SpringState(0f, 0f)
+    private val barGrowSpring = SpringState(1f, 0f)
+    private val liftSpring = SpringState(0f, 0f)
+    private val clearSpring = SpringState(0f, 0f)
+
+    private var held = false
+    private var dragged = false
+    private var raised = false
+    private var lowering = false
+    private var raisedForSec = 0f
+    private var downX = 0f
+    private var downY = 0f
+    private var downIdx = 0
+    private var dragPos = 0f
+    private var pullTargetX = 0f
+    private var pullTargetY = 0f
+    private var lastHapticIdx = -1
+    private var animating = false
+    private var lastFrameNs = 0L
+
+    private val themeListener: () -> Unit = {
+        invalidate()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        GlassConfig.addThemeListener(themeListener)
+    }
+
+    override fun onDetachedFromWindow() {
+        GlassConfig.removeThemeListener(themeListener)
+        barBmp = null
+        barCanvas = null
+        barShader = null
+        animating = false
+        super.onDetachedFromWindow()
+    }
+
+    private fun scheduleTick() {
+        if (!animating) {
+            animating = true
+            lastFrameNs = 0L
+            postOnAnimation(tick)
+        }
+    }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            val now = System.nanoTime()
+            val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
+            lastFrameNs = now
+            val rm = GlassConfig.isReducedMotion()
+
+            val goalPos = if (held && dragged) dragPos else if (held) downIdx.toFloat() else selectedIndex.toFloat()
+            val m1 = posSpring.step(goalPos, if (held && dragged) followParams else settleParams, dt, rm)
+
+            if (raised) raisedForSec += dt
+            val nearTarget = abs(posSpring.x - goalPos) < 0.10f
+            if (!held && nearTarget && raisedForSec >= 0.22f) {
+                raised = false
+                lowering = false
+            } else if (!held && lowering && raisedForSec >= 0.22f && nearTarget) {
+                raised = false
+                lowering = false
+            }
+
+            val m2 = liftSpring.step(if (raised) 1f else 0f, riseParams, dt, rm)
+            val m3 = clearSpring.step(if (raised) 1f else 0f, if (raised) riseParams else fadeParams, dt, rm)
+            val barSp = if (held) barHoldParams else barReleaseParams
+            val m4 = pullXSpring.step(if (held) pullTargetX else 0f, barSp, dt, rm)
+            val m5 = pullYSpring.step(if (held) pullTargetY else 0f, barSp, dt, rm)
+            val m6 = barGrowSpring.step(if (held) 1.022f else 1f, barSp, dt, rm)
+
+            invalidate()
+            if (m1 || m2 || m3 || m4 || m5 || m6 || held || raised) {
+                postOnAnimation(this)
+            } else {
+                animating = false
+                lastFrameNs = 0L
+            }
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val marginH = dp(18f)
+        val barH = dp(62f)
+        val barTop = (height - barH) * 0.5f
+        val innerW = (width - marginH * 2f).coerceAtLeast(1f)
+        val segW = innerW / items.size.coerceAtLeast(1)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                held = true
+                dragged = false
+                downX = event.x
+                downY = event.y
+                val rel = event.x - marginH
+                val raw = ((rel - segW * 0.5f) / segW).coerceIn(0f, items.lastIndex.toFloat())
+                downIdx = Math.round(raw).coerceIn(0, items.lastIndex)
+                dragPos = downIdx.toFloat()
+                pullTargetX = 0f
+                pullTargetY = 0f
+                raised = true
+                lowering = false
+                raisedForSec = 0f
+                lastHapticIdx = downIdx
+                glassHapticTick()
+                parent?.requestDisallowInterceptTouchEvent(true)
+                scheduleTick()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!held) return false
+                if (!dragged && (abs(event.x - downX) > dp(3f) || abs(event.y - downY) > dp(3f))) {
+                    dragged = true
+                }
+                val relX = event.x - marginH
+                val relY = event.y - barTop
+                val raw = (relX - segW * 0.5f) / segW
+                dragPos = raw.coerceIn(0f, items.lastIndex.toFloat())
+
+                // Exact `pullTo` law from `glass-tab-bar-motion.ts`: 25% inside bar, 100% outside bar, rubber-banded up to 28dp
+                val startRelX = downX - marginH
+                val startRelY = downY - barTop
+                val wayX = relX - startRelX
+                val insideX = relX.coerceIn(0f, innerW) - startRelX.coerceIn(0f, innerW)
+                val effDx = kotlin.math.sign(wayX) * (abs(wayX) - 0.75f * abs(insideX))
+                val wayY = relY - startRelY
+                val insideY = relY.coerceIn(0f, barH) - startRelY.coerceIn(0f, barH)
+                val effDy = kotlin.math.sign(wayY) * (abs(wayY) - 0.75f * abs(insideY))
+
+                pullTargetX = GlassMath.rubberBand(effDx, dp(26f), 0.55f)
+                pullTargetY = GlassMath.rubberBand(effDy, dp(16f), 0.55f)
+
+                val idx = Math.round(dragPos).coerceIn(0, items.lastIndex)
+                if (idx != lastHapticIdx) {
+                    glassHapticTick()
+                    lastHapticIdx = idx
+                }
+                scheduleTick()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (!held) return false
+                val choose = event.actionMasked == MotionEvent.ACTION_UP
+                val nextIdx = if (dragged) Math.round(dragPos).coerceIn(0, items.lastIndex) else downIdx
+                held = false
+                dragged = false
+                pullTargetX = 0f
+                pullTargetY = 0f
+                lowering = true
+                lastHapticIdx = -1
+                parent?.requestDisallowInterceptTouchEvent(false)
+                if (choose) {
+                    if (nextIdx != selectedIndex) {
+                        selectedIndex = nextIdx
+                    } else {
+                        onTabSelected?.invoke(nextIdx)
+                    }
+                }
+                scheduleTick()
+            }
+        }
+        return true
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val h = dp(96f).toInt()
+        setMeasuredDimension(
+            resolveSize(dp(348f).toInt(), widthMeasureSpec),
+            resolveSize(h, heightMeasureSpec)
+        )
+    }
+
+    private fun drawBarAndItems(
+        targetCanvas: Canvas,
+        barCx: Float,
+        barCy: Float,
+        barW: Float,
+        barH: Float,
+        sx: Float,
+        sy: Float,
+        up: Float,
+        pillCx: Float,
+        pillHw: Float,
+        pillHh: Float,
+        pair: GlassBackdropLayout.BackdropPair?,
+        forLensTexture: Boolean
+    ) {
+        val d = resources.displayMetrics.density
+        val p = GlassConfig.palette
+        val effectiveSurface = surface
+        val barSurface = if (effectiveSurface == GlassSurface.LIQUID) GlassSurface.LIQUID else GlassSurface.FROSTED
+
+        // 1. Outer floating glass bar (samples real page backdrop behind the tab bar)
+        renderer.drawLens(
+            targetCanvas,
+            GlassDrawParams(
+                viewWidth = width.toFloat(),
+                viewHeight = height.toFloat(),
+                centerX = barCx,
+                centerY = barCy,
+                halfW = barW * 0.5f,
+                halfH = barH * 0.5f,
+                stretchX = sx,
+                stretchY = sy,
+                cornerRadius = barH * 0.5f,
+                density = d,
+                surface = barSurface,
+                optics = GlassOptics.forSurface(barSurface).copy(
+                    bevelDp = 14f,
+                    refractionDp = 6f,
+                    frostAmount = if (barSurface == GlassSurface.LIQUID) 0.22f else 1.0f
+                ),
+                palette = p,
+                shadowOffset = 8f,
+                shadowSoft = 18f,
+                shadowOpacity = if (p.isDark) 0.20f else 0.11f
+            ),
+            pair
+        )
+
+        // 2. Resting selection pill (flat translucent fill — NEVER samples raw page backdrop!)
+        val pillOpacity = (1f - up).coerceIn(0f, 1f)
+        if (pillOpacity > 0.01f) {
+            pillRect.set(pillCx - pillHw, barCy - pillHh, pillCx + pillHw, barCy + pillHh)
+            pillPaint.color = if (barSurface == GlassSurface.LIQUID && p.isDark) {
+                withAlpha(Color.WHITE, 0.12f * pillOpacity)
+            } else {
+                withAlpha(Color.BLACK, (if (p.isDark) 0.34f else 0.075f) * pillOpacity)
+            }
+            targetCanvas.drawRoundRect(pillRect, pillHh, pillHh, pillPaint)
+        }
+
+        // 3. Tab icons & labels (`#0055B3` light / `#7AC0FF` dark per `glass-tab-bar.tsx:482`)
+        val accentCol = if (p.isDark) Color.parseColor("#7AC0FF") else Color.parseColor("#0055B3")
+        val inactiveCol = withAlpha(p.text, if (p.isDark) 0.68f else 0.62f)
+        val rowIn = dp(8f) * sx
+        val segW = (barW * sx - rowIn * 2f) / items.size.coerceAtLeast(1)
+        val rowLeft = barCx - (barW * sx) * 0.5f + rowIn
+        val fm = labelPaint.fontMetrics
+        val textBaseOff = dp(15.5f) - (fm.ascent + fm.descent) * 0.5f
+
+        items.forEachIndexed { i, item ->
+            val cx = rowLeft + segW * (i + 0.5f)
+            val dist = abs(posSpring.x - i)
+            val active = if (forLensTexture) {
+                // Inside the lens texture, nearby item takes the vibrant accent color so the lens magnifies it in color!
+                (1f - dist * 0.9f).coerceIn(0f, 1f)
+            } else if (up >= 0.25f) {
+                // Outside the lifted lens (`data-glass-moving`), unchosen tabs stay neutral so only the lens highlights
+                0f
+            } else {
+                (1f - dist).coerceIn(0f, 1f)
+            }
+            val col = blendColor(inactiveCol, accentCol, active)
+            GlassIcons.draw(
+                targetCanvas,
+                item.icon,
+                cx,
+                barCy - dp(8.5f),
+                dp(21f),
+                col,
+                dp(1.9f)
+            )
+            labelPaint.color = col
+            targetCanvas.drawText(item.label, cx, barCy + textBaseOff - dp(2.5f), labelPaint)
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (width <= 0 || height <= 0) return
+        val d = resources.displayMetrics.density
+        val p = GlassConfig.palette
+        val marginH = dp(18f)
+        val barH = dp(62f)
+        val barW = (width - marginH * 2f).coerceAtLeast(dp(120f))
+
+        val pxOff = pullXSpring.x
+        val pyOff = pullYSpring.x
+        val strain = ((abs(pxOff) - abs(pyOff)) / barW).coerceIn(-0.08f, 0.08f)
+        val sx = (barGrowSpring.x + strain).coerceAtLeast(0.9f)
+        val sy = (barGrowSpring.x - strain).coerceAtLeast(0.9f)
+        val barCx = width * 0.5f + pxOff
+        val barCy = height * 0.5f + pyOff
+
+        val rowIn = dp(8f) * sx
+        val pillOver = dp(4f)
+        val segW = (barW * sx - rowIn * 2f) / items.size.coerceAtLeast(1)
+        val rowLeft = barCx - (barW * sx) * 0.5f + rowIn
+
+        val up = clearSpring.x.coerceIn(0f, 1f)
+        val lift = liftSpring.x.coerceIn(0f, 1.15f)
+        val vel = abs(posSpring.v).coerceAtMost(3.5f)
+        val flexX = 1f + vel * 0.032f
+        val flexY = 1f - vel * 0.016f
+
+        val lensCx = rowLeft + segW * (posSpring.x + 0.5f)
+        val basePillHw = segW * 0.5f + pillOver * 0.5f
+        val basePillHh = (barH * sy - dp(8f)) * 0.5f
+        val liftGrowPx = dp(14f) * lift
+        val lensHw = (basePillHw + liftGrowPx * 0.5f) * flexX
+        val lensHh = (basePillHh + liftGrowPx * 0.5f) * flexY
+
+        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this, forceRefresh = false)
+
+        // Draw the bar + resting pill + tabs onto screen
+        drawBarAndItems(
+            targetCanvas = canvas,
+            barCx = barCx,
+            barCy = barCy,
+            barW = barW,
+            barH = barH,
+            sx = sx,
+            sy = sy,
+            up = up,
+            pillCx = lensCx,
+            pillHw = basePillHw,
+            pillHh = basePillHh,
+            pair = pair,
+            forLensTexture = false
+        )
+
+        // Only when lifted (`up > 0.015f`), capture `[bar + accent labels]` into `barBmp` and refract through lifted lens!
+        if (up > 0.015f) {
+            if (barBmp == null || barBmp?.width != width || barBmp?.height != height) {
+                val b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                barBmp = b
+                barCanvas = Canvas(b)
+                barShader = BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            }
+            val bc = barCanvas ?: return
+            barBmp?.eraseColor(Color.TRANSPARENT)
+            drawBarAndItems(
+                targetCanvas = bc,
+                barCx = barCx,
+                barCy = barCy,
+                barW = barW,
+                barH = barH,
+                sx = sx,
+                sy = sy,
+                up = up,
+                pillCx = lensCx,
+                pillHw = basePillHw,
+                pillHh = basePillHh,
+                pair = pair,
+                forLensTexture = true
+            )
+
+            renderer.drawLens(
+                canvas,
+                GlassDrawParams(
+                    viewWidth = width.toFloat(),
+                    viewHeight = height.toFloat(),
+                    centerX = lensCx,
+                    centerY = barCy,
+                    halfW = lensHw,
+                    halfH = lensHh,
+                    cornerRadius = lensHh,
+                    density = d,
+                    surface = GlassSurface.CLEAR,
+                    optics = GlassOptics.LENS_CAPSULE.copy(
+                        bevelDp = 15f,
+                        refractionDp = 14f * up,
+                        magnification = 0.16f * lift.coerceIn(0f, 1f),
+                        dispersion = 0.22f * up,
+                        frostAmount = 0f,
+                        blurPx = 0f
+                    ),
+                    palette = p,
+                    pointerStrength = 0.08f * up,
+                    pointerRadius = lensHw * 1.4f,
+                    shadowOffset = 5f * up,
+                    shadowSoft = 10f * up,
+                    shadowOpacity = (if (p.isDark) 0.18f else 0.10f) * up,
+                    backFallbackColor = if (p.isDark) Color.parseColor("#1D1F24") else Color.parseColor("#ECEEF2")
+                ),
+                barShader
+            )
+        }
+    }
+}
