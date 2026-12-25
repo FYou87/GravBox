@@ -9,29 +9,46 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
@@ -50,29 +67,10 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Warning
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -86,14 +84,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -109,12 +113,41 @@ import com.gravbox.mobile.service.GravBoxAccessibilityService
 import com.gravbox.mobile.service.GravBoxNodeService
 import com.gravbox.mobile.service.GravBoxNotificationService
 import com.gravbox.mobile.service.NodeRuntimeStatus
+import com.gravbox.mobile.ui.CapsuleShape
+import com.gravbox.mobile.ui.GlassActionButton
+import com.gravbox.mobile.ui.GlassBadge
+import com.gravbox.mobile.ui.GlassBanner
+import com.gravbox.mobile.ui.GlassButton
+import com.gravbox.mobile.ui.GlassDisclosure
+import com.gravbox.mobile.ui.GlassDockClearance
+import com.gravbox.mobile.ui.GlassHairline
+import com.gravbox.mobile.ui.GlassIconButton
+import com.gravbox.mobile.ui.GlassInput
+import com.gravbox.mobile.ui.GlassKeyValueRow
+import com.gravbox.mobile.ui.GlassListRow
+import com.gravbox.mobile.ui.GlassPanel
+import com.gravbox.mobile.ui.GlassPanelHeader
+import com.gravbox.mobile.ui.GlassSectionCaption
+import com.gravbox.mobile.ui.GlassSize
+import com.gravbox.mobile.ui.GlassSlideToConfirm
+import com.gravbox.mobile.ui.GlassStatusCapsule
+import com.gravbox.mobile.ui.GlassSwitch
+import com.gravbox.mobile.ui.GlassTabBar
+import com.gravbox.mobile.ui.GlassTabItem
+import com.gravbox.mobile.ui.GlassTabs
+import com.gravbox.mobile.ui.GlassTone
 import com.gravbox.mobile.ui.GravBoxColors
 import com.gravbox.mobile.ui.GravBoxTheme
 import com.gravbox.mobile.ui.LocalTr
+import com.gravbox.mobile.ui.PanelGap
 import com.gravbox.mobile.ui.PhoneServerScreen
 import com.gravbox.mobile.ui.PhoneServerSubTab
+import com.gravbox.mobile.ui.ScreenHPad
 import com.gravbox.mobile.ui.Tr
+import com.gravbox.mobile.ui.glassCanvas
+import com.gravbox.mobile.ui.glassContentTransform
+import com.gravbox.mobile.ui.liquidGlass
+import com.gravbox.mobile.ui.liquidPress
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -122,6 +155,20 @@ import java.util.Locale
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT,
+            ),
+            navigationBarStyle = SystemBarStyle.light(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT,
+            ),
+        )
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
         if (GravBoxApp.instance.configStore.current.isPaired) {
             GravBoxNodeService.startConnect(this)
         }
@@ -160,10 +207,10 @@ private fun PhoneServerSubTab.label(tr: Tr): String = when (this) {
     PhoneServerSubTab.LOGS -> tr.tabServerLogs
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun GravBoxMainScreen() {
     val context = LocalContext.current
+    val density = LocalDensity.current
     val app = GravBoxApp.instance
     val config by app.configStore.config.collectAsStateWithLifecycle()
     val auditEntries by app.auditStore.entries.collectAsStateWithLifecycle()
@@ -183,397 +230,300 @@ private fun GravBoxMainScreen() {
     val selectedMode = modes[selectedModeIndex.coerceIn(0, modes.lastIndex)]
     val peripheralTabs = PeripheralSubTab.entries
     val serverTabs = PhoneServerSubTab.entries
+    val activePeripheralTab = peripheralTabs[peripheralTabIndex.coerceIn(0, peripheralTabs.lastIndex)]
+    val activeServerTab = serverTabs[serverTabIndex.coerceIn(0, serverTabs.lastIndex)]
 
-    // Lightweight background probe on launch so the Phone Server status dot is accurate immediately
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val bottomClearance = if (imeVisible) 16.dp else GlassDockClearance + navBottom
+
     LaunchedEffect(Unit) {
         localNodeState = LocalServerClient.fetchState(refreshEnv = false)
     }
 
-    CompositionLocalProvider(LocalTr provides tr) {
-        Scaffold(
-            containerColor = GravBoxColors.Background,
-            topBar = {
-                Column(modifier = Modifier.background(GravBoxColors.Surface)) {
-                    TopAppBar(
-                        title = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = "GravBox Mobile",
-                                    fontWeight = FontWeight.Bold,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                if (selectedMode == AppMode.PERIPHERAL) {
-                                    PeripheralStatusPill(
-                                        paused = config.paused,
-                                        connectionState = runtime.connectionState,
-                                    )
-                                } else {
-                                    PhoneServerStatusPill(nodeState = localNodeState)
-                                }
-                            }
-                        },
-                        actions = {
-                            LanguageTogglePill(
-                                zh = tr.zh,
-                                onToggle = {
-                                    setLanguage(if (tr.zh) NodeConfig.LANG_EN else NodeConfig.LANG_ZH)
-                                },
-                                modifier = Modifier.padding(end = 10.dp),
-                            )
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = GravBoxColors.Surface,
-                            titleContentColor = GravBoxColors.TextPrimary,
-                            actionIconContentColor = GravBoxColors.Primary,
-                        ),
-                    )
+    val peripheralDotColor = when {
+        config.paused -> GravBoxColors.Danger
+        runtime.connectionState == ConnectionState.CONNECTED -> GravBoxColors.Success
+        runtime.connectionState == ConnectionState.CONNECTING ||
+            runtime.connectionState == ConnectionState.PAIRING -> GravBoxColors.Warning
+        else -> null
+    }
+    val serverDotColor = when {
+        localNodeState.reachable && localNodeState.server.running -> GravBoxColors.Success
+        localNodeState.reachable -> GravBoxColors.Warning
+        else -> null
+    }
 
-                    // Prominent Big Two-Mode Segmented Switcher
-                    BigModeSegmentedSwitcher(
-                        selectedMode = selectedMode,
-                        peripheralDotColor = when {
-                            config.paused -> GravBoxColors.Danger
-                            runtime.connectionState == ConnectionState.CONNECTED -> GravBoxColors.Success
-                            runtime.connectionState == ConnectionState.CONNECTING ||
-                                runtime.connectionState == ConnectionState.PAIRING -> GravBoxColors.Warning
-                            else -> null
-                        },
-                        serverDotColor = when {
-                            localNodeState.reachable && localNodeState.server.running -> GravBoxColors.Success
-                            localNodeState.reachable -> GravBoxColors.Warning
-                            else -> null
-                        },
-                        onSelectMode = { mode ->
-                            selectedModeIndex = mode.ordinal
-                        },
-                    )
-                    HorizontalDivider(color = GravBoxColors.Outline)
-                }
-            },
-            bottomBar = {
-                NavigationBar(containerColor = GravBoxColors.Surface) {
-                    if (selectedMode == AppMode.PERIPHERAL) {
-                        peripheralTabs.forEachIndexed { index, tab ->
-                            val label = tab.label(tr)
-                            NavigationBarItem(
-                                selected = peripheralTabIndex == index,
-                                onClick = { peripheralTabIndex = index },
-                                icon = { Icon(tab.icon, contentDescription = label) },
-                                label = {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
-                            )
-                        }
-                    } else {
-                        serverTabs.forEachIndexed { index, tab ->
-                            val label = tab.label(tr)
-                            NavigationBarItem(
-                                selected = serverTabIndex == index,
-                                onClick = { serverTabIndex = index },
-                                icon = { Icon(tab.icon(), contentDescription = label) },
-                                label = {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
-                            )
-                        }
-                    }
-                }
-            },
-        ) { innerPadding ->
-            Box(
+    val (statusLabel, statusColor, statusBreathing) = if (selectedMode == AppMode.PERIPHERAL) {
+        when {
+            config.paused -> Triple(tr.badgePaused, GravBoxColors.Danger, false)
+            runtime.connectionState == ConnectionState.CONNECTED ->
+                Triple(tr.t("Online", "在线"), GravBoxColors.Success, true)
+            runtime.connectionState == ConnectionState.CONNECTING ||
+                runtime.connectionState == ConnectionState.PAIRING ->
+                Triple(tr.t("Syncing", "连接中"), GravBoxColors.Warning, true)
+            runtime.connectionState == ConnectionState.REVOKED ->
+                Triple(tr.t("Revoked", "已吊销"), GravBoxColors.Danger, false)
+            runtime.connectionState == ConnectionState.ERROR ->
+                Triple(tr.t("Error", "异常"), GravBoxColors.Warning, false)
+            else -> Triple(tr.t("Offline", "离线"), GravBoxColors.Neutral, false)
+        }
+    } else {
+        when {
+            localNodeState.reachable && localNodeState.server.running ->
+                Triple(tr.pillBotRunning, GravBoxColors.Success, true)
+            localNodeState.reachable ->
+                Triple(tr.pillEngineReady, GravBoxColors.Warning, false)
+            else -> Triple(tr.pillEngineOff, GravBoxColors.Neutral, false)
+        }
+    }
+
+    CompositionLocalProvider(LocalTr provides tr) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .glassCanvas(),
+        ) {
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding),
+                    .statusBarsPadding(),
             ) {
-                when (selectedMode) {
-                    AppMode.PERIPHERAL -> {
-                        when (peripheralTabs[peripheralTabIndex.coerceIn(0, peripheralTabs.lastIndex)]) {
-                            PeripheralSubTab.CONNECT -> PeripheralConnectTab(
-                                context = context,
-                                config = config,
-                                runtime = runtime,
-                                accEnabled = accEnabled,
-                                notifEnabled = notifEnabled,
-                                onTogglePause = { nextPaused ->
-                                    app.configStore.setPaused(nextPaused)
-                                    app.auditStore.record(
-                                        action = if (nextPaused) "emergency_stop" else "resume_control",
-                                        summary = "toggled from connect tab",
-                                        status = AuditStatus.INFO,
-                                        code = 200,
-                                    )
-                                    GravBoxNodeService.pushStatusUpdate(context)
-                                },
-                                onUpdateDeviceName = { newName ->
-                                    app.configStore.update {
-                                        it.copy(deviceName = newName.ifBlank { NodeConfig.defaultDeviceName() })
-                                    }
-                                },
-                            )
-
-                            PeripheralSubTab.PERMS -> PermissionsTab(
-                                context = context,
-                                config = config,
-                                onTogglePermission = { key, enabled ->
-                                    app.configStore.setPermission(key, enabled)
-                                    app.auditStore.record(
-                                        action = "permission_change",
-                                        summary = "$key=$enabled",
-                                        status = AuditStatus.INFO,
-                                        code = 200,
-                                    )
-                                    GravBoxNodeService.pushStatusUpdate(context)
-                                },
-                            )
-
-                            PeripheralSubTab.AUDIT -> AuditTab(
-                                entries = auditEntries,
-                                onClear = { app.auditStore.clear() },
-                            )
-                        }
-                    }
-
-                    AppMode.PHONE_SERVER -> {
-                        PhoneServerScreen(
-                            context = context,
-                            activeSubTab = serverTabs[serverTabIndex.coerceIn(0, serverTabs.lastIndex)],
-                            initialNodeState = localNodeState,
-                            onNodeStateChanged = { latest -> localNodeState = latest },
-                            onAudit = { action, summary, status, code, detail ->
-                                app.auditStore.record(
-                                    action = action,
-                                    summary = summary,
-                                    status = status,
-                                    code = code,
-                                    detail = detail,
-                                )
+                // Slim airy top header
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = ScreenHPad, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "GravBox",
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = GravBoxColors.TextPrimary,
+                        maxLines = 1,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        GlassStatusCapsule(
+                            label = statusLabel,
+                            color = statusColor,
+                            breathing = statusBreathing,
+                        )
+                        LanguageGlassPill(
+                            zh = tr.zh,
+                            onToggle = {
+                                setLanguage(if (tr.zh) NodeConfig.LANG_EN else NodeConfig.LANG_ZH)
                             },
                         )
                     }
                 }
+
+                // Top 2-mode Liquid Glass segmented switcher
+                GlassTabs(
+                    items = listOf(tr.bigTabPeripheral, tr.bigTabPhoneServer),
+                    icons = listOf(Icons.Rounded.PhoneAndroid, Icons.Rounded.Dns),
+                    dotColors = listOf(peripheralDotColor, serverDotColor),
+                    selectedIndex = selectedMode.ordinal,
+                    onSelect = { selectedModeIndex = it },
+                    modifier = Modifier.padding(horizontal = ScreenHPad),
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Smoothly transitioning content area
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .imePadding(),
+                ) {
+                    AnimatedContent(
+                        targetState = selectedMode,
+                        transitionSpec = {
+                            glassContentTransform(forward = targetState.ordinal >= initialState.ordinal)
+                        },
+                        label = "appModeSwitch",
+                    ) { mode ->
+                        when (mode) {
+                            AppMode.PERIPHERAL -> {
+                                AnimatedContent(
+                                    targetState = activePeripheralTab,
+                                    transitionSpec = {
+                                        glassContentTransform(
+                                            forward = targetState.ordinal >= initialState.ordinal,
+                                        )
+                                    },
+                                    label = "peripheralSubTabSwitch",
+                                ) { tab ->
+                                    when (tab) {
+                                        PeripheralSubTab.CONNECT -> PeripheralConnectTab(
+                                            context = context,
+                                            config = config,
+                                            runtime = runtime,
+                                            accEnabled = accEnabled,
+                                            notifEnabled = notifEnabled,
+                                            bottomClearance = bottomClearance,
+                                            onTogglePause = { nextPaused ->
+                                                app.configStore.setPaused(nextPaused)
+                                                app.auditStore.record(
+                                                    action = if (nextPaused) "emergency_stop" else "resume_control",
+                                                    summary = "toggled from connect tab",
+                                                    status = AuditStatus.INFO,
+                                                    code = 200,
+                                                )
+                                                GravBoxNodeService.pushStatusUpdate(context)
+                                            },
+                                            onUpdateDeviceName = { newName ->
+                                                app.configStore.update {
+                                                    it.copy(
+                                                        deviceName = newName.ifBlank {
+                                                            NodeConfig.defaultDeviceName()
+                                                        },
+                                                    )
+                                                }
+                                            },
+                                        )
+
+                                        PeripheralSubTab.PERMS -> PermissionsTab(
+                                            context = context,
+                                            config = config,
+                                            bottomClearance = bottomClearance,
+                                            onTogglePermission = { key, enabled ->
+                                                app.configStore.setPermission(key, enabled)
+                                                app.auditStore.record(
+                                                    action = "permission_change",
+                                                    summary = "$key=$enabled",
+                                                    status = AuditStatus.INFO,
+                                                    code = 200,
+                                                )
+                                                GravBoxNodeService.pushStatusUpdate(context)
+                                            },
+                                        )
+
+                                        PeripheralSubTab.AUDIT -> AuditTab(
+                                            entries = auditEntries,
+                                            bottomClearance = bottomClearance,
+                                            onClear = { app.auditStore.clear() },
+                                        )
+                                    }
+                                }
+                            }
+
+                            AppMode.PHONE_SERVER -> {
+                                PhoneServerScreen(
+                                    context = context,
+                                    activeSubTab = activeServerTab,
+                                    initialNodeState = localNodeState,
+                                    bottomClearance = bottomClearance,
+                                    onNodeStateChanged = { latest -> localNodeState = latest },
+                                    onAudit = { action, summary, status, code, detail ->
+                                        app.auditStore.record(
+                                            action = action,
+                                            summary = summary,
+                                            status = status,
+                                            code = code,
+                                            detail = detail,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Floating translucent Liquid Glass bottom dock
+            AnimatedVisibility(
+                visible = !imeVisible,
+                enter = slideInVertically(initialOffsetY = { it }) + fadeIn(tween(180)),
+                exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(tween(120)),
+                modifier = Modifier.align(Alignment.BottomCenter),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Color.Transparent,
+                                    GravBoxColors.CanvasBottom.copy(alpha = 0.92f),
+                                ),
+                            ),
+                        )
+                        .navigationBarsPadding()
+                        .padding(top = 14.dp, bottom = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val dockItems = if (selectedMode == AppMode.PERIPHERAL) {
+                        peripheralTabs.map { GlassTabItem(it.icon, it.label(tr)) }
+                    } else {
+                        serverTabs.map { GlassTabItem(it.icon(), it.label(tr)) }
+                    }
+                    val dockSelected = if (selectedMode == AppMode.PERIPHERAL) {
+                        peripheralTabIndex
+                    } else {
+                        serverTabIndex
+                    }
+                    GlassTabBar(
+                        items = dockItems,
+                        selectedIndex = dockSelected,
+                        onSelect = { index ->
+                            if (selectedMode == AppMode.PERIPHERAL) {
+                                peripheralTabIndex = index
+                            } else {
+                                serverTabIndex = index
+                            }
+                        },
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun LanguageTogglePill(
+private fun LanguageGlassPill(
     zh: Boolean,
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
+    val interaction = remember { MutableInteractionSource() }
+    Row(
         modifier = modifier
-            .clip(RoundedCornerShape(999.dp))
-            .clickable(onClick = onToggle),
-        color = GravBoxColors.SurfaceVariant,
-        border = BorderStroke(1.dp, GravBoxColors.Outline),
-        shape = RoundedCornerShape(999.dp),
+            .height(GlassSize.Sm.height)
+            .liquidPress(interaction)
+            .liquidGlass(CapsuleShape, tint = null, elevation = 3.dp, clearAlpha = 0.92f)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = onToggle,
+            )
+            .padding(horizontal = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Translate,
-                contentDescription = null,
-                tint = GravBoxColors.Primary,
-                modifier = Modifier.size(14.dp),
-            )
-            Text(
-                text = "中文",
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = if (zh) FontWeight.ExtraBold else FontWeight.Medium,
-                color = if (zh) GravBoxColors.Primary else GravBoxColors.TextSecondary,
-            )
-            Text(
-                text = "/",
-                style = MaterialTheme.typography.labelSmall,
-                color = GravBoxColors.TextSecondary,
-            )
-            Text(
-                text = "EN",
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = if (!zh) FontWeight.ExtraBold else FontWeight.Medium,
-                color = if (!zh) GravBoxColors.Primary else GravBoxColors.TextSecondary,
-            )
-        }
-    }
-}
-
-@Composable
-private fun BigModeSegmentedSwitcher(
-    selectedMode: AppMode,
-    peripheralDotColor: Color?,
-    serverDotColor: Color?,
-    onSelectMode: (AppMode) -> Unit,
-) {
-    val tr = LocalTr.current
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 14.dp, end = 14.dp, top = 2.dp, bottom = 10.dp),
-    ) {
-        Surface(
-            color = GravBoxColors.Background,
-            border = BorderStroke(1.dp, GravBoxColors.Outline),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                BigModeSegment(
-                    icon = Icons.Rounded.PhoneAndroid,
-                    label = tr.bigTabPeripheral,
-                    selected = selectedMode == AppMode.PERIPHERAL,
-                    statusDotColor = peripheralDotColor,
-                    onClick = { onSelectMode(AppMode.PERIPHERAL) },
-                    modifier = Modifier.weight(1f),
-                )
-                BigModeSegment(
-                    icon = Icons.Rounded.Dns,
-                    label = tr.bigTabPhoneServer,
-                    selected = selectedMode == AppMode.PHONE_SERVER,
-                    statusDotColor = serverDotColor,
-                    onClick = { onSelectMode(AppMode.PHONE_SERVER) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun BigModeSegment(
-    icon: ImageVector,
-    label: String,
-    selected: Boolean,
-    statusDotColor: Color?,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val bgColor = if (selected) GravBoxColors.Primary else Color.Transparent
-    val fgColor = if (selected) GravBoxColors.OnPrimary else GravBoxColors.TextSecondary
-
-    Surface(
-        modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick),
-        color = bgColor,
-        shape = RoundedCornerShape(10.dp),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = fgColor,
-                modifier = Modifier.size(17.dp),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
-                color = fgColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (statusDotColor != null) {
-                Spacer(modifier = Modifier.width(6.dp))
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(if (selected) GravBoxColors.OnPrimary else statusDotColor),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun PeripheralStatusPill(paused: Boolean, connectionState: ConnectionState) {
-    val tr = LocalTr.current
-    val (label, bgColor, fgColor) = when {
-        paused -> Triple(tr.t("PAUSED", "已急停"), GravBoxColors.Danger.copy(alpha = 0.22f), GravBoxColors.Danger)
-        connectionState == ConnectionState.CONNECTED ->
-            Triple(tr.t("ONLINE", "在线"), GravBoxColors.Success.copy(alpha = 0.22f), GravBoxColors.Success)
-        connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.PAIRING ->
-            Triple(tr.t("SYNCING", "连接中"), GravBoxColors.Warning.copy(alpha = 0.22f), GravBoxColors.Warning)
-        connectionState == ConnectionState.REVOKED ->
-            Triple(tr.t("REVOKED", "已吊销"), GravBoxColors.Danger.copy(alpha = 0.22f), GravBoxColors.Danger)
-        connectionState == ConnectionState.ERROR ->
-            Triple(tr.t("ERROR", "异常"), GravBoxColors.Warning.copy(alpha = 0.22f), GravBoxColors.Warning)
-        else -> Triple(tr.t("OFFLINE", "离线"), GravBoxColors.SurfaceVariant, GravBoxColors.TextSecondary)
-    }
-    CompactStatusPill(label = label, bgColor = bgColor, fgColor = fgColor)
-}
-
-@Composable
-private fun PhoneServerStatusPill(nodeState: LocalNodeState) {
-    val tr = LocalTr.current
-    val (label, bgColor, fgColor) = when {
-        nodeState.reachable && nodeState.server.running ->
-            Triple(tr.pillBotRunning, GravBoxColors.Success.copy(alpha = 0.22f), GravBoxColors.Success)
-        nodeState.reachable ->
-            Triple(tr.pillEngineReady, GravBoxColors.Warning.copy(alpha = 0.22f), GravBoxColors.Warning)
-        else ->
-            Triple(tr.pillEngineOff, GravBoxColors.SurfaceVariant, GravBoxColors.TextSecondary)
-    }
-    CompactStatusPill(label = label, bgColor = bgColor, fgColor = fgColor)
-}
-
-@Composable
-private fun CompactStatusPill(label: String, bgColor: Color, fgColor: Color) {
-    Surface(
-        color = bgColor,
-        shape = RoundedCornerShape(999.dp),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(fgColor),
-            )
-            Spacer(modifier = Modifier.width(5.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Bold,
-                color = fgColor,
-                maxLines = 1,
-            )
-        }
+        Text(
+            text = "中",
+            fontSize = 12.sp,
+            fontWeight = if (zh) FontWeight.Bold else FontWeight.Medium,
+            color = if (zh) GravBoxColors.Primary else GravBoxColors.TextTertiary,
+        )
+        Text(
+            text = "/",
+            fontSize = 11.sp,
+            color = GravBoxColors.TextTertiary,
+        )
+        Text(
+            text = "EN",
+            fontSize = 12.sp,
+            fontWeight = if (!zh) FontWeight.Bold else FontWeight.Medium,
+            color = if (!zh) GravBoxColors.Primary else GravBoxColors.TextTertiary,
+        )
     }
 }
 
@@ -584,6 +534,7 @@ private fun PeripheralConnectTab(
     runtime: NodeRuntimeStatus,
     accEnabled: Boolean,
     notifEnabled: Boolean,
+    bottomClearance: Dp,
     onTogglePause: (Boolean) -> Unit,
     onUpdateDeviceName: (String) -> Unit,
 ) {
@@ -597,6 +548,10 @@ private fun PeripheralConnectTab(
     var deviceNameInput by rememberSaveable(config.deviceName) {
         mutableStateOf(config.deviceName)
     }
+    var urlError by remember { mutableStateOf<String?>(null) }
+    var codeError by remember { mutableStateOf<String?>(null) }
+    var urlShakeKey by remember { mutableIntStateOf(0) }
+    var codeShakeKey by remember { mutableIntStateOf(0) }
 
     var postNotifGranted by remember {
         mutableStateOf(hasPostNotificationsPermission(context))
@@ -621,444 +576,376 @@ private fun PeripheralConnectTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .padding(
+                start = ScreenHPad,
+                end = ScreenHPad,
+                top = 4.dp,
+                bottom = bottomClearance,
+            ),
+        verticalArrangement = Arrangement.spacedBy(PanelGap),
     ) {
-        // 1. Big Red Emergency Stop Card
-        Card(
-            colors = CardDefaults.cardColors(
-                containerColor = if (config.paused) {
-                    GravBoxColors.DangerDark.copy(alpha = 0.55f)
+        // 1. Emergency Control Panel with GlassSlideToConfirm
+        GlassPanel(
+            containerColor = if (config.paused) GravBoxColors.DangerSoft else GravBoxColors.Panel,
+            borderColor = if (config.paused) {
+                GravBoxColors.Danger.copy(alpha = 0.35f)
+            } else {
+                GravBoxColors.PanelBorder
+            },
+        ) {
+            GlassPanelHeader(
+                title = if (config.paused) {
+                    tr.t("Emergency Stop Active", "急停已生效")
                 } else {
-                    GravBoxColors.Surface
+                    tr.t("Peripheral Control", "远程控制")
                 },
-            ),
-            border = BorderStroke(
-                width = 1.dp,
-                color = if (config.paused) GravBoxColors.Danger else GravBoxColors.Outline,
-            ),
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    text = if (config.paused) {
-                        tr.t("Emergency Stop Active", "急停已生效")
-                    } else {
-                        tr.t("Peripheral Control Armed", "远程控制已就绪")
-                    },
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = if (config.paused) GravBoxColors.Danger else GravBoxColors.TextPrimary,
-                )
-                Text(
-                    text = if (config.paused) {
-                        tr.t(
-                            "All remote commands are immediately rejected with 403 paused_by_device.",
-                            "所有远程指令都会被立即拒绝（403 paused_by_device）。",
-                        )
-                    } else {
-                        tr.t(
-                            "Tap below at any time to instantly block all remote commands.",
-                            "随时点击下方按钮，立即拦截所有远程指令。",
-                        )
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = GravBoxColors.TextSecondary,
-                )
-
-                Button(
-                    onClick = { onTogglePause(!config.paused) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(58.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (config.paused) GravBoxColors.Success else GravBoxColors.Danger,
-                        contentColor = Color.White,
-                    ),
-                ) {
-                    Icon(
-                        imageVector = if (config.paused) Icons.Rounded.PlayArrow else Icons.Rounded.StopCircle,
-                        contentDescription = null,
-                        modifier = Modifier.size(26.dp),
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = if (config.paused) {
-                            tr.t("RESUME REMOTE CONTROL", "恢复远程控制")
-                        } else {
-                            tr.t("EMERGENCY STOP", "一键急停")
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.ExtraBold,
-                    )
-                }
-            }
-        }
-
-        // 2. Server Pairing / Gateway Connection Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
-            border = BorderStroke(1.dp, GravBoxColors.Outline),
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    text = if (config.isPaired) {
-                        tr.t("Gateway Connection", "网关连接")
-                    } else {
-                        tr.t("Pair with GravBox Gateway", "配对 GravBox 网关")
-                    },
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = GravBoxColors.TextPrimary,
-                )
-
-                if (runtime.lastError.isNotBlank()) {
-                    Surface(
-                        color = GravBoxColors.Danger.copy(alpha = 0.16f),
-                        shape = RoundedCornerShape(10.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                Icons.Rounded.ErrorOutline,
-                                contentDescription = null,
-                                tint = GravBoxColors.Danger,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = runtime.lastError,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = GravBoxColors.Danger,
-                            )
-                        }
-                    }
-                }
-
-                if (config.isPaired) {
-                    KeyValueLine(tr.t("Gateway", "网关地址"), config.serverWsUrl)
-                    KeyValueLine(tr.t("Device ID", "设备 ID"), config.deviceId)
-                    if (config.deviceLabel.isNotBlank()) {
-                        KeyValueLine(tr.t("Label", "标签"), config.deviceLabel)
-                    }
-                    KeyValueLine(tr.t("Device Name", "设备名称"), config.deviceName)
-                    KeyValueLine(tr.t("Auth Token", "认证令牌"), tr.t("Stored privately (redacted)", "已私密保存（不显示）"))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        val isConnectedOrBusy = runtime.connectionState == ConnectionState.CONNECTED ||
-                            runtime.connectionState == ConnectionState.CONNECTING
-                        Button(
-                            onClick = {
-                                if (isConnectedOrBusy) {
-                                    GravBoxNodeService.startDisconnect(context)
-                                } else {
-                                    GravBoxNodeService.startConnect(context)
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (isConnectedOrBusy) Icons.Rounded.LinkOff else Icons.Rounded.Link,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                if (isConnectedOrBusy) tr.t("Disconnect", "断开") else tr.t("Connect", "连接"),
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = { GravBoxNodeService.startUnpair(context) },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = GravBoxColors.Danger),
-                            border = BorderStroke(1.dp, GravBoxColors.Danger.copy(alpha = 0.6f)),
-                        ) {
-                            Text(tr.t("Unpair", "解除配对"))
-                        }
-                    }
-
-                    HorizontalDivider(color = GravBoxColors.Outline)
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedTextField(
-                            value = deviceNameInput,
-                            onValueChange = { deviceNameInput = it },
-                            label = { Text(tr.t("Display Name", "显示名称")) },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        FilledTonalButton(
-                            onClick = { onUpdateDeviceName(deviceNameInput.trim()) },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
-                        ) {
-                            Text(tr.t("Save", "保存"))
-                        }
-                    }
+                subtitle = if (config.paused) {
+                    tr.t("All remote commands blocked (403)", "所有远程指令已被拦截（403）")
                 } else {
-                    Text(
-                        text = tr.t(
-                            "Run /phone pair in Feishu to generate a 5-minute pair code (GB-XXXX-XXXX).",
-                            "在飞书中发送 /phone pair 生成 5 分钟有效的配对码（GB-XXXX-XXXX）。",
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = GravBoxColors.TextSecondary,
+                    tr.t("Slide below anytime to block remote control", "随时右滑即可立即拦截远程指令")
+                },
+                titleColor = if (config.paused) GravBoxColors.Danger else GravBoxColors.TextPrimary,
+                badge = {
+                    GlassBadge(
+                        text = if (config.paused) tr.badgePaused else tr.badgeArmed,
+                        color = if (config.paused) GravBoxColors.Danger else GravBoxColors.Success,
                     )
+                },
+            )
 
-                    OutlinedTextField(
-                        value = serverUrlInput,
-                        onValueChange = { serverUrlInput = it },
-                        label = { Text(tr.t("Gateway WebSocket URL", "网关 WebSocket 地址")) },
-                        placeholder = { Text("wss://your-gateway.example/ws") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    if (GravBoxProtocol.isCleartextNonLocal(serverUrlInput)) {
-                        Text(
-                            text = tr.t(
-                                "Warning: ws:// is unencrypted. Use wss:// over TLS outside localhost/VPN.",
-                                "警告：ws:// 未加密。非本机/VPN 环境请使用 TLS 加密的 wss://。",
-                            ),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = GravBoxColors.Warning,
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = pairCodeInput,
-                        onValueChange = { pairCodeInput = it.uppercase(Locale.US) },
-                        label = { Text(tr.t("Pair Code", "配对码")) },
-                        placeholder = { Text("GB-XXXX-XXXX") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    OutlinedTextField(
-                        value = deviceNameInput,
-                        onValueChange = { deviceNameInput = it },
-                        label = { Text(tr.t("Device Name", "设备名称")) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    Button(
-                        onClick = {
-                            GravBoxNodeService.startPair(
-                                context = context,
-                                serverUrl = serverUrlInput,
-                                pairCode = pairCodeInput,
-                                deviceName = deviceNameInput,
-                            )
-                        },
-                        enabled = serverUrlInput.isNotBlank() && pairCodeInput.isNotBlank() &&
-                            runtime.connectionState != ConnectionState.PAIRING,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp),
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (runtime.connectionState == ConnectionState.PAIRING) {
-                                tr.t("Pairing...", "配对中…")
-                            } else {
-                                tr.t("Pair & Connect", "配对并连接")
-                            },
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                }
-            }
+            GlassSlideToConfirm(
+                text = if (config.paused) tr.slideToResume else tr.slideToPause,
+                tone = if (config.paused) GlassTone.Success else GlassTone.Danger,
+                thumbIcon = if (config.paused) Icons.Rounded.PlayArrow else Icons.Rounded.StopCircle,
+                tapToConfirm = !config.paused,
+                onConfirmed = { onTogglePause(!config.paused) },
+            )
         }
 
-        // 3. System Bridges Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
-            border = BorderStroke(1.dp, GravBoxColors.Outline),
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+        // 2. Gateway Pairing / Connection Panel
+        GlassPanel {
+            GlassPanelHeader(
+                title = if (config.isPaired) {
+                    tr.t("Gateway Connection", "网关连接")
+                } else {
+                    tr.t("Pair Gateway", "配对网关")
+                },
+                subtitle = if (config.isPaired) {
+                    config.deviceName
+                } else {
+                    tr.t("Send /phone pair in Feishu for a 5-min code", "飞书发送 /phone pair 获取配对码")
+                },
+            )
+
+            AnimatedVisibility(
+                visible = runtime.lastError.isNotBlank(),
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
             ) {
-                Text(
-                    text = tr.t("Android System Bridges", "安卓系统授权"),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = GravBoxColors.TextPrimary,
+                GlassBanner(
+                    message = runtime.lastError,
+                    color = GravBoxColors.Danger,
+                    icon = Icons.Rounded.ErrorOutline,
                 )
+            }
 
-                SystemBridgeRow(
-                    icon = Icons.Rounded.AccessibilityNew,
-                    title = tr.t("Accessibility Service", "无障碍服务"),
-                    subtitle = tr.t(
-                        "Required for screen view, UI tree, tap, swipe, and text input",
-                        "用于截屏、读取界面结构、点击、滑动与文字输入",
-                    ),
-                    enabled = accEnabled,
-                    buttonText = tr.t("Open", "去开启"),
-                    onClick = { openSystemSettings(context, Settings.ACTION_ACCESSIBILITY_SETTINGS) },
-                )
-
-                HorizontalDivider(color = GravBoxColors.Outline)
-
-                SystemBridgeRow(
-                    icon = Icons.Rounded.Notifications,
-                    title = tr.t("Notification Listener", "通知读取"),
-                    subtitle = tr.t(
-                        "Required for reading recent notifications (ring buffer of 50)",
-                        "用于读取最近通知（内存最多保留 50 条）",
-                    ),
-                    enabled = notifEnabled,
-                    buttonText = tr.t("Open", "去开启"),
-                    onClick = { openSystemSettings(context, Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
-                )
-
-                HorizontalDivider(color = GravBoxColors.Outline)
-
-                SystemBridgeRow(
-                    icon = Icons.Rounded.PhoneAndroid,
-                    title = tr.t("Background Pop-ups (MIUI/OPPO/vivo)", "后台弹出界面（小米/OPPO/vivo）"),
-                    subtitle = tr.t(
-                        "Allow 'Display pop-up windows while running in the background' so remote open() can launch apps from the home screen.",
-                        "在 MIUI/HyperOS、ColorOS、OriginOS 上开启「后台弹出界面」权限，远程 open() 才能从桌面拉起应用。",
-                    ),
-                    enabled = false,
-                    showStatus = false,
-                    buttonText = tr.t("Settings", "去设置"),
-                    onClick = { openOemPopupPermissionSettings(context) },
-                )
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    HorizontalDivider(color = GravBoxColors.Outline)
-                    SystemBridgeRow(
-                        icon = Icons.Rounded.Info,
-                        title = tr.t("Post Notifications", "状态通知权限"),
-                        subtitle = tr.t(
-                            "Allows persistent Quick Pause notification on Android 13+",
-                            "Android 13+ 需授权才能显示常驻「一键暂停」通知",
-                        ),
-                        enabled = postNotifGranted,
-                        buttonText = if (postNotifGranted) tr.t("Granted", "已授权") else tr.t("Grant", "授权"),
-                        onClick = {
-                            if (!postNotifGranted) {
-                                postNotifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                            } else {
-                                openAppDetailsSettings(context)
-                            }
-                        },
+            if (config.isPaired) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassKeyValueRow(
+                        label = tr.t("Gateway", "网关地址"),
+                        value = config.serverWsUrl,
+                        monospace = true,
+                    )
+                    GlassHairline()
+                    GlassKeyValueRow(
+                        label = tr.t("Device ID", "设备 ID"),
+                        value = config.deviceId,
+                        monospace = true,
+                    )
+                    if (config.deviceLabel.isNotBlank()) {
+                        GlassHairline()
+                        GlassKeyValueRow(
+                            label = tr.t("Label", "标签"),
+                            value = config.deviceLabel,
+                        )
+                    }
+                    GlassHairline()
+                    GlassKeyValueRow(
+                        label = tr.t("Auth Token", "认证令牌"),
+                        value = tr.t("Redacted", "已私密保存"),
+                        valueColor = GravBoxColors.Success,
                     )
                 }
 
-                HorizontalDivider(color = GravBoxColors.Outline)
+                GlassHairline()
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = Alignment.Bottom,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = tr.t(
-                            "Android 13–15 sideload tip: if Accessibility/Notification toggle is grayed out, open App Info → ⋮ → 'Allow restricted settings'.",
-                            "Android 13–15 侧载提示：若无障碍或通知开关灰色，请进「应用信息」→ 右上角 ⋮ →「允许受限制的设置」。",
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = GravBoxColors.TextSecondary,
+                    GlassInput(
+                        value = deviceNameInput,
+                        onValueChange = { deviceNameInput = it },
+                        label = tr.t("Display Name", "显示名称"),
                         modifier = Modifier.weight(1f),
                     )
-                    OutlinedButton(
-                        onClick = { openAppDetailsSettings(context) },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(tr.t("App Info", "应用信息"), style = MaterialTheme.typography.labelSmall)
-                    }
+                    GlassButton(
+                        text = tr.t("Save", "保存"),
+                        onClick = { onUpdateDeviceName(deviceNameInput.trim()) },
+                        size = GlassSize.Lg,
+                        tone = GlassTone.Clear,
+                    )
                 }
+
+                val isConnectedOrBusy = runtime.connectionState == ConnectionState.CONNECTED ||
+                    runtime.connectionState == ConnectionState.CONNECTING
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    GlassActionButton(
+                        text = if (isConnectedOrBusy) {
+                            tr.t("Disconnect", "断开")
+                        } else {
+                            tr.t("Connect", "连接")
+                        },
+                        icon = if (isConnectedOrBusy) Icons.Rounded.LinkOff else Icons.Rounded.Link,
+                        tone = GlassTone.Primary,
+                        onClick = {
+                            if (isConnectedOrBusy) {
+                                GravBoxNodeService.startDisconnect(context)
+                            } else {
+                                GravBoxNodeService.startConnect(context)
+                            }
+                        },
+                        modifier = Modifier.weight(1.25f),
+                    )
+                    GlassButton(
+                        text = tr.t("Unpair", "解除配对"),
+                        onClick = { GravBoxNodeService.startUnpair(context) },
+                        size = GlassSize.Lg,
+                        tone = GlassTone.Clear,
+                        contentColor = GravBoxColors.Danger,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            } else {
+                GlassInput(
+                    value = serverUrlInput,
+                    onValueChange = {
+                        serverUrlInput = it
+                        urlError = null
+                    },
+                    label = tr.t("Gateway WebSocket URL", "网关地址"),
+                    placeholder = "wss://gateway.example/ws",
+                    errorText = urlError,
+                    shakeKey = urlShakeKey,
+                    monospace = true,
+                )
+
+                AnimatedVisibility(visible = GravBoxProtocol.isCleartextNonLocal(serverUrlInput)) {
+                    GlassBanner(
+                        message = tr.t(
+                            "ws:// is unencrypted. Use wss:// outside localhost/VPN.",
+                            "ws:// 未加密，非本机或 VPN 环境请改用 wss://。",
+                        ),
+                        color = GravBoxColors.Warning,
+                        icon = Icons.Rounded.Warning,
+                    )
+                }
+
+                GlassInput(
+                    value = pairCodeInput,
+                    onValueChange = {
+                        pairCodeInput = it.uppercase(Locale.US)
+                        codeError = null
+                    },
+                    label = tr.t("Pair Code", "配对码"),
+                    placeholder = "GB-XXXX-XXXX",
+                    errorText = codeError,
+                    shakeKey = codeShakeKey,
+                    monospace = true,
+                )
+
+                GlassInput(
+                    value = deviceNameInput,
+                    onValueChange = { deviceNameInput = it },
+                    label = tr.t("Device Name", "设备名称"),
+                )
+
+                val isPairing = runtime.connectionState == ConnectionState.PAIRING
+                GlassActionButton(
+                    text = if (isPairing) tr.t("Pairing…", "配对中…") else tr.t("Pair & Connect", "配对并连接"),
+                    icon = Icons.Rounded.Link,
+                    tone = GlassTone.Primary,
+                    loading = isPairing,
+                    enabled = !isPairing,
+                    onClick = {
+                        val cleanUrl = serverUrlInput.trim()
+                        val cleanCode = pairCodeInput.trim()
+                        var invalid = false
+                        if (cleanUrl.isBlank() || cleanUrl == "wss://" || cleanUrl == "ws://") {
+                            urlError = tr.t("Enter gateway WebSocket URL", "请输入完整的网关地址")
+                            urlShakeKey++
+                            invalid = true
+                        }
+                        if (cleanCode.isBlank()) {
+                            codeError = tr.t("Enter pair code (GB-XXXX-XXXX)", "请输入配对码")
+                            codeShakeKey++
+                            invalid = true
+                        }
+                        if (!invalid) {
+                            GravBoxNodeService.startPair(
+                                context = context,
+                                serverUrl = cleanUrl,
+                                pairCode = cleanCode,
+                                deviceName = deviceNameInput,
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
 
-        // 4. Device Diagnostics Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
-            border = BorderStroke(1.dp, GravBoxColors.Outline),
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = tr.t("Device Diagnostics", "设备运行诊断"),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = GravBoxColors.TextPrimary,
-                )
-                KeyValueLine(tr.t("Platform", "平台"), GravBoxProtocol.PLATFORM)
-                KeyValueLine(tr.t("App Version", "应用版本"), GravBoxProtocol.APP_VERSION)
-                KeyValueLine(
-                    tr.t("Android API", "安卓版本"),
-                    "API ${Build.VERSION.SDK_INT} (Android ${Build.VERSION.RELEASE})",
-                )
-                KeyValueLine(
-                    tr.t("Screenshot API (30+)", "截屏能力（API 30+）"),
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        tr.t("Supported", "支持")
-                    } else {
-                        tr.t("Unsupported (returns 501)", "不支持（返回 501）")
+        // 3. Android System Bridges Panel (plain white grouped iOS list)
+        GlassPanel(verticalSpacing = 10.dp) {
+            GlassPanelHeader(
+                title = tr.t("System Bridges", "系统授权"),
+                subtitle = tr.t("Required OS services for remote actions", "远程操控所需的系统服务"),
+                trailing = {
+                    GlassIconButton(
+                        icon = Icons.Rounded.OpenInNew,
+                        contentDescription = tr.t("App Info", "应用信息"),
+                        size = GlassSize.Sm,
+                        onClick = { openAppDetailsSettings(context) },
+                    )
+                },
+            )
+
+            GlassHairline()
+
+            SystemBridgeItem(
+                icon = Icons.Rounded.AccessibilityNew,
+                title = tr.t("Accessibility", "无障碍服务"),
+                subtitle = tr.t("Screen view, UI tree, tap & text", "截屏、界面结构、点击与输入"),
+                enabled = accEnabled,
+                buttonText = tr.t("Open", "开启"),
+                onClick = { openSystemSettings(context, Settings.ACTION_ACCESSIBILITY_SETTINGS) },
+            )
+
+            GlassHairline(startIndent = 42.dp)
+
+            SystemBridgeItem(
+                icon = Icons.Rounded.Notifications,
+                title = tr.t("Notifications", "通知读取"),
+                subtitle = tr.t("Read recent notifications (cap 50)", "读取最近 50 条内存通知"),
+                enabled = notifEnabled,
+                buttonText = tr.t("Open", "开启"),
+                onClick = { openSystemSettings(context, Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
+            )
+
+            GlassHairline(startIndent = 42.dp)
+
+            SystemBridgeItem(
+                icon = Icons.Rounded.PhoneAndroid,
+                title = tr.t("Background Pop-ups", "后台弹出界面"),
+                subtitle = tr.t("MIUI / ColorOS / OriginOS app launch", "小米/OPPO/vivo 后台拉起应用"),
+                enabled = false,
+                showStatus = false,
+                buttonText = tr.t("Settings", "设置"),
+                onClick = { openOemPopupPermissionSettings(context) },
+            )
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                GlassHairline(startIndent = 42.dp)
+                SystemBridgeItem(
+                    icon = Icons.Rounded.Info,
+                    title = tr.t("Status Notification", "状态通知"),
+                    subtitle = tr.t("Persistent Quick Pause bar", "常驻快捷暂停通知栏"),
+                    enabled = postNotifGranted,
+                    buttonText = if (postNotifGranted) tr.t("Done", "已开") else tr.t("Grant", "授权"),
+                    onClick = {
+                        if (!postNotifGranted) {
+                            postNotifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            openAppDetailsSettings(context)
+                        }
                     },
-                )
-                KeyValueLine(
-                    tr.t("Foreground Service", "前台服务"),
-                    if (runtime.serviceRunning) tr.t("Running", "运行中") else tr.t("Stopped", "已停止"),
-                )
-                KeyValueLine(
-                    tr.t("Accessibility Bridge", "无障碍桥接"),
-                    if (accEnabled) tr.t("Connected", "已连接") else tr.t("Disabled", "未开启"),
-                )
-                KeyValueLine(
-                    tr.t("Notification Bridge", "通知桥接"),
-                    if (notifEnabled) {
-                        tr.t("Connected", "已连接") +
-                            " (${GravBoxNotificationService.bufferedCount()}/${GravBoxNotificationService.MAX_BUFFER_SIZE})"
-                    } else {
-                        tr.t("Disabled", "未开启")
-                    },
-                )
-                KeyValueLine(
-                    tr.t("Last Gateway Pong", "最近心跳"),
-                    if (runtime.lastPongTs > 0L) runtime.lastPongTs.toString() else tr.t("None yet", "暂无"),
                 )
             }
+        }
+
+        // 4. Collapsible Diagnostics Disclosure (clutter folded cleanly out of main flow)
+        GlassDisclosure(
+            title = tr.t("Device Diagnostics", "设备诊断与侧载说明"),
+            subtitle = "Android ${Build.VERSION.RELEASE} · API ${Build.VERSION.SDK_INT} · v${GravBoxProtocol.APP_VERSION}",
+            icon = Icons.Rounded.Info,
+            iconTint = GravBoxColors.Primary,
+        ) {
+            GlassHairline()
+            GlassKeyValueRow(tr.t("Platform", "平台"), GravBoxProtocol.PLATFORM, monospace = true)
+            GlassHairline()
+            GlassKeyValueRow(tr.t("App Version", "应用版本"), GravBoxProtocol.APP_VERSION, monospace = true)
+            GlassHairline()
+            GlassKeyValueRow(
+                tr.t("Screenshot API", "截屏能力"),
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    tr.t("Supported", "支持")
+                } else {
+                    tr.t("Unsupported", "不支持")
+                },
+            )
+            GlassHairline()
+            GlassKeyValueRow(
+                tr.t("Foreground Service", "前台服务"),
+                if (runtime.serviceRunning) tr.t("Running", "运行中") else tr.t("Stopped", "已停止"),
+            )
+            GlassHairline()
+            GlassKeyValueRow(
+                tr.t("Accessibility Bridge", "无障碍桥接"),
+                if (accEnabled) tr.t("Connected", "已连接") else tr.t("Disabled", "未开启"),
+            )
+            GlassHairline()
+            GlassKeyValueRow(
+                tr.t("Notification Buffer", "通知缓存"),
+                if (notifEnabled) {
+                    "${GravBoxNotificationService.bufferedCount()}/${GravBoxNotificationService.MAX_BUFFER_SIZE}"
+                } else {
+                    tr.t("Disabled", "未开启")
+                },
+                monospace = notifEnabled,
+            )
+            GlassHairline()
+            GlassKeyValueRow(
+                tr.t("Last Pong", "最近心跳"),
+                if (runtime.lastPongTs > 0L) runtime.lastPongTs.toString() else tr.t("None", "暂无"),
+                monospace = runtime.lastPongTs > 0L,
+            )
+            GlassHairline()
+            Text(
+                text = tr.t(
+                    "Android 13–15 sideload tip: if toggles are grayed out, open App Info → ⋮ → Allow restricted settings.",
+                    "Android 13–15 侧载提示：若开关灰色，进入「应用信息」→ 右上角 ⋮ →「允许受限制的设置」。",
+                ),
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                color = GravBoxColors.TextSecondary,
+            )
+            GlassButton(
+                text = tr.t("Open App Info", "打开应用信息"),
+                icon = Icons.Rounded.OpenInNew,
+                size = GlassSize.Sm,
+                tone = GlassTone.Clear,
+                onClick = { openAppDetailsSettings(context) },
+            )
         }
     }
 }
 
 @Composable
-private fun SystemBridgeRow(
+private fun SystemBridgeItem(
     icon: ImageVector,
     title: String,
     subtitle: String,
@@ -1072,54 +959,36 @@ private fun SystemBridgeRow(
         enabled -> GravBoxColors.Success
         else -> GravBoxColors.Warning
     }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = accent,
-            modifier = Modifier.size(24.dp),
-        )
-        Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = GravBoxColors.TextPrimary,
+    GlassListRow(
+        title = title,
+        subtitle = subtitle,
+        icon = icon,
+        iconTint = accent,
+        trailing = {
+            if (showStatus && enabled) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    tint = GravBoxColors.Success,
+                    modifier = Modifier.size(20.dp),
                 )
-                if (showStatus) {
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Icon(
-                        imageVector = if (enabled) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
-                        contentDescription = null,
-                        tint = accent,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
             }
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = GravBoxColors.TextSecondary,
+            GlassButton(
+                text = buttonText,
+                onClick = onClick,
+                size = GlassSize.Sm,
+                tone = if (showStatus && !enabled) GlassTone.Primary else GlassTone.Clear,
+                contentColor = if (showStatus && enabled) GravBoxColors.TextSecondary else null,
             )
-        }
-        FilledTonalButton(
-            onClick = onClick,
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-        ) {
-            Text(buttonText, style = MaterialTheme.typography.labelMedium)
-        }
-    }
+        },
+    )
 }
 
 @Composable
 private fun PermissionsTab(
     context: Context,
     config: NodeConfig,
+    bottomClearance: Dp,
     onTogglePermission: (String, Boolean) -> Unit,
 ) {
     val tr = LocalTr.current
@@ -1173,175 +1042,130 @@ private fun PermissionsTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(
+                start = ScreenHPad,
+                end = ScreenHPad,
+                top = 4.dp,
+                bottom = bottomClearance,
+            ),
+        verticalArrangement = Arrangement.spacedBy(PanelGap),
     ) {
-        Text(
-            text = tr.t("Granular Capability Controls", "精细化权限控制"),
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            color = GravBoxColors.TextPrimary,
-        )
-        Text(
+        GlassSectionCaption(
             text = tr.t(
-                "Every remote command is verified locally on this device before execution. Disabling a toggle blocks those commands with 403 immediately.",
-                "每条远程指令执行前都会在本机校验。关闭某项开关后，对应指令会被立即以 403 拦截。",
+                "Verified locally on device · disabled items reject with 403",
+                "本机实时校验 · 关闭项立即以 403 拦截",
             ),
-            style = MaterialTheme.typography.bodySmall,
-            color = GravBoxColors.TextSecondary,
         )
 
-        PermissionCard(
-            title = tr.t("Screen View (screen)", "屏幕查看（screen）"),
-            description = tr.t(
-                "Allows screenshots (shot, Android 11+) and UI hierarchy inspection (ui). Sensitive password/payment screens automatically attach warnings.",
-                "允许截屏（shot，需 Android 11+）与读取界面结构（ui）。遇到密码/支付等敏感页面会自动附带告警。",
-            ),
-            checked = perms.screen,
-            onCheckedChange = { onTogglePermission("screen", it) },
-        )
+        // Single clean iOS grouped settings panel
+        GlassPanel(verticalSpacing = 12.dp) {
+            PermissionRow(
+                title = tr.t("Screen View", "屏幕查看"),
+                subtitle = tr.t("Screenshots (API 30+) & UI hierarchy", "截屏与读取界面结构"),
+                checked = perms.screen,
+                onCheckedChange = { onTogglePermission("screen", it) },
+            )
+            GlassHairline()
 
-        PermissionCard(
-            title = tr.t("Touch & Input (input)", "模拟点击与输入（input）"),
-            description = tr.t(
-                "Allows tap, swipe, Unicode/Chinese text typing, navigation keys, opening apps/URLs, and setting clipboard.",
-                "允许点击、滑动、中文/Unicode 文字输入、导航按键、打开应用/网址以及写入剪贴板。",
-            ),
-            checked = perms.input,
-            onCheckedChange = { onTogglePermission("input", it) },
-        )
+            PermissionRow(
+                title = tr.t("Touch & Input", "点击与输入"),
+                subtitle = tr.t("Tap, swipe, text, keys, open app & clip", "点击、滑动、输入、按键与拉起应用"),
+                checked = perms.input,
+                onCheckedChange = { onTogglePermission("input", it) },
+            )
+            GlassHairline()
 
-        PermissionCard(
-            title = tr.t("Notifications & Clipboard Read (notify)", "通知与剪贴板读取（notify）"),
-            description = tr.t(
-                "Allows reading the in-memory ring buffer of recent notifications (max 50) and reading clipboard text.",
-                "允许读取内存中最近的通知（最多 50 条）以及剪贴板文字。",
-            ),
-            checked = perms.notify,
-            onCheckedChange = { onTogglePermission("notify", it) },
-        )
+            PermissionRow(
+                title = tr.t("Notifications & Clipboard", "通知与剪贴板"),
+                subtitle = tr.t("Recent notifications (50) & clipboard read", "读取最近 50 条通知与剪贴板"),
+                checked = perms.notify,
+                onCheckedChange = { onTogglePermission("notify", it) },
+            )
+            GlassHairline()
 
-        PermissionCard(
-            title = tr.t("SMS Inbox (sms)", "短信读取（sms）"),
-            description = tr.t(
-                "High sensitivity: disabled by default. Allows reading recent SMS inbox entries only if both this toggle and Android READ_SMS permission are enabled.",
-                "高敏感权限，默认关闭。仅当本开关与安卓 READ_SMS 运行时权限同时开启时，才允许读取最近短信。",
-            ),
-            checked = perms.sms,
-            highSensitivity = true,
-            onCheckedChange = { onTogglePermission("sms", it) },
-            extraActionLabel = if (perms.sms && !smsRuntimeGranted) {
-                tr.t("Grant READ_SMS Permission", "授予短信读取权限")
-            } else {
-                null
-            },
-            onExtraAction = { smsPermissionLauncher.launch(Manifest.permission.READ_SMS) },
-        )
+            PermissionRow(
+                title = tr.t("SMS Inbox", "短信读取"),
+                subtitle = tr.t("Requires both toggle and READ_SMS", "需本开关与安卓短信权限同时开启"),
+                checked = perms.sms,
+                highSensitivity = true,
+                onCheckedChange = { onTogglePermission("sms", it) },
+                extraActionLabel = if (perms.sms && !smsRuntimeGranted) {
+                    tr.t("Grant READ_SMS", "授予短信权限")
+                } else {
+                    null
+                },
+                onExtraAction = { smsPermissionLauncher.launch(Manifest.permission.READ_SMS) },
+            )
+            GlassHairline()
 
-        PermissionCard(
-            title = tr.t("Camera (camera)", "相机拍照（camera）"),
-            description = tr.t(
-                "Disabled by default. Background headless photo capture is unsupported in this peripheral service and returns 501 safely.",
-                "默认关闭。后台服务暂不支持无界面拍照，会安全返回 501。",
-            ),
-            checked = perms.camera,
-            onCheckedChange = { onTogglePermission("camera", it) },
-        )
+            PermissionRow(
+                title = tr.t("Camera", "相机拍照"),
+                subtitle = tr.t("Headless background capture returns 501", "后台无界面拍照安全返回 501"),
+                checked = perms.camera,
+                onCheckedChange = { onTogglePermission("camera", it) },
+            )
+            GlassHairline()
 
-        PermissionCard(
-            title = tr.t("Location (location)", "GPS 定位（location）"),
-            description = tr.t(
-                "Disabled by default. Returns cached coordinates, or actively requests one fresh fix (Android 11+), only when both this toggle and Android Location permission are granted.",
-                "默认关闭。仅当本开关与安卓定位权限同时开启时，返回缓存坐标或主动获取一次最新定位（Android 11+）。",
-            ),
-            checked = perms.location,
-            onCheckedChange = { onTogglePermission("location", it) },
-            extraActionLabel = if (perms.location && !locRuntimeGranted) {
-                tr.t("Grant Location Permission", "授予定位权限")
-            } else {
-                null
-            },
-            onExtraAction = { locPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION) },
-        )
+            PermissionRow(
+                title = tr.t("Location", "GPS 定位"),
+                subtitle = tr.t("Cached or fresh fix when location granted", "需本开关与安卓定位权限同时开启"),
+                checked = perms.location,
+                onCheckedChange = { onTogglePermission("location", it) },
+                extraActionLabel = if (perms.location && !locRuntimeGranted) {
+                    tr.t("Grant Location", "授予定位权限")
+                } else {
+                    null
+                },
+                onExtraAction = { locPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION) },
+            )
+        }
     }
 }
 
 @Composable
-private fun PermissionCard(
+private fun PermissionRow(
     title: String,
-    description: String,
+    subtitle: String,
     checked: Boolean,
-    highSensitivity: Boolean = false,
     onCheckedChange: (Boolean) -> Unit,
+    highSensitivity: Boolean = false,
     extraActionLabel: String? = null,
     onExtraAction: (() -> Unit)? = null,
 ) {
     val tr = LocalTr.current
-    Card(
-        colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (highSensitivity && checked) GravBoxColors.Warning else GravBoxColors.Outline,
-        ),
-        shape = RoundedCornerShape(14.dp),
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 10.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = title,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = GravBoxColors.TextPrimary,
-                        )
-                        if (highSensitivity) {
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Surface(
-                                color = GravBoxColors.Danger.copy(alpha = 0.2f),
-                                shape = RoundedCornerShape(6.dp),
-                            ) {
-                                Text(
-                                    text = tr.t("SENSITIVE", "高敏"),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = GravBoxColors.Danger,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                )
-                            }
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = description,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = GravBoxColors.TextSecondary,
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        GlassListRow(
+            title = title,
+            subtitle = subtitle,
+            titleBadge = if (highSensitivity) {
+                {
+                    GlassBadge(
+                        text = tr.t("SENSITIVE", "高敏"),
+                        color = GravBoxColors.Danger,
                     )
                 }
-                Switch(
+            } else {
+                null
+            },
+            trailing = {
+                GlassSwitch(
                     checked = checked,
                     onCheckedChange = onCheckedChange,
                 )
-            }
-
+            },
+        )
+        AnimatedVisibility(
+            visible = extraActionLabel != null && onExtraAction != null,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
             if (extraActionLabel != null && onExtraAction != null) {
-                FilledTonalButton(
+                GlassButton(
+                    text = extraActionLabel,
                     onClick = onExtraAction,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(extraActionLabel)
-                }
+                    size = GlassSize.Sm,
+                    tone = GlassTone.Primary,
+                )
             }
         }
     }
@@ -1350,63 +1174,82 @@ private fun PermissionCard(
 @Composable
 private fun AuditTab(
     entries: List<AuditEntry>,
+    bottomClearance: Dp,
     onClear: () -> Unit,
 ) {
     val tr = LocalTr.current
     val formatter = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = ScreenHPad),
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(top = 4.dp, bottom = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column {
                 Text(
-                    text = tr.t("Live Audit Log", "实时操作审计"),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
+                    text = tr.t("Audit Log", "操作审计"),
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
                     color = GravBoxColors.TextPrimary,
                 )
                 Text(
-                    text = tr.t(
-                        "${entries.size} entries (ring cap 500)",
-                        "共 ${entries.size} 条（最多保留 500 条）",
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
+                    text = tr.t("${entries.size} entries · cap 500", "共 ${entries.size} 条 · 上限 500"),
+                    fontSize = 13.sp,
                     color = GravBoxColors.TextSecondary,
                 )
             }
-            IconButton(onClick = onClear, enabled = entries.isNotEmpty()) {
-                Icon(
-                    Icons.Rounded.DeleteOutline,
-                    contentDescription = tr.t("Clear audit log", "清空审计日志"),
-                    tint = if (entries.isNotEmpty()) GravBoxColors.Danger else GravBoxColors.TextSecondary,
-                )
-            }
+            GlassIconButton(
+                icon = Icons.Rounded.DeleteOutline,
+                contentDescription = tr.t("Clear audit log", "清空审计日志"),
+                size = GlassSize.Md,
+                enabled = entries.isNotEmpty(),
+                iconTint = GravBoxColors.Danger,
+                onClick = onClear,
+            )
         }
 
         if (entries.isEmpty()) {
             Box(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(bottom = bottomClearance),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = tr.t("No commands recorded yet.", "暂无操作记录。"),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = GravBoxColors.TextSecondary,
-                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.History,
+                        contentDescription = null,
+                        tint = GravBoxColors.TextTertiary,
+                        modifier = Modifier.size(32.dp),
+                    )
+                    Text(
+                        text = tr.t("No commands recorded yet.", "暂无操作记录。"),
+                        fontSize = 14.sp,
+                        color = GravBoxColors.TextSecondary,
+                    )
+                }
             }
         } else {
             LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(bottom = bottomClearance),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 items(entries, key = { it.id }) { entry ->
-                    AuditEntryCard(entry = entry, timeText = formatter.format(Date(entry.timestampMs)))
+                    AuditEntryPanel(entry = entry, timeText = formatter.format(Date(entry.timestampMs)))
                 }
             }
         }
@@ -1414,7 +1257,7 @@ private fun AuditTab(
 }
 
 @Composable
-private fun AuditEntryCard(entry: AuditEntry, timeText: String) {
+private fun AuditEntryPanel(entry: AuditEntry, timeText: String) {
     val tr = LocalTr.current
     val badgeColor = when (entry.status) {
         AuditStatus.ALLOWED -> GravBoxColors.Success
@@ -1423,108 +1266,71 @@ private fun AuditEntryCard(entry: AuditEntry, timeText: String) {
         AuditStatus.INFO -> GravBoxColors.Primary
     }
     val statusText = when (entry.status) {
-        AuditStatus.ALLOWED -> tr.t("ALLOWED", "允许")
-        AuditStatus.BLOCKED -> tr.t("BLOCKED", "已拦截")
-        AuditStatus.FAILED -> tr.t("FAILED", "失败")
-        AuditStatus.INFO -> tr.t("INFO", "信息")
+        AuditStatus.ALLOWED -> tr.t("Allowed", "允许")
+        AuditStatus.BLOCKED -> tr.t("Blocked", "拦截")
+        AuditStatus.FAILED -> tr.t("Failed", "失败")
+        AuditStatus.INFO -> tr.t("Info", "信息")
     }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
-        border = BorderStroke(1.dp, GravBoxColors.Outline),
-        shape = RoundedCornerShape(12.dp),
+    GlassPanel(
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+        verticalSpacing = 6.dp,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = timeText,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = GravBoxColors.TextSecondary,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = entry.action,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        color = GravBoxColors.TextPrimary,
-                    )
-                }
-
-                Surface(
-                    color = badgeColor.copy(alpha = 0.2f),
-                    shape = RoundedCornerShape(6.dp),
-                ) {
-                    Text(
-                        text = "$statusText ${if (entry.code > 0) entry.code else ""}".trim(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = badgeColor,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                }
-            }
-
-            if (entry.summary.isNotBlank() || entry.durationMs > 0) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(badgeColor),
+                )
                 Text(
-                    text = buildString {
-                        if (entry.summary.isNotBlank()) append(entry.summary)
-                        if (entry.durationMs > 0) {
-                            if (isNotEmpty()) append(" · ")
-                            append("${entry.durationMs}ms")
-                        }
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = GravBoxColors.TextSecondary,
+                    text = entry.action,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    color = GravBoxColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-
-            if (entry.detail.isNotBlank()) {
-                Text(
-                    text = entry.detail,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (entry.status == AuditStatus.BLOCKED || entry.status == AuditStatus.FAILED) {
-                        badgeColor
-                    } else {
-                        GravBoxColors.Warning
-                    },
-                )
-            }
+            Spacer(modifier = Modifier.width(8.dp))
+            GlassBadge(text = statusText, color = badgeColor)
         }
-    }
-}
 
-@Composable
-private fun KeyValueLine(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
+        val metaLine = buildString {
+            append(timeText)
+            if (entry.code > 0) append(" · ${entry.code}")
+            if (entry.durationMs > 0) append(" · ${entry.durationMs}ms")
+            if (entry.summary.isNotBlank()) append(" · ${entry.summary}")
+        }
         Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
+            text = metaLine,
+            fontSize = 12.sp,
             color = GravBoxColors.TextSecondary,
-        )
-        Spacer(modifier = Modifier.width(12.dp))
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall,
-            fontFamily = FontFamily.Monospace,
-            color = GravBoxColors.TextPrimary,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+
+        if (entry.detail.isNotBlank()) {
+            Text(
+                text = entry.detail,
+                fontSize = 12.sp,
+                color = if (entry.status == AuditStatus.BLOCKED || entry.status == AuditStatus.FAILED) {
+                    badgeColor
+                } else {
+                    GravBoxColors.Warning
+                },
+            )
+        }
     }
 }
 

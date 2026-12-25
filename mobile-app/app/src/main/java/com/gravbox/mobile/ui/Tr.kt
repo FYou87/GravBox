@@ -7,74 +7,82 @@ class Tr(val zh: Boolean) {
     fun t(en: String, zhText: String): String = if (zh) zhText else en
 
     // Top-level 2-mode segmented switcher
-    val bigTabPeripheral: String get() = t("Remote Peripheral", "远程外设")
-    val bigTabPhoneServer: String get() = t("Phone Server", "手机服务端")
+    val bigTabPeripheral: String get() = t("Remote", "远程外设")
+    val bigTabPhoneServer: String get() = t("Server", "手机服务端")
 
-    // Big Tab 1 (Remote Peripheral) 3-item bottom navigation
+    // Floating dock — Remote mode (3 items)
     val tabConnect: String get() = t("Connect", "连接")
     val tabPerms: String get() = t("Perms", "权限")
     val tabAudit: String get() = t("Audit", "审计")
 
-    // Big Tab 2 (Phone Server) 2-item bottom navigation
-    val tabServerSetup: String get() = t("Setup", "配置与运行")
-    val tabServerLogs: String get() = t("Logs", "运行日志")
+    // Floating dock — Server mode (2 items)
+    val tabServerSetup: String get() = t("Setup", "配置")
+    val tabServerLogs: String get() = t("Logs", "日志")
 
-    // Top bar status pills for Phone Server mode
-    val pillBotRunning: String get() = t("BOT ON", "运行中")
-    val pillEngineReady: String get() = t("READY", "已就绪")
-    val pillEngineOff: String get() = t("OFFLINE", "未启动")
+    // Top bar 1-word status capsules
+    val pillBotRunning: String get() = t("Running", "运行中")
+    val pillEngineReady: String get() = t("Ready", "已就绪")
+    val pillEngineOff: String get() = t("Offline", "未启动")
 
-    // Engine & Bot Status Card
-    val serverStatusTitle: String get() = t("Engine & Bot Status", "引擎与服务状态")
+    // Slide-to-confirm emergency control
+    val slideToPause: String get() = t("Slide to pause", "滑动急停")
+    val slideToResume: String get() = t("Slide to resume", "滑动恢复")
+    val badgeArmed: String get() = t("Armed", "就绪")
+    val badgePaused: String get() = t("Paused", "急停")
+
+    // Engine & Bot Status Panel
+    val serverStatusTitle: String get() = t("Engine & Bot", "引擎与服务")
     val serverStatusSubtitle: String
         get() = t(
-            "100% native control for your local GravBox Feishu server running in Termux.",
-            "全原生管理本机 Termux 中的 GravBox 飞书服务端，无需浏览器。",
+            "Native Termux Feishu server control",
+            "本机 Termux 飞书服务端原生控制台",
         )
     val termuxLabel: String get() = t("Termux", "Termux")
-    val localEngineLabel: String get() = t("Local Engine (127.0.0.1:8765)", "本机引擎 (127.0.0.1:8765)")
-    val localBotLabel: String get() = t("Feishu Bot (bot.py)", "飞书服务端 (bot.py)")
-    val configStatusLabel: String get() = t("Feishu Config", "飞书配置状态")
+    val localEngineLabel: String get() = t("Local Engine", "本机引擎")
+    val localEngineSubtitle: String get() = "127.0.0.1:8765"
+    val localBotLabel: String get() = t("Feishu Bot", "飞书服务端")
+    val configStatusLabel: String get() = t("Feishu Config", "飞书配置")
 
-    val badgeInstalled: String get() = t("Installed", "已安装")
-    val badgeNotInstalled: String get() = t("Not Installed", "未安装")
+    // Strictly 1-word GlassBadge labels
+    val badgeInstalled: String get() = t("Ready", "已安装")
+    val badgeNotInstalled: String get() = t("Missing", "未安装")
     val badgeOnline: String get() = t("Online", "在线")
-    val badgeOffline: String get() = t("Offline", "未运行")
+    val badgeOffline: String get() = t("Offline", "离线")
     val badgeRunning: String get() = t("Running", "运行中")
     val badgeStopped: String get() = t("Stopped", "已停止")
-    val badgeEngineOffline: String get() = t("Engine Offline", "引擎未启")
-    val badgeConfigReady: String get() = t("Config Ready", "配置就绪")
-    val badgeConfigNeeded: String get() = t("Needs Setup", "待配置")
+    val badgeEngineOffline: String get() = t("Offline", "离线")
+    val badgeConfigReady: String get() = t("Ready", "就绪")
+    val badgeConfigNeeded: String get() = t("Setup", "待配")
 
-    fun botRunningBadge(pid: Int?): String = if (pid != null) {
-        t("Running · PID $pid", "运行中 · PID $pid")
-    } else {
-        badgeRunning
+    fun botDetailLine(pid: Int?, uptimeSecs: Long?): String {
+        val parts = mutableListOf<String>()
+        if (pid != null) parts.add("PID $pid")
+        if (uptimeSecs != null) parts.add(uptimeCompact(uptimeSecs))
+        return if (parts.isEmpty()) "bot.py" else parts.joinToString(" · ")
     }
 
-    fun uptimeLabel(secs: Long): String {
-        val text = when {
-            secs < 60L -> "${secs}s"
-            secs < 3600L -> "${secs / 60L}m ${secs % 60L}s"
-            else -> "${secs / 3600L}h ${(secs % 3600L) / 60L}m"
-        }
-        return t("Uptime: $text", "已运行：$text")
+    fun uptimeCompact(secs: Long): String = when {
+        secs < 60L -> "${secs}s"
+        secs < 3600L -> "${secs / 60L}m ${secs % 60L}s"
+        else -> "${secs / 3600L}h ${(secs % 3600L) / 60L}m"
     }
 
     // Engine & Bot Action Buttons
-    val launchTermuxEngine: String get() = t("Launch Engine", "拉起 Termux 引擎")
-    val startLocalBot: String get() = t("Start Bot", "启动飞书服务端")
+    val launchTermuxEngine: String get() = t("Launch Engine", "拉起引擎")
+    val startLocalBot: String get() = t("Start Bot", "启动服务")
     val stopLocalBot: String get() = t("Stop", "停止")
     val refreshStatus: String get() = t("Refresh", "刷新")
-    val checkingStatus: String get() = t("Refreshing...", "刷新中…")
+    val checkingStatus: String get() = t("Refreshing…", "刷新中…")
     val openTermuxDirect: String get() = t("Open Termux", "打开 Termux")
 
-    // Friendly error banners
+    // Friendly error messages & validation errors
     val missingCredentialsBanner: String
         get() = t(
-            "Please fill in Feishu App ID and App Secret below, then tap 'Save & Start'.",
-            "请先在下方填写飞书 App ID 和 App Secret，点击「保存并启动」",
+            "Fill in Feishu App ID and App Secret below, then tap Save & Start.",
+            "请填写飞书 App ID 和 App Secret，再点击「保存并启动」。",
         )
+    val appIdRequiredError: String get() = t("App ID is required", "请填写飞书 App ID")
+    val appSecretRequiredError: String get() = t("App Secret is required", "请填写飞书 App Secret")
 
     fun friendlyServerError(raw: String): String {
         val normalized = raw.trim()
@@ -85,18 +93,18 @@ class Tr(val zh: Boolean) {
                 normalized.contains("missing_app_id", ignoreCase = true) -> missingCredentialsBanner
 
             normalized.startsWith("bot_py_not_found", ignoreCase = true) -> t(
-                "bot.py was not found in Termux ~/GravBox. Run the installer command in Termux first.",
-                "未在 Termux ~/GravBox 中找到 bot.py，请先在 Termux 中运行安装脚本。",
+                "bot.py not found in Termux ~/GravBox. Run the installer first.",
+                "未在 Termux ~/GravBox 中找到 bot.py，请先运行安装脚本。",
             )
 
             normalized.startsWith("invalid_backend", ignoreCase = true) -> t(
-                "Unsupported backend engine ($normalized).",
+                "Unsupported backend ($normalized).",
                 "不支持的后端引擎（$normalized）。",
             )
 
             normalized.startsWith("spawn_failed", ignoreCase = true) -> t(
-                "Failed to spawn bot.py ($normalized). Check Logs or open Termux to inspect Python.",
-                "启动 bot.py 失败（$normalized），请查看「运行日志」或打开 Termux 排查。",
+                "Failed to launch bot.py ($normalized). Inspect Logs or Termux.",
+                "启动 bot.py 失败（$normalized），请查看日志或打开 Termux。",
             )
 
             else -> actionErrorHint(normalized.ifBlank { "unknown_error" })
@@ -104,131 +112,132 @@ class Tr(val zh: Boolean) {
     }
 
     // Native Feishu & Backend Config Form
-    val configFormTitle: String get() = t("Feishu & Backend Config", "飞书与后端配置")
+    val configFormTitle: String get() = t("Feishu & Backend", "飞书与后端配置")
     val configSyncedBadge: String get() = t("Synced", "已同步")
     val configUnsavedBadge: String get() = t("Unsaved", "待保存")
-    val configReloadAction: String get() = t("Reload", "重新读取")
+    val configReloadAction: String get() = t("Reload config", "重新读取配置")
     val configOfflineNotice: String
         get() = t(
-            "Launch the local Termux engine above to auto-load and save config.json.",
-            "请先在上方拉起本机 Termux 引擎，连接后即可自动读取并保存配置。",
+            "Launch the local engine above to load and save config.json.",
+            "拉起上方本机引擎后，即可读取并保存配置。",
         )
 
     val feishuAppIdLabel: String get() = t("Feishu App ID", "飞书 App ID")
     val feishuAppIdPlaceholder: String get() = "cli_xxxxxxxxxxxxxxxx"
     val feishuAppSecretLabel: String get() = t("Feishu App Secret", "飞书 App Secret")
     val feishuAppSecretConfiguredPlaceholder: String
-        get() = t("Configured, leave blank to keep", "已配置，留空保持不变")
+        get() = t("Saved — leave blank to keep", "已保存，留空保持不变")
     val feishuAppSecretEmptyPlaceholder: String
-        get() = t("Enter Feishu App Secret", "请输入飞书应用 App Secret")
+        get() = t("Enter App Secret", "输入飞书 App Secret")
     val secretConfiguredHint: String
         get() = t(
-            "App Secret is already saved on device (redacted). Leave blank to keep unchanged.",
-            "App Secret 已安全保存在本机（不回显），留空保持不变。",
+            "Saved privately on device. Leave blank to keep unchanged.",
+            "密钥已私密保存，留空保持不变。",
         )
     val showSecretDesc: String get() = t("Show secret", "显示密钥")
     val hideSecretDesc: String get() = t("Hide secret", "隐藏密钥")
 
-    val ownerOpenIdsLabel: String get() = t("Owner Open ID (Optional)", "Owner Open ID（可选）")
+    val ownerOpenIdsLabel: String get() = t("Owner Open ID", "Owner Open ID（可选）")
     val ownerOpenIdsPlaceholder: String get() = "ou_xxxx, ou_yyyy"
     val ownerOpenIdsHint: String
         get() = t(
-            "Comma/space separated. Leave blank to auto-bind on first direct message.",
-            "多个 ID 用逗号或空格分隔；留空则首次私聊自动绑定。",
+            "Optional. Leave blank to auto-bind on first DM.",
+            "逗号或空格分隔，留空则首次私聊自动绑定。",
         )
 
-    val backendEngineLabel: String get() = t("Backend Engine", "后端引擎")
-    val unifiedBrainTitle: String get() = t("Unified Brain (unified_brain)", "单脑软隔离 (unified_brain)")
+    val backendEngineLabel: String get() = t("Backend", "后端引擎")
+    val unifiedBrainTitle: String get() = t("Unified Brain", "单脑软隔离")
     val unifiedBrainDesc: String
         get() = t(
-            "Share one continuous brain across chats with incremental per-chat cursors.",
-            "多群共享同一大脑上下文，按群增量游标软隔离。",
+            "Share one brain across chats with per-chat cursors",
+            "多群共享大脑上下文，按群增量隔离",
         )
-    val androidGatewayTitle: String
-        get() = t("Local Peripheral Gateway (127.0.0.1:8766)", "本机外设网关 (127.0.0.1:8766)")
+    val androidGatewayTitle: String get() = t("Peripheral Gateway", "本机外设网关")
     val androidGatewayDesc: String
         get() = t(
-            "Expose local Android gateway so Feishu /phone commands can control paired devices.",
-            "开启本机外设网关，使飞书 /phone 指令可直接操控已配对手机。",
+            "Expose 127.0.0.1:8766 for Feishu /phone control",
+            "开启 127.0.0.1:8766 支持飞书 /phone 操控",
         )
 
-    val saveConfigAction: String get() = t("Save Config", "保存配置")
+    val saveConfigAction: String get() = t("Save", "保存配置")
     val saveAndStartAction: String get() = t("Save & Start", "保存并启动")
 
     val configSavedHint: String get() = t("Configuration saved.", "配置已保存。")
     val configSavedNeedCredsHint: String
         get() = t(
-            "Configuration saved. Fill in Feishu App ID & App Secret before starting.",
-            "配置已保存，请补全飞书 App ID 和 App Secret 后再启动。",
+            "Saved. Add App ID and App Secret before starting.",
+            "配置已保存，补全 App ID 和 App Secret 后即可启动。",
         )
     val configSavedAndStartedHint: String
-        get() = t("Configuration saved and Feishu bot started.", "配置已保存，飞书服务端已启动。")
+        get() = t("Saved and Feishu bot started.", "配置已保存，飞书服务端已启动。")
     val configSavedAlreadyRunningHint: String
         get() = t(
-            "Configuration saved. Bot is already running — tap Stop then Start Bot to apply changes.",
-            "配置已保存；飞书服务端已在运行中，如需应用新配置请先点「停止」再启动。",
+            "Saved. Stop and start the bot to apply changes.",
+            "配置已保存，重启服务后生效。",
         )
 
     // Action feedback & Termux launch hints
     val launchSentHint: String
         get() = t(
-            "Sent launch command to Termux. Refreshing engine status shortly...",
-            "已向 Termux 发送引擎拉起指令，正在自动检测状态…",
+            "Launch command sent to Termux. Probing engine…",
+            "已发送拉起指令到 Termux，正在检测引擎…",
         )
     val launchNotInstalledHint: String
         get() = t(
-            "Termux is not installed. Install official Termux from GitHub Releases or F-Droid first.",
-            "未检测到 Termux。请先从 GitHub Releases 或 F-Droid 安装官方 Termux。",
+            "Termux is not installed. Install from GitHub Releases or F-Droid.",
+            "未检测到 Termux，请从 GitHub Releases 或 F-Droid 安装。",
         )
     val launchPermDeniedHint: String
         get() = t(
-            "Termux RUN_COMMAND permission was denied (or 'allow-external-apps = true' is missing in ~/.termux/termux.properties). Grant permission or open Termux below.",
-            "Termux RUN_COMMAND 权限未授予（或 ~/.termux/termux.properties 未开启 allow-external-apps = true）。请在系统设置中授权，或直接打开 Termux。",
+            "RUN_COMMAND denied or allow-external-apps not enabled in Termux.",
+            "RUN_COMMAND 权限未授予，或 Termux 未开启 allow-external-apps。",
         )
 
     fun launchFailedHint(detail: String): String = t(
-        "Could not launch Termux engine ($detail). Open Termux directly and run: cd ~/GravBox && ./start_termux.sh --with-pwa",
-        "拉起 Termux 引擎失败（$detail）。可直接打开 Termux 执行：cd ~/GravBox && ./start_termux.sh --with-pwa",
+        "Launch failed ($detail). Open Termux and run ./start_termux.sh --with-pwa.",
+        "拉起失败（$detail），可打开 Termux 运行 ./start_termux.sh --with-pwa。",
     )
 
-    val botStartedHint: String get() = t("Feishu server started.", "飞书服务端已启动。")
-    val botAlreadyRunningHint: String get() = t("Feishu server is already running.", "飞书服务端已在运行中。")
-    val botStoppedHint: String get() = t("Feishu server stopped.", "飞书服务端已停止。")
+    val botStartedHint: String get() = t("Feishu bot started.", "飞书服务端已启动。")
+    val botAlreadyRunningHint: String get() = t("Feishu bot is already running.", "飞书服务端已在运行。")
+    val botStoppedHint: String get() = t("Feishu bot stopped.", "飞书服务端已停止。")
     fun actionErrorHint(detail: String): String = t("Action failed: $detail", "操作失败：$detail")
     val copiedToClipboardHint: String get() = t("Copied to clipboard.", "已复制到剪贴板。")
     val copyAction: String get() = t("Copy", "复制")
 
-    // Compact Termux Helper Card
+    // Collapsible Termux Helper
     val termuxHelperTitle: String get() = t("Termux Helper", "Termux 助手")
+    val termuxHelperSubtitleInstalled: String get() = t("OAuth login & shell commands", "授权登录与终端命令")
+    val termuxHelperSubtitleMissing: String get() = t("One-line Termux setup command", "一键安装命令")
     val termuxHelperDescInstalled: String
         get() = t(
-            "Open Termux directly for first-time OAuth login (e.g. agy login) or shell diagnostics.",
-            "首次使用可在 Termux 中完成后端 OAuth 授权登录（如 agy login）或命令行排查。",
+            "Open Termux for first-time OAuth login (e.g. agy login) or shell diagnostics.",
+            "在 Termux 中完成首次 OAuth 授权登录（如 agy login）或命令行排查。",
         )
     val termuxHelperDescNotInstalled: String
         get() = t(
-            "Install official Termux from GitHub Releases or F-Droid (not Google Play), then run:",
-            "请从 GitHub Releases 或 F-Droid 安装官方 Termux（勿用 Google Play 旧版），然后运行：",
+            "Install official Termux from GitHub Releases or F-Droid, then run:",
+            "从 GitHub Releases 或 F-Droid 安装官方 Termux，然后运行：",
         )
     val termuxExternalAppsHint: String
         get() = t(
-            "If one-tap engine launch does not respond, enable external apps once in Termux:",
-            "若一键拉起无响应，请在 Termux 中执行一次以下命令开启外部调用：",
+            "Enable one-tap launch in Termux:",
+            "开启外部调用（一键拉起必需）：",
         )
 
     // Native Logs Tab
     val logsTitle: String get() = t("Runtime Logs", "运行日志")
-    val copyAllLogs: String get() = t("Copy All", "复制全部日志")
-    val logsCopiedHint: String get() = t("Copied all logs to clipboard.", "已复制全部日志到剪贴板。")
+    val copyAllLogs: String get() = t("Copy logs", "复制全部日志")
+    val logsCopiedHint: String get() = t("Logs copied to clipboard.", "已复制全部日志。")
     val noLogsYet: String
         get() = t(
-            "No server logs yet. Start the Feishu bot on the Setup tab to see live output.",
-            "暂无服务端日志。请在「配置与运行」页启动飞书服务端后刷新查看。",
+            "No logs yet. Start the Feishu bot on Setup to stream output.",
+            "暂无日志。请在「配置」页启动飞书服务端后刷新查看。",
         )
     val logsEngineOffline: String
         get() = t(
-            "Local engine (127.0.0.1:8765) is offline. Launch the Termux engine on the Setup tab first.",
-            "本机引擎（127.0.0.1:8765）未运行，请先在「配置与运行」页拉起 Termux 引擎。",
+            "Local engine (127.0.0.1:8765) is offline. Launch it on Setup first.",
+            "本机引擎（127.0.0.1:8765）离线，请先在「配置」页拉起引擎。",
         )
 
     fun logsCount(count: Int): String = t("$count lines", "共 $count 行")

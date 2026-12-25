@@ -5,7 +5,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,15 +27,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.OpenInNew
@@ -39,27 +40,8 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Warning
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -76,10 +58,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -98,14 +77,16 @@ internal enum class PhoneServerSubTab {
     LOGS,
 }
 
-private val TerminalBackground = Color(0xFF070B14)
-private val TerminalText = Color(0xFFDCE6F5)
+private val TerminalErrorColor = Color(0xFFFF453A)
+private val TerminalWarnColor = Color(0xFFFF9F0A)
+private val TerminalAccentColor = Color(0xFF0A84FF)
 
 @Composable
 internal fun PhoneServerScreen(
     context: Context,
     activeSubTab: PhoneServerSubTab,
     initialNodeState: LocalNodeState,
+    bottomClearance: Dp,
     onNodeStateChanged: (LocalNodeState) -> Unit,
     onAudit: (action: String, summary: String, status: AuditStatus, code: Int, detail: String) -> Unit,
 ) {
@@ -132,6 +113,12 @@ internal fun PhoneServerScreen(
     var androidGatewayPort by rememberSaveable { mutableIntStateOf(8766) }
     var androidGatewayPublicWsUrl by rememberSaveable { mutableStateOf("") }
 
+    // Input validation shake & rising errors
+    var appIdError by remember { mutableStateOf<String?>(null) }
+    var appSecretError by remember { mutableStateOf<String?>(null) }
+    var appIdShakeKey by remember { mutableIntStateOf(0) }
+    var appSecretShakeKey by remember { mutableIntStateOf(0) }
+
     var serverLogs by remember { mutableStateOf<List<String>>(emptyList()) }
     var isProbing by remember { mutableStateOf(false) }
     var isLogsRefreshing by remember { mutableStateOf(false) }
@@ -153,6 +140,26 @@ internal fun PhoneServerScreen(
         androidGatewayPort = cfg.androidGatewayPort
         androidGatewayPublicWsUrl = cfg.androidGatewayPublicWsUrl
         configDirty = false
+        appIdError = null
+        appSecretError = null
+    }
+
+    val flagMissingCredentials: () -> Unit = {
+        val missingId = appIdInput.trim().isEmpty()
+        val missingSecret = appSecretInput.trim().isEmpty() &&
+            !(nodeState.server.hasAppSecret || loadedConfig.hasAppSecret)
+        if (missingId) {
+            appIdError = tr.appIdRequiredError
+            appIdShakeKey++
+        }
+        if (missingSecret) {
+            appSecretError = tr.appSecretRequiredError
+            appSecretShakeKey++
+        }
+        if (!missingId && !missingSecret) {
+            appIdShakeKey++
+            appSecretShakeKey++
+        }
     }
 
     val refreshLogs: suspend () -> Unit = {
@@ -301,6 +308,7 @@ internal fun PhoneServerScreen(
                 feedbackMessage = tr.missingCredentialsBanner
                 feedbackIsError = true
                 showOpenTermuxHint = false
+                flagMissingCredentials()
                 onAudit("local_server_start", "missing_app_id_or_secret", AuditStatus.BLOCKED, 400, "config incomplete")
                 isActionBusy = false
                 return@launch
@@ -319,6 +327,11 @@ internal fun PhoneServerScreen(
                 feedbackMessage = tr.friendlyServerError(res.message)
                 feedbackIsError = true
                 showOpenTermuxHint = false
+                if (res.message.contains("config_json_not_found", ignoreCase = true) ||
+                    res.message.contains("missing_app_id", ignoreCase = true)
+                ) {
+                    flagMissingCredentials()
+                }
                 onAudit("local_server_start", "failed", AuditStatus.FAILED, 400, res.message)
             }
             refreshAll(false, false)
@@ -354,6 +367,14 @@ internal fun PhoneServerScreen(
             if (startAfterSave && (trimmedAppId.isEmpty() || !hasEffectiveSecret)) {
                 configFeedbackMessage = tr.missingCredentialsBanner
                 configFeedbackIsError = true
+                if (trimmedAppId.isEmpty()) {
+                    appIdError = tr.appIdRequiredError
+                    appIdShakeKey++
+                }
+                if (!hasEffectiveSecret) {
+                    appSecretError = tr.appSecretRequiredError
+                    appSecretShakeKey++
+                }
                 return@launch
             }
 
@@ -406,6 +427,11 @@ internal fun PhoneServerScreen(
                     feedbackMessage = errMsg
                     feedbackIsError = true
                     showOpenTermuxHint = false
+                    if (startRes.message.contains("config_json_not_found", ignoreCase = true) ||
+                        startRes.message.contains("missing_app_id", ignoreCase = true)
+                    ) {
+                        flagMissingCredentials()
+                    }
                     onAudit("local_server_start", "failed", AuditStatus.FAILED, 400, startRes.message)
                 }
             } else {
@@ -419,98 +445,114 @@ internal fun PhoneServerScreen(
         }
     }
 
-    when (activeSubTab) {
-        PhoneServerSubTab.SETUP -> {
-            PhoneServerSetupTab(
-                context = context,
-                termuxInstalled = termuxInstalled,
-                nodeState = nodeState,
-                loadedConfig = loadedConfig,
-                configLoadedOnce = configLoadedOnce,
-                configDirty = configDirty,
-                isProbing = isProbing,
-                isActionBusy = isActionBusy,
-                feedbackMessage = feedbackMessage,
-                feedbackIsError = feedbackIsError,
-                configFeedbackMessage = configFeedbackMessage,
-                configFeedbackIsError = configFeedbackIsError,
-                showOpenTermuxHint = showOpenTermuxHint,
-                appIdInput = appIdInput,
-                onAppIdChange = {
-                    appIdInput = it
-                    configDirty = true
-                },
-                appSecretInput = appSecretInput,
-                onAppSecretChange = {
-                    appSecretInput = it
-                    configDirty = true
-                },
-                secretVisible = secretVisible,
-                onToggleSecretVisible = { secretVisible = !secretVisible },
-                ownerIdsInput = ownerIdsInput,
-                onOwnerIdsChange = {
-                    ownerIdsInput = it
-                    configDirty = true
-                },
-                selectedBackend = selectedBackend,
-                onSelectBackend = {
-                    selectedBackend = it
-                    configDirty = true
-                },
-                unifiedBrain = unifiedBrain,
-                onUnifiedBrainChange = {
-                    unifiedBrain = it
-                    configDirty = true
-                },
-                androidGatewayEnabled = androidGatewayEnabled,
-                onAndroidGatewayChange = {
-                    androidGatewayEnabled = it
-                    configDirty = true
-                },
-                onLaunchEngine = onLaunchEngineClick,
-                onRefresh = { scope.launch { refreshAll(true, false) } },
-                onReloadConfig = { scope.launch { refreshAll(false, true) } },
-                onStartBot = onStartBotClick,
-                onStopBot = onStopBotClick,
-                onSaveConfig = { onSaveConfigClick(false) },
-                onSaveAndStart = { onSaveConfigClick(true) },
-                onCopyCommand = { cmd ->
-                    copyTextToClipboard(context, "GravBox Termux Command", cmd)
-                    feedbackMessage = tr.copiedToClipboardHint
-                    feedbackIsError = false
-                    showOpenTermuxHint = termuxInstalled
-                },
-            )
-        }
+    AnimatedContent(
+        targetState = activeSubTab,
+        transitionSpec = {
+            glassContentTransform(forward = targetState.ordinal >= initialState.ordinal)
+        },
+        label = "serverSubTabSwitch",
+    ) { tab ->
+        when (tab) {
+            PhoneServerSubTab.SETUP -> {
+                PhoneServerSetupTab(
+                    context = context,
+                    termuxInstalled = termuxInstalled,
+                    nodeState = nodeState,
+                    loadedConfig = loadedConfig,
+                    configLoadedOnce = configLoadedOnce,
+                    configDirty = configDirty,
+                    isProbing = isProbing,
+                    isActionBusy = isActionBusy,
+                    bottomClearance = bottomClearance,
+                    feedbackMessage = feedbackMessage,
+                    feedbackIsError = feedbackIsError,
+                    configFeedbackMessage = configFeedbackMessage,
+                    configFeedbackIsError = configFeedbackIsError,
+                    showOpenTermuxHint = showOpenTermuxHint,
+                    appIdInput = appIdInput,
+                    appIdError = appIdError,
+                    appIdShakeKey = appIdShakeKey,
+                    onAppIdChange = {
+                        appIdInput = it
+                        appIdError = null
+                        configDirty = true
+                    },
+                    appSecretInput = appSecretInput,
+                    appSecretError = appSecretError,
+                    appSecretShakeKey = appSecretShakeKey,
+                    onAppSecretChange = {
+                        appSecretInput = it
+                        appSecretError = null
+                        configDirty = true
+                    },
+                    secretVisible = secretVisible,
+                    onToggleSecretVisible = { secretVisible = !secretVisible },
+                    ownerIdsInput = ownerIdsInput,
+                    onOwnerIdsChange = {
+                        ownerIdsInput = it
+                        configDirty = true
+                    },
+                    selectedBackend = selectedBackend,
+                    onSelectBackend = {
+                        selectedBackend = it
+                        configDirty = true
+                    },
+                    unifiedBrain = unifiedBrain,
+                    onUnifiedBrainChange = {
+                        unifiedBrain = it
+                        configDirty = true
+                    },
+                    androidGatewayEnabled = androidGatewayEnabled,
+                    onAndroidGatewayChange = {
+                        androidGatewayEnabled = it
+                        configDirty = true
+                    },
+                    onLaunchEngine = onLaunchEngineClick,
+                    onRefresh = { scope.launch { refreshAll(true, false) } },
+                    onReloadConfig = { scope.launch { refreshAll(false, true) } },
+                    onStartBot = onStartBotClick,
+                    onStopBot = onStopBotClick,
+                    onSaveConfig = { onSaveConfigClick(false) },
+                    onSaveAndStart = { onSaveConfigClick(true) },
+                    onCopyCommand = { cmd ->
+                        copyTextToClipboard(context, "GravBox Termux Command", cmd)
+                        feedbackMessage = tr.copiedToClipboardHint
+                        feedbackIsError = false
+                        showOpenTermuxHint = termuxInstalled
+                    },
+                )
+            }
 
-        PhoneServerSubTab.LOGS -> {
-            PhoneServerLogsTab(
-                context = context,
-                termuxInstalled = termuxInstalled,
-                nodeState = nodeState,
-                serverLogs = serverLogs,
-                isRefreshing = isLogsRefreshing || isProbing,
-                feedback = logsFeedback,
-                onRefresh = {
-                    logsFeedback = null
-                    scope.launch {
-                        if (nodeState.reachable) {
-                            refreshLogs()
-                            val freshState = LocalServerClient.fetchState(refreshEnv = false)
-                            nodeState = freshState
-                            onNodeStateChanged(freshState)
-                        } else {
-                            refreshAll(false, false)
+            PhoneServerSubTab.LOGS -> {
+                PhoneServerLogsTab(
+                    context = context,
+                    termuxInstalled = termuxInstalled,
+                    nodeState = nodeState,
+                    serverLogs = serverLogs,
+                    isRefreshing = isLogsRefreshing || isProbing,
+                    feedback = logsFeedback,
+                    bottomClearance = bottomClearance,
+                    onRefresh = {
+                        logsFeedback = null
+                        scope.launch {
+                            if (nodeState.reachable) {
+                                refreshLogs()
+                                val freshState = LocalServerClient.fetchState(refreshEnv = false)
+                                nodeState = freshState
+                                onNodeStateChanged(freshState)
+                            } else {
+                                refreshAll(false, false)
+                            }
                         }
-                    }
-                },
-                onCopyAll = {
-                    if (serverLogs.isNotEmpty()) {
-                        copyTextToClipboard(context, "GravBox Server Logs", serverLogs.joinToString("\n"))
-                        logsFeedback = tr.logsCopiedHint
-                    }
-                },
-            )
+                    },
+                    onCopyAll = {
+                        if (serverLogs.isNotEmpty()) {
+                            copyTextToClipboard(context, "GravBox Server Logs", serverLogs.joinToString("\n"))
+                            logsFeedback = tr.logsCopiedHint
+                        }
+                    },
+                )
+            }
         }
     }
 }
@@ -525,14 +567,19 @@ private fun PhoneServerSetupTab(
     configDirty: Boolean,
     isProbing: Boolean,
     isActionBusy: Boolean,
+    bottomClearance: Dp,
     feedbackMessage: String?,
     feedbackIsError: Boolean,
     configFeedbackMessage: String?,
     configFeedbackIsError: Boolean,
     showOpenTermuxHint: Boolean,
     appIdInput: String,
+    appIdError: String?,
+    appIdShakeKey: Int,
     onAppIdChange: (String) -> Unit,
     appSecretInput: String,
+    appSecretError: String?,
+    appSecretShakeKey: Int,
     onAppSecretChange: (String) -> Unit,
     secretVisible: Boolean,
     onToggleSecretVisible: () -> Unit,
@@ -564,633 +611,384 @@ private fun PhoneServerSetupTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        // 1. Engine & Bot Status Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
-            border = BorderStroke(
-                width = 1.dp,
-                color = if (nodeState.reachable && nodeState.server.running) {
-                    GravBoxColors.Success.copy(alpha = 0.7f)
-                } else {
-                    GravBoxColors.Outline
-                },
+            .padding(
+                start = ScreenHPad,
+                end = ScreenHPad,
+                top = 4.dp,
+                bottom = bottomClearance,
             ),
-            shape = RoundedCornerShape(16.dp),
+        verticalArrangement = Arrangement.spacedBy(PanelGap),
+    ) {
+        // 1. Engine & Bot Status Panel
+        GlassPanel(
+            borderColor = if (nodeState.reachable && nodeState.server.running) {
+                GravBoxColors.Success.copy(alpha = 0.45f)
+            } else {
+                GravBoxColors.PanelBorder
+            },
         ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Dns,
-                            contentDescription = null,
-                            tint = GravBoxColors.Primary,
-                            modifier = Modifier.size(22.dp),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = tr.serverStatusTitle,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = GravBoxColors.TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    TextButton(
-                        onClick = onRefresh,
+            GlassPanelHeader(
+                title = tr.serverStatusTitle,
+                subtitle = tr.serverStatusSubtitle,
+                trailing = {
+                    GlassIconButton(
+                        icon = Icons.Rounded.Refresh,
+                        contentDescription = tr.refreshStatus,
+                        size = GlassSize.Md,
+                        loading = isProbing,
                         enabled = !isProbing && !isActionBusy,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    ) {
-                        if (isProbing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(15.dp),
-                                strokeWidth = 2.dp,
-                                color = GravBoxColors.Primary,
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = tr.refreshStatus,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = if (isProbing) tr.checkingStatus else tr.refreshStatus,
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
+                        onClick = onRefresh,
+                    )
+                },
+            )
+
+            GlassHairline()
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                GlassListRow(
+                    title = tr.termuxLabel,
+                    trailing = {
+                        GlassBadge(
+                            text = if (termuxInstalled) tr.badgeInstalled else tr.badgeNotInstalled,
+                            color = if (termuxInstalled) GravBoxColors.Success else GravBoxColors.Warning,
                         )
-                    }
-                }
-
-                Text(
-                    text = tr.serverStatusSubtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = GravBoxColors.TextSecondary,
+                    },
                 )
-
-                HorizontalDivider(color = GravBoxColors.Outline)
-
-                ServerStatusRow(
-                    label = tr.termuxLabel,
-                    badgeText = if (termuxInstalled) tr.badgeInstalled else tr.badgeNotInstalled,
-                    badgeColor = if (termuxInstalled) GravBoxColors.Success else GravBoxColors.Warning,
+                GlassHairline()
+                GlassListRow(
+                    title = tr.localEngineLabel,
+                    subtitle = tr.localEngineSubtitle,
+                    trailing = {
+                        GlassBadge(
+                            text = if (nodeState.reachable) tr.badgeOnline else tr.badgeOffline,
+                            color = if (nodeState.reachable) GravBoxColors.Success else GravBoxColors.Warning,
+                        )
+                    },
                 )
-
-                ServerStatusRow(
-                    label = tr.localEngineLabel,
-                    badgeText = if (nodeState.reachable) tr.badgeOnline else tr.badgeOffline,
-                    badgeColor = if (nodeState.reachable) GravBoxColors.Success else GravBoxColors.Warning,
-                )
+                GlassHairline()
 
                 val (botBadgeText, botBadgeColor) = when {
-                    !nodeState.reachable -> tr.badgeEngineOffline to GravBoxColors.TextSecondary
-                    nodeState.server.running -> tr.botRunningBadge(nodeState.server.pid) to GravBoxColors.Success
+                    !nodeState.reachable -> tr.badgeEngineOffline to GravBoxColors.Neutral
+                    nodeState.server.running -> tr.badgeRunning to GravBoxColors.Success
                     else -> tr.badgeStopped to GravBoxColors.Warning
                 }
-                ServerStatusRow(
-                    label = tr.localBotLabel,
-                    badgeText = botBadgeText,
-                    badgeColor = botBadgeColor,
+                GlassListRow(
+                    title = tr.localBotLabel,
+                    subtitle = if (nodeState.reachable && nodeState.server.running) {
+                        tr.botDetailLine(nodeState.server.pid, nodeState.server.uptimeSecs)
+                    } else {
+                        "bot.py"
+                    },
+                    trailing = {
+                        GlassBadge(text = botBadgeText, color = botBadgeColor)
+                    },
                 )
 
                 if (nodeState.reachable) {
-                    ServerStatusRow(
-                        label = tr.configStatusLabel,
-                        badgeText = if (isConfigReady) tr.badgeConfigReady else tr.badgeConfigNeeded,
-                        badgeColor = if (isConfigReady) GravBoxColors.Success else GravBoxColors.Warning,
+                    GlassHairline()
+                    GlassListRow(
+                        title = tr.configStatusLabel,
+                        trailing = {
+                            GlassBadge(
+                                text = if (isConfigReady) tr.badgeConfigReady else tr.badgeConfigNeeded,
+                                color = if (isConfigReady) GravBoxColors.Success else GravBoxColors.Warning,
+                            )
+                        },
                     )
-
-                    val uptime = nodeState.server.uptimeSecs
-                    if (nodeState.server.running && uptime != null) {
-                        Text(
-                            text = tr.uptimeLabel(uptime),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = GravBoxColors.TextSecondary,
-                        )
-                    }
                 }
+            }
 
-                HorizontalDivider(color = GravBoxColors.Outline)
+            GlassHairline()
 
-                if (!nodeState.reachable) {
-                    Button(
-                        onClick = onLaunchEngine,
-                        enabled = !isActionBusy,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                    ) {
-                        Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = tr.launchTermuxEngine,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+            // Strictly one height per row (40dp Md), 8dp gap
+            if (!nodeState.reachable) {
+                GlassButton(
+                    text = tr.launchTermuxEngine,
+                    icon = Icons.Rounded.Terminal,
+                    tone = GlassTone.Primary,
+                    size = GlassSize.Md,
+                    enabled = !isActionBusy,
+                    onClick = onLaunchEngine,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    GlassButton(
+                        text = tr.startLocalBot,
+                        icon = Icons.Rounded.PlayArrow,
+                        tone = GlassTone.Success,
+                        size = GlassSize.Md,
+                        enabled = !nodeState.server.running && !isActionBusy,
+                        onClick = onStartBot,
+                        modifier = Modifier.weight(1.35f),
+                    )
+                    GlassButton(
+                        text = tr.stopLocalBot,
+                        icon = Icons.Rounded.StopCircle,
+                        tone = GlassTone.Clear,
+                        size = GlassSize.Md,
+                        contentColor = GravBoxColors.Danger,
+                        enabled = nodeState.server.running && !isActionBusy,
+                        onClick = onStopBot,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = feedbackMessage != null,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                if (feedbackMessage != null) {
+                    GlassBanner(
+                        message = feedbackMessage,
+                        color = if (feedbackIsError) GravBoxColors.Danger else GravBoxColors.Primary,
+                        icon = if (feedbackIsError) Icons.Rounded.ErrorOutline else Icons.Rounded.Info,
+                        action = if (showOpenTermuxHint && termuxInstalled) {
+                            {
+                                GlassButton(
+                                    text = tr.openTermuxDirect,
+                                    icon = Icons.Rounded.OpenInNew,
+                                    size = GlassSize.Sm,
+                                    tone = GlassTone.Clear,
+                                    onClick = { LocalServerClient.openTermuxApp(context) },
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                    )
+                }
+            }
+        }
+
+        // 2. 100% Native Feishu & Backend Config Panel
+        GlassPanel {
+            GlassPanelHeader(
+                title = tr.configFormTitle,
+                badge = if (nodeState.reachable && configLoadedOnce) {
+                    {
+                        GlassBadge(
+                            text = if (configDirty) tr.configUnsavedBadge else tr.configSyncedBadge,
+                            color = if (configDirty) GravBoxColors.Warning else GravBoxColors.Success,
                         )
                     }
                 } else {
+                    null
+                },
+                trailing = if (nodeState.reachable) {
+                    {
+                        GlassIconButton(
+                            icon = Icons.Rounded.Refresh,
+                            contentDescription = tr.configReloadAction,
+                            size = GlassSize.Sm,
+                            enabled = !isProbing && !isActionBusy,
+                            onClick = onReloadConfig,
+                        )
+                    }
+                } else {
+                    null
+                },
+            )
+
+            AnimatedVisibility(
+                visible = !nodeState.reachable,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                GlassBanner(
+                    message = tr.configOfflineNotice,
+                    color = GravBoxColors.Warning,
+                    icon = Icons.Rounded.Warning,
+                )
+            }
+
+            GlassInput(
+                value = appIdInput,
+                onValueChange = onAppIdChange,
+                label = tr.feishuAppIdLabel,
+                placeholder = tr.feishuAppIdPlaceholder,
+                errorText = appIdError,
+                shakeKey = appIdShakeKey,
+                monospace = true,
+            )
+
+            GlassInput(
+                value = appSecretInput,
+                onValueChange = onAppSecretChange,
+                label = tr.feishuAppSecretLabel,
+                placeholder = if (loadedConfig.hasAppSecret) {
+                    tr.feishuAppSecretConfiguredPlaceholder
+                } else {
+                    tr.feishuAppSecretEmptyPlaceholder
+                },
+                supportingText = if (loadedConfig.hasAppSecret) tr.secretConfiguredHint else null,
+                supportingColor = GravBoxColors.Success,
+                errorText = appSecretError,
+                shakeKey = appSecretShakeKey,
+                secret = true,
+                secretVisible = secretVisible,
+                onToggleSecretVisible = onToggleSecretVisible,
+                secretToggleDescription = if (secretVisible) tr.hideSecretDesc else tr.showSecretDesc,
+            )
+
+            GlassInput(
+                value = ownerIdsInput,
+                onValueChange = onOwnerIdsChange,
+                label = tr.ownerOpenIdsLabel,
+                placeholder = tr.ownerOpenIdsPlaceholder,
+                supportingText = tr.ownerOpenIdsHint,
+                monospace = true,
+            )
+
+            // 6 Backend Engine choices (32dp GlassChips, 8dp gap)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = tr.backendEngineLabel,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = GravBoxColors.TextSecondary,
+                    modifier = Modifier.padding(start = 4.dp),
+                )
+                LocalServerClient.VALID_BACKENDS.chunked(3).forEach { rowBackends ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Button(
-                            onClick = onStartBot,
-                            enabled = !nodeState.server.running && !isActionBusy,
-                            modifier = Modifier.weight(1.45f),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = GravBoxColors.Success,
-                                contentColor = Color.White,
-                            ),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
-                        ) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = tr.startLocalBot,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = onStopBot,
-                            enabled = nodeState.server.running && !isActionBusy,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = GravBoxColors.Danger),
-                            border = BorderStroke(
-                                width = 1.dp,
-                                color = if (nodeState.server.running) {
-                                    GravBoxColors.Danger.copy(alpha = 0.7f)
-                                } else {
-                                    GravBoxColors.Outline
-                                },
-                            ),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
-                        ) {
-                            Icon(Icons.Rounded.StopCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = tr.stopLocalBot,
-                                style = MaterialTheme.typography.labelLarge,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Inline friendly feedback banner
-        if (feedbackMessage != null) {
-            val bannerColor = if (feedbackIsError) GravBoxColors.Danger else GravBoxColors.Primary
-            Surface(
-                color = bannerColor.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, bannerColor.copy(alpha = 0.5f)),
-                shape = RoundedCornerShape(12.dp),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.Top) {
-                        Icon(
-                            imageVector = if (feedbackIsError) Icons.Rounded.ErrorOutline else Icons.Rounded.Info,
-                            contentDescription = null,
-                            tint = bannerColor,
-                            modifier = Modifier
-                                .padding(top = 2.dp)
-                                .size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = feedbackMessage,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = GravBoxColors.TextPrimary,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    if (showOpenTermuxHint && termuxInstalled) {
-                        OutlinedButton(
-                            onClick = { LocalServerClient.openTermuxApp(context) },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(tr.openTermuxDirect)
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. 100% Native Feishu & Backend Config Form Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
-            border = BorderStroke(1.dp, GravBoxColors.Outline),
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(
-                            text = tr.configFormTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = GravBoxColors.TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (nodeState.reachable && configLoadedOnce) {
-                            Spacer(modifier = Modifier.width(8.dp))
-                            val syncColor = if (configDirty) GravBoxColors.Warning else GravBoxColors.Success
-                            Surface(
-                                color = syncColor.copy(alpha = 0.18f),
-                                shape = RoundedCornerShape(999.dp),
-                            ) {
-                                Text(
-                                    text = if (configDirty) tr.configUnsavedBadge else tr.configSyncedBadge,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = syncColor,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                )
-                            }
-                        }
-                    }
-                    if (nodeState.reachable) {
-                        TextButton(
-                            onClick = onReloadConfig,
-                            enabled = !isProbing && !isActionBusy,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        ) {
-                            Text(
-                                text = tr.configReloadAction,
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                        }
-                    }
-                }
-
-                if (!nodeState.reachable) {
-                    Surface(
-                        color = GravBoxColors.Warning.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(10.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Warning,
-                                contentDescription = null,
-                                tint = GravBoxColors.Warning,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = tr.configOfflineNotice,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = GravBoxColors.Warning,
-                            )
-                        }
-                    }
-                }
-
-                // Feishu App ID
-                OutlinedTextField(
-                    value = appIdInput,
-                    onValueChange = onAppIdChange,
-                    label = { Text(tr.feishuAppIdLabel) },
-                    placeholder = { Text(tr.feishuAppIdPlaceholder) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                // Feishu App Secret (masked with visibility toggle)
-                OutlinedTextField(
-                    value = appSecretInput,
-                    onValueChange = onAppSecretChange,
-                    label = { Text(tr.feishuAppSecretLabel) },
-                    placeholder = {
-                        Text(
-                            text = if (loadedConfig.hasAppSecret) {
-                                tr.feishuAppSecretConfiguredPlaceholder
-                            } else {
-                                tr.feishuAppSecretEmptyPlaceholder
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                    singleLine = true,
-                    visualTransformation = if (secretVisible) {
-                        VisualTransformation.None
-                    } else {
-                        PasswordVisualTransformation()
-                    },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    trailingIcon = {
-                        IconButton(onClick = onToggleSecretVisible) {
-                            Icon(
-                                imageVector = if (secretVisible) {
-                                    Icons.Rounded.VisibilityOff
-                                } else {
-                                    Icons.Rounded.Visibility
-                                },
-                                contentDescription = if (secretVisible) tr.hideSecretDesc else tr.showSecretDesc,
-                                tint = GravBoxColors.TextSecondary,
-                            )
-                        }
-                    },
-                    supportingText = if (loadedConfig.hasAppSecret) {
-                        {
-                            Text(
-                                text = tr.secretConfiguredHint,
-                                color = GravBoxColors.Success,
-                            )
-                        }
-                    } else {
-                        null
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                // Optional Owner Open ID
-                OutlinedTextField(
-                    value = ownerIdsInput,
-                    onValueChange = onOwnerIdsChange,
-                    label = { Text(tr.ownerOpenIdsLabel) },
-                    placeholder = { Text(tr.ownerOpenIdsPlaceholder) },
-                    supportingText = {
-                        Text(
-                            text = tr.ownerOpenIdsHint,
-                            color = GravBoxColors.TextSecondary,
-                        )
-                    },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                // Backend Engine FilterChip 3x2 grid
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = tr.backendEngineLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = GravBoxColors.TextSecondary,
-                    )
-                    LocalServerClient.VALID_BACKENDS.chunked(3).forEach { rowBackends ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            rowBackends.forEach { backendKey ->
-                                val selected = selectedBackend == backendKey
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = { onSelectBackend(backendKey) },
-                                    modifier = Modifier.weight(1f),
-                                    leadingIcon = if (selected) {
-                                        {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(15.dp),
-                                            )
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                    label = {
-                                        Text(
-                                            text = backendKey,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = GravBoxColors.Primary.copy(alpha = 0.22f),
-                                        selectedLabelColor = GravBoxColors.Primary,
-                                        selectedLeadingIconColor = GravBoxColors.Primary,
-                                    ),
-                                    border = FilterChipDefaults.filterChipBorder(
-                                        enabled = true,
-                                        selected = selected,
-                                        borderColor = GravBoxColors.Outline,
-                                        selectedBorderColor = GravBoxColors.Primary,
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = GravBoxColors.Outline)
-
-                // unified_brain switch
-                ConfigSwitchRow(
-                    title = tr.unifiedBrainTitle,
-                    description = tr.unifiedBrainDesc,
-                    checked = unifiedBrain,
-                    onCheckedChange = onUnifiedBrainChange,
-                )
-
-                HorizontalDivider(color = GravBoxColors.Outline)
-
-                // android_gateway switch
-                ConfigSwitchRow(
-                    title = tr.androidGatewayTitle,
-                    description = tr.androidGatewayDesc,
-                    checked = androidGatewayEnabled,
-                    onCheckedChange = onAndroidGatewayChange,
-                )
-
-                HorizontalDivider(color = GravBoxColors.Outline)
-
-                if (configFeedbackMessage != null) {
-                    val cfgBannerColor = if (configFeedbackIsError) GravBoxColors.Danger else GravBoxColors.Success
-                    Surface(
-                        color = cfgBannerColor.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, cfgBannerColor.copy(alpha = 0.5f)),
-                        shape = RoundedCornerShape(10.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(10.dp),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            Icon(
-                                imageVector = if (configFeedbackIsError) Icons.Rounded.ErrorOutline else Icons.Rounded.Info,
-                                contentDescription = null,
-                                tint = cfgBannerColor,
-                                modifier = Modifier
-                                    .padding(top = 1.dp)
-                                    .size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = configFeedbackMessage,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = GravBoxColors.TextPrimary,
+                        rowBackends.forEach { backendKey ->
+                            GlassChip(
+                                text = backendKey,
+                                selected = selectedBackend == backendKey,
+                                onClick = { onSelectBackend(backendKey) },
                                 modifier = Modifier.weight(1f),
                             )
                         }
                     }
                 }
+            }
 
-                // Save Config + Save & Start buttons
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = onSaveConfig,
-                        enabled = nodeState.reachable && !isActionBusy,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
-                    ) {
-                        Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = tr.saveConfigAction,
-                            style = MaterialTheme.typography.labelLarge,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+            GlassHairline()
 
-                    Button(
-                        onClick = onSaveAndStart,
-                        enabled = nodeState.reachable && !isActionBusy,
-                        modifier = Modifier.weight(1.25f),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = GravBoxColors.Primary,
-                            contentColor = GravBoxColors.OnPrimary,
-                        ),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
-                    ) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = tr.saveAndStartAction,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+            GlassListRow(
+                title = tr.unifiedBrainTitle,
+                subtitle = tr.unifiedBrainDesc,
+                trailing = {
+                    GlassSwitch(
+                        checked = unifiedBrain,
+                        onCheckedChange = onUnifiedBrainChange,
+                    )
+                },
+            )
+
+            GlassHairline()
+
+            GlassListRow(
+                title = tr.androidGatewayTitle,
+                subtitle = tr.androidGatewayDesc,
+                trailing = {
+                    GlassSwitch(
+                        checked = androidGatewayEnabled,
+                        onCheckedChange = onAndroidGatewayChange,
+                    )
+                },
+            )
+
+            AnimatedVisibility(
+                visible = configFeedbackMessage != null,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                if (configFeedbackMessage != null) {
+                    GlassBanner(
+                        message = configFeedbackMessage,
+                        color = if (configFeedbackIsError) GravBoxColors.Danger else GravBoxColors.Success,
+                        icon = if (configFeedbackIsError) Icons.Rounded.ErrorOutline else Icons.Rounded.Info,
+                    )
                 }
+            }
+
+            // Primary CTA row (both 48dp Lg, 8dp gap — single tinted GlassActionButton on screen)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                GlassButton(
+                    text = tr.saveConfigAction,
+                    icon = Icons.Rounded.Save,
+                    size = GlassSize.Lg,
+                    tone = GlassTone.Clear,
+                    enabled = nodeState.reachable && !isActionBusy,
+                    onClick = onSaveConfig,
+                    modifier = Modifier.weight(1f),
+                )
+                GlassActionButton(
+                    text = tr.saveAndStartAction,
+                    icon = Icons.Rounded.PlayArrow,
+                    tone = GlassTone.Primary,
+                    enabled = nodeState.reachable && !isActionBusy,
+                    loading = isActionBusy,
+                    onClick = onSaveAndStart,
+                    modifier = Modifier.weight(1.25f),
+                )
             }
         }
 
-        // 3. Compact Termux Helper Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = GravBoxColors.Surface),
-            border = BorderStroke(1.dp, GravBoxColors.Outline),
-            shape = RoundedCornerShape(16.dp),
+        // 3. Collapsible Termux Helper Disclosure
+        GlassDisclosure(
+            title = tr.termuxHelperTitle,
+            subtitle = if (termuxInstalled) {
+                tr.termuxHelperSubtitleInstalled
+            } else {
+                tr.termuxHelperSubtitleMissing
+            },
+            icon = Icons.Rounded.Terminal,
+            iconTint = GravBoxColors.Primary,
+            initiallyExpanded = !termuxInstalled,
         ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Rounded.Terminal,
-                        contentDescription = null,
-                        tint = GravBoxColors.Primary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
+            GlassHairline()
+            if (termuxInstalled) {
+                Text(
+                    text = tr.termuxHelperDescInstalled,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = GravBoxColors.TextSecondary,
+                )
+                GlassButton(
+                    text = tr.openTermuxDirect,
+                    icon = Icons.Rounded.OpenInNew,
+                    size = GlassSize.Md,
+                    tone = GlassTone.Clear,
+                    onClick = { LocalServerClient.openTermuxApp(context) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (!nodeState.reachable) {
                     Text(
-                        text = tr.termuxHelperTitle,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = GravBoxColors.TextPrimary,
-                    )
-                }
-
-                if (termuxInstalled) {
-                    Text(
-                        text = tr.termuxHelperDescInstalled,
-                        style = MaterialTheme.typography.bodySmall,
+                        text = tr.termuxExternalAppsHint,
+                        fontSize = 12.sp,
                         color = GravBoxColors.TextSecondary,
                     )
-                    FilledTonalButton(
-                        onClick = { LocalServerClient.openTermuxApp(context) },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(tr.openTermuxDirect, fontWeight = FontWeight.SemiBold)
-                    }
-                    if (!nodeState.reachable) {
-                        Text(
-                            text = tr.termuxExternalAppsHint,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = GravBoxColors.TextSecondary,
-                        )
-                        CopyableCommandBox(
-                            command = LocalServerClient.SETUP_EXTERNAL_APPS_CMD,
-                            copyLabel = tr.copyAction,
-                            onCopy = { onCopyCommand(LocalServerClient.SETUP_EXTERNAL_APPS_CMD) },
-                        )
-                    }
-                } else {
-                    Text(
-                        text = tr.termuxHelperDescNotInstalled,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = GravBoxColors.TextSecondary,
-                    )
-                    CopyableCommandBox(
-                        command = LocalServerClient.SETUP_INSTALL_CMD,
+                    CopyableCommandInset(
+                        command = LocalServerClient.SETUP_EXTERNAL_APPS_CMD,
                         copyLabel = tr.copyAction,
-                        onCopy = { onCopyCommand(LocalServerClient.SETUP_INSTALL_CMD) },
+                        onCopy = { onCopyCommand(LocalServerClient.SETUP_EXTERNAL_APPS_CMD) },
                     )
                 }
+            } else {
+                Text(
+                    text = tr.termuxHelperDescNotInstalled,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = GravBoxColors.TextSecondary,
+                )
+                CopyableCommandInset(
+                    command = LocalServerClient.SETUP_INSTALL_CMD,
+                    copyLabel = tr.copyAction,
+                    onCopy = { onCopyCommand(LocalServerClient.SETUP_INSTALL_CMD) },
+                )
             }
         }
     }
@@ -1204,6 +1002,7 @@ private fun PhoneServerLogsTab(
     serverLogs: List<String>,
     isRefreshing: Boolean,
     feedback: String?,
+    bottomClearance: Dp,
     onRefresh: () -> Unit,
     onCopyAll: () -> Unit,
 ) {
@@ -1216,200 +1015,170 @@ private fun PhoneServerLogsTab(
         }
     }
 
+    val (badgeText, badgeColor) = when {
+        !nodeState.reachable -> tr.badgeEngineOffline to GravBoxColors.Neutral
+        nodeState.server.running -> tr.badgeRunning to GravBoxColors.Success
+        else -> tr.badgeStopped to GravBoxColors.Warning
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(
+                start = ScreenHPad,
+                end = ScreenHPad,
+                top = 4.dp,
+                bottom = bottomClearance,
+            ),
+        verticalArrangement = Arrangement.spacedBy(PanelGap),
     ) {
-        // Header with bot badge & line count
+        // Header with 1-word badge + grouped liquid-glass utility icon buttons
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = tr.logsTitle,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = GravBoxColors.TextPrimary,
+                    )
+                    GlassBadge(text = badgeText, color = badgeColor)
+                }
                 Text(
-                    text = tr.logsTitle,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = GravBoxColors.TextPrimary,
-                )
-                Text(
-                    text = tr.logsCount(serverLogs.size),
-                    style = MaterialTheme.typography.labelSmall,
+                    text = if (nodeState.reachable && nodeState.server.running && nodeState.server.pid != null) {
+                        "${tr.logsCount(serverLogs.size)} · PID ${nodeState.server.pid}"
+                    } else {
+                        tr.logsCount(serverLogs.size)
+                    },
+                    fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
                     color = GravBoxColors.TextSecondary,
                 )
             }
-            val (badgeText, badgeColor) = when {
-                !nodeState.reachable -> tr.badgeEngineOffline to GravBoxColors.TextSecondary
-                nodeState.server.running -> tr.botRunningBadge(nodeState.server.pid) to GravBoxColors.Success
-                else -> tr.badgeStopped to GravBoxColors.Warning
-            }
-            StatusBadgeChip(text = badgeText, color = badgeColor)
+            Spacer(modifier = Modifier.width(8.dp))
+            GlassButtonGroup(
+                size = GlassSize.Md,
+                actions = listOf(
+                    GlassGroupAction(
+                        icon = Icons.Rounded.Refresh,
+                        contentDescription = tr.refreshStatus,
+                        enabled = !isRefreshing,
+                        loading = isRefreshing,
+                        onClick = onRefresh,
+                    ),
+                    GlassGroupAction(
+                        icon = Icons.Rounded.ContentCopy,
+                        contentDescription = tr.copyAllLogs,
+                        enabled = serverLogs.isNotEmpty(),
+                        onClick = onCopyAll,
+                    ),
+                    GlassGroupAction(
+                        icon = Icons.Rounded.Terminal,
+                        contentDescription = tr.openTermuxDirect,
+                        enabled = termuxInstalled,
+                        onClick = { LocalServerClient.openTermuxApp(context) },
+                    ),
+                ),
+            )
         }
 
-        // Action row: Refresh, Copy All Logs, Open Termux
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        AnimatedVisibility(
+            visible = feedback != null,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
         ) {
-            FilledTonalButton(
-                onClick = onRefresh,
-                enabled = !isRefreshing,
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-            ) {
-                if (isRefreshing) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(15.dp),
-                        strokeWidth = 2.dp,
-                        color = GravBoxColors.Primary,
-                    )
-                } else {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                }
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = tr.refreshStatus,
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            OutlinedButton(
-                onClick = onCopyAll,
-                enabled = serverLogs.isNotEmpty(),
-                modifier = Modifier.weight(1.15f),
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-            ) {
-                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = tr.copyAllLogs,
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            OutlinedButton(
-                onClick = { LocalServerClient.openTermuxApp(context) },
-                enabled = termuxInstalled,
-                modifier = Modifier.weight(1.1f),
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-            ) {
-                Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(15.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = tr.openTermuxDirect,
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+            if (feedback != null) {
+                GlassBanner(
+                    message = feedback,
+                    color = GravBoxColors.Primary,
+                    icon = Icons.Rounded.Info,
                 )
             }
         }
 
-        if (feedback != null) {
-            Surface(
-                color = GravBoxColors.Primary.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, GravBoxColors.Primary.copy(alpha = 0.4f)),
-                shape = RoundedCornerShape(10.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Info,
-                        contentDescription = null,
-                        tint = GravBoxColors.Primary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = feedback,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = GravBoxColors.TextPrimary,
-                    )
-                }
-            }
-        }
-
-        // Native dark terminal-style log viewer
-        Surface(
-            color = TerminalBackground,
-            border = BorderStroke(1.dp, GravBoxColors.Outline),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
+        // Apple dark terminal inset inside a plain crisp white panel frame
+        GlassPanel(
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(8.dp),
+            verticalSpacing = 0.dp,
         ) {
-            when {
-                !nodeState.reachable -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(20.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = tr.logsEngineOffline,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = GravBoxColors.TextSecondary,
-                        )
-                    }
-                }
-
-                serverLogs.isEmpty() -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(20.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = tr.noLogsYet,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = GravBoxColors.TextSecondary,
-                        )
-                    }
-                }
-
-                else -> {
-                    SelectionContainer(modifier = Modifier.fillMaxSize()) {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(GravBoxColors.Terminal),
+            ) {
+                when {
+                    !nodeState.reachable -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(20.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            itemsIndexed(serverLogs) { index, line ->
-                                val lineColor = when {
-                                    line.contains("ERROR", ignoreCase = true) ||
-                                        line.contains("Traceback", ignoreCase = true) ||
-                                        line.contains("Exception", ignoreCase = true) ||
-                                        line.contains("CRITICAL", ignoreCase = true) -> GravBoxColors.Danger
-                                    line.contains("WARN", ignoreCase = true) -> GravBoxColors.Warning
-                                    line.startsWith("[mobile_node]") -> GravBoxColors.Primary
-                                    else -> TerminalText
+                            Text(
+                                text = tr.logsEngineOffline,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = GravBoxColors.TerminalDim,
+                            )
+                        }
+                    }
+
+                    serverLogs.isEmpty() -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(20.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = tr.noLogsYet,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = GravBoxColors.TerminalDim,
+                            )
+                        }
+                    }
+
+                    else -> {
+                        SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                itemsIndexed(serverLogs) { index, line ->
+                                    val lineColor = when {
+                                        line.contains("ERROR", ignoreCase = true) ||
+                                            line.contains("Traceback", ignoreCase = true) ||
+                                            line.contains("Exception", ignoreCase = true) ||
+                                            line.contains("CRITICAL", ignoreCase = true) -> TerminalErrorColor
+                                        line.contains("WARN", ignoreCase = true) -> TerminalWarnColor
+                                        line.startsWith("[mobile_node]") -> TerminalAccentColor
+                                        else -> GravBoxColors.TerminalText
+                                    }
+                                    Text(
+                                        text = "${index + 1}. $line",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp,
+                                        color = lineColor,
+                                    )
                                 }
-                                Text(
-                                    text = "${index + 1}. $line",
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    lineHeight = 16.sp,
-                                    color = lineColor,
-                                )
                             }
                         }
                     }
@@ -1420,129 +1189,35 @@ private fun PhoneServerLogsTab(
 }
 
 @Composable
-private fun ConfigSwitchRow(
-    title: String,
-    description: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .padding(end = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = GravBoxColors.TextPrimary,
-            )
-            Text(
-                text = description,
-                style = MaterialTheme.typography.bodySmall,
-                color = GravBoxColors.TextSecondary,
-            )
-        }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-        )
-    }
-}
-
-@Composable
-private fun ServerStatusRow(
-    label: String,
-    badgeText: String,
-    badgeColor: Color,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = GravBoxColors.TextPrimary,
-            modifier = Modifier.weight(1f),
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        StatusBadgeChip(text = badgeText, color = badgeColor)
-    }
-}
-
-@Composable
-private fun StatusBadgeChip(
-    text: String,
-    color: Color,
-) {
-    Surface(
-        color = color.copy(alpha = 0.2f),
-        shape = RoundedCornerShape(999.dp),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(color),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = text,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Bold,
-                color = color,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
-private fun CopyableCommandBox(
+private fun CopyableCommandInset(
     command: String,
     copyLabel: String,
     onCopy: () -> Unit,
 ) {
-    Surface(
-        color = GravBoxColors.Background,
-        border = BorderStroke(1.dp, GravBoxColors.Outline),
-        shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.fillMaxWidth(),
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(GravBoxColors.Terminal)
+            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = command,
-                style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
-                color = GravBoxColors.TextPrimary,
-                modifier = Modifier.weight(1f),
-            )
-            IconButton(onClick = onCopy) {
-                Icon(
-                    imageVector = Icons.Rounded.ContentCopy,
-                    contentDescription = copyLabel,
-                    tint = GravBoxColors.Primary,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        }
+        Text(
+            text = command,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            fontFamily = FontFamily.Monospace,
+            color = GravBoxColors.TerminalText,
+            modifier = Modifier.weight(1f),
+        )
+        GlassIconButton(
+            icon = Icons.Rounded.ContentCopy,
+            contentDescription = copyLabel,
+            size = GlassSize.Sm,
+            tone = GlassTone.Clear,
+            onClick = onCopy,
+        )
     }
 }
 
