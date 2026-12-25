@@ -52,6 +52,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,15 +78,16 @@ internal enum class PhoneServerSubTab {
     LOGS,
 }
 
-private val TerminalErrorColor = Color(0xFFFF453A)
-private val TerminalWarnColor = Color(0xFFFF9F0A)
-private val TerminalAccentColor = Color(0xFF0A84FF)
+private val TerminalErrorColor = Color(0xFFFF6B6B)
+private val TerminalWarnColor = Color(0xFFFBBF24)
+private val TerminalAccentColor = Color(0xFF6EE7B7)
 
 @Composable
 internal fun PhoneServerScreen(
     context: Context,
     activeSubTab: PhoneServerSubTab,
     initialNodeState: LocalNodeState,
+    topClearance: Dp,
     bottomClearance: Dp,
     onNodeStateChanged: (LocalNodeState) -> Unit,
     onAudit: (action: String, summary: String, status: AuditStatus, code: Int, detail: String) -> Unit,
@@ -463,6 +465,7 @@ internal fun PhoneServerScreen(
                     configDirty = configDirty,
                     isProbing = isProbing,
                     isActionBusy = isActionBusy,
+                    topClearance = topClearance,
                     bottomClearance = bottomClearance,
                     feedbackMessage = feedbackMessage,
                     feedbackIsError = feedbackIsError,
@@ -531,6 +534,7 @@ internal fun PhoneServerScreen(
                     serverLogs = serverLogs,
                     isRefreshing = isLogsRefreshing || isProbing,
                     feedback = logsFeedback,
+                    topClearance = topClearance,
                     bottomClearance = bottomClearance,
                     onRefresh = {
                         logsFeedback = null
@@ -567,6 +571,7 @@ private fun PhoneServerSetupTab(
     configDirty: Boolean,
     isProbing: Boolean,
     isActionBusy: Boolean,
+    topClearance: Dp,
     bottomClearance: Dp,
     feedbackMessage: String?,
     feedbackIsError: Boolean,
@@ -601,6 +606,11 @@ private fun PhoneServerSetupTab(
     onCopyCommand: (String) -> Unit,
 ) {
     val tr = LocalTr.current
+    val scrollState = rememberScrollState()
+    val scrollHub = LocalScrollHub.current
+    LaunchedEffect(scrollState) {
+        snapshotFlow { scrollState.value }.collect { scrollHub?.notifyScrolled(it) }
+    }
     val hasStoredSecret = nodeState.server.hasAppSecret || loadedConfig.hasAppSecret
     val isConfigReady = nodeState.reachable &&
         nodeState.server.configExists &&
@@ -610,11 +620,11 @@ private fun PhoneServerSetupTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(
                 start = ScreenHPad,
                 end = ScreenHPad,
-                top = 4.dp,
+                top = topClearance,
                 bottom = bottomClearance,
             ),
         verticalArrangement = Arrangement.spacedBy(PanelGap),
@@ -1002,12 +1012,20 @@ private fun PhoneServerLogsTab(
     serverLogs: List<String>,
     isRefreshing: Boolean,
     feedback: String?,
+    topClearance: Dp,
     bottomClearance: Dp,
     onRefresh: () -> Unit,
     onCopyAll: () -> Unit,
 ) {
     val tr = LocalTr.current
     val listState = rememberLazyListState()
+    val scrollHub = LocalScrollHub.current
+
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            listState.firstVisibleItemIndex * 40 + listState.firstVisibleItemScrollOffset
+        }.collect { scrollHub?.notifyScrolled(it) }
+    }
 
     LaunchedEffect(serverLogs.size) {
         if (serverLogs.isNotEmpty()) {
@@ -1027,7 +1045,7 @@ private fun PhoneServerLogsTab(
             .padding(
                 start = ScreenHPad,
                 end = ScreenHPad,
-                top = 4.dp,
+                top = topClearance,
                 bottom = bottomClearance,
             ),
         verticalArrangement = Arrangement.spacedBy(PanelGap),

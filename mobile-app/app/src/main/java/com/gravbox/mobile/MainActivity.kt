@@ -43,11 +43,14 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -138,16 +141,22 @@ import com.gravbox.mobile.ui.GlassTabs
 import com.gravbox.mobile.ui.GlassTone
 import com.gravbox.mobile.ui.GravBoxColors
 import com.gravbox.mobile.ui.GravBoxTheme
+import com.gravbox.mobile.ui.LiquidGalleryWallpaper
+import com.gravbox.mobile.ui.LocalBgBackdrop
+import com.gravbox.mobile.ui.LocalContentBackdrop
+import com.gravbox.mobile.ui.LocalScrollHub
 import com.gravbox.mobile.ui.LocalTr
 import com.gravbox.mobile.ui.PanelGap
 import com.gravbox.mobile.ui.PhoneServerScreen
 import com.gravbox.mobile.ui.PhoneServerSubTab
 import com.gravbox.mobile.ui.ScreenHPad
+import com.gravbox.mobile.ui.ScrollInvalidationHub
 import com.gravbox.mobile.ui.Tr
-import com.gravbox.mobile.ui.glassCanvas
 import com.gravbox.mobile.ui.glassContentTransform
+import com.gravbox.mobile.ui.liquidBackdropSource
 import com.gravbox.mobile.ui.liquidGlass
 import com.gravbox.mobile.ui.liquidPress
+import com.gravbox.mobile.ui.rememberLiquidBackdrop
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -234,11 +243,21 @@ private fun GravBoxMainScreen() {
     val activeServerTab = serverTabs[serverTabIndex.coerceIn(0, serverTabs.lastIndex)]
 
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val topClearance = statusTop + 116.dp
     val bottomClearance = if (imeVisible) 16.dp else GlassDockClearance + navBottom
+
+    val bgBackdrop = rememberLiquidBackdrop()
+    val contentBackdrop = rememberLiquidBackdrop()
+    val scrollHub = remember { ScrollInvalidationHub() }
 
     LaunchedEffect(Unit) {
         localNodeState = LocalServerClient.fetchState(refreshEnv = false)
+    }
+
+    LaunchedEffect(selectedModeIndex, peripheralTabIndex, serverTabIndex) {
+        scrollHub.notifyScrolled(0)
     }
 
     val peripheralDotColor = when {
@@ -278,18 +297,147 @@ private fun GravBoxMainScreen() {
         }
     }
 
-    CompositionLocalProvider(LocalTr provides tr) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .glassCanvas(),
-        ) {
-            Column(
+    CompositionLocalProvider(
+        LocalTr provides tr,
+        LocalBgBackdrop provides bgBackdrop,
+        LocalContentBackdrop provides contentBackdrop,
+        LocalScrollHub provides scrollHub,
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            // Scene Layer recorded into contentBackdrop (studio wallpaper + scrolling glass panels)
+            // so floating top tabs & bottom dock refract BOTH the studio grid AND scrolling cards!
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding(),
+                    .liquidBackdropSource(contentBackdrop, observeScroll = true),
             ) {
-                // Slim airy top header
+                // Layer 0: Luminous pearl studio wallpaper + architectural micro-grid (bgBackdrop)
+                LiquidGalleryWallpaper(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .liquidBackdropSource(bgBackdrop, observeScroll = true),
+                )
+
+                // Layer 1: Scrollable pages (glass panels & buttons sample bgBackdrop)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .imePadding(),
+                ) {
+                    AnimatedContent(
+                        targetState = selectedMode,
+                        transitionSpec = {
+                            glassContentTransform(forward = targetState.ordinal >= initialState.ordinal)
+                        },
+                        label = "appModeSwitch",
+                    ) { mode ->
+                        when (mode) {
+                            AppMode.PERIPHERAL -> {
+                                AnimatedContent(
+                                    targetState = activePeripheralTab,
+                                    transitionSpec = {
+                                        glassContentTransform(
+                                            forward = targetState.ordinal >= initialState.ordinal,
+                                        )
+                                    },
+                                    label = "peripheralSubTabSwitch",
+                                ) { tab ->
+                                    when (tab) {
+                                        PeripheralSubTab.CONNECT -> PeripheralConnectTab(
+                                            context = context,
+                                            config = config,
+                                            runtime = runtime,
+                                            accEnabled = accEnabled,
+                                            notifEnabled = notifEnabled,
+                                            topClearance = topClearance,
+                                            bottomClearance = bottomClearance,
+                                            onTogglePause = { nextPaused ->
+                                                app.configStore.setPaused(nextPaused)
+                                                app.auditStore.record(
+                                                    action = if (nextPaused) "emergency_stop" else "resume_control",
+                                                    summary = "toggled from connect tab",
+                                                    status = AuditStatus.INFO,
+                                                    code = 200,
+                                                )
+                                                GravBoxNodeService.pushStatusUpdate(context)
+                                            },
+                                            onUpdateDeviceName = { newName ->
+                                                app.configStore.update {
+                                                    it.copy(
+                                                        deviceName = newName.ifBlank {
+                                                            NodeConfig.defaultDeviceName()
+                                                        },
+                                                    )
+                                                }
+                                            },
+                                        )
+
+                                        PeripheralSubTab.PERMS -> PermissionsTab(
+                                            context = context,
+                                            config = config,
+                                            topClearance = topClearance,
+                                            bottomClearance = bottomClearance,
+                                            onTogglePermission = { key, enabled ->
+                                                app.configStore.setPermission(key, enabled)
+                                                app.auditStore.record(
+                                                    action = "permission_change",
+                                                    summary = "$key=$enabled",
+                                                    status = AuditStatus.INFO,
+                                                    code = 200,
+                                                )
+                                                GravBoxNodeService.pushStatusUpdate(context)
+                                            },
+                                        )
+
+                                        PeripheralSubTab.AUDIT -> AuditTab(
+                                            entries = auditEntries,
+                                            topClearance = topClearance,
+                                            bottomClearance = bottomClearance,
+                                            onClear = { app.auditStore.clear() },
+                                        )
+                                    }
+                                }
+                            }
+
+                            AppMode.PHONE_SERVER -> {
+                                PhoneServerScreen(
+                                    context = context,
+                                    activeSubTab = activeServerTab,
+                                    initialNodeState = localNodeState,
+                                    topClearance = topClearance,
+                                    bottomClearance = bottomClearance,
+                                    onNodeStateChanged = { latest -> localNodeState = latest },
+                                    onAudit = { action, summary, status, code, detail ->
+                                        app.auditStore.record(
+                                            action = action,
+                                            summary = summary,
+                                            status = status,
+                                            code = code,
+                                            detail = detail,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Layer 2 Top: Floating Header + Real-Refraction Liquid Glass Mode Switcher
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            0f to GravBoxColors.CanvasTop.copy(alpha = 0.76f),
+                            0.65f to GravBoxColors.CanvasTop.copy(alpha = 0.30f),
+                            1f to Color.Transparent,
+                        ),
+                    )
+                    .statusBarsPadding()
+                    .padding(bottom = 8.dp),
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -322,7 +470,6 @@ private fun GravBoxMainScreen() {
                     }
                 }
 
-                // Top 2-mode Liquid Glass segmented switcher
                 GlassTabs(
                     items = listOf(tr.bigTabPeripheral, tr.bigTabPhoneServer),
                     icons = listOf(Icons.Rounded.PhoneAndroid, Icons.Rounded.Dns),
@@ -331,112 +478,9 @@ private fun GravBoxMainScreen() {
                     onSelect = { selectedModeIndex = it },
                     modifier = Modifier.padding(horizontal = ScreenHPad),
                 )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                // Smoothly transitioning content area
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .imePadding(),
-                ) {
-                    AnimatedContent(
-                        targetState = selectedMode,
-                        transitionSpec = {
-                            glassContentTransform(forward = targetState.ordinal >= initialState.ordinal)
-                        },
-                        label = "appModeSwitch",
-                    ) { mode ->
-                        when (mode) {
-                            AppMode.PERIPHERAL -> {
-                                AnimatedContent(
-                                    targetState = activePeripheralTab,
-                                    transitionSpec = {
-                                        glassContentTransform(
-                                            forward = targetState.ordinal >= initialState.ordinal,
-                                        )
-                                    },
-                                    label = "peripheralSubTabSwitch",
-                                ) { tab ->
-                                    when (tab) {
-                                        PeripheralSubTab.CONNECT -> PeripheralConnectTab(
-                                            context = context,
-                                            config = config,
-                                            runtime = runtime,
-                                            accEnabled = accEnabled,
-                                            notifEnabled = notifEnabled,
-                                            bottomClearance = bottomClearance,
-                                            onTogglePause = { nextPaused ->
-                                                app.configStore.setPaused(nextPaused)
-                                                app.auditStore.record(
-                                                    action = if (nextPaused) "emergency_stop" else "resume_control",
-                                                    summary = "toggled from connect tab",
-                                                    status = AuditStatus.INFO,
-                                                    code = 200,
-                                                )
-                                                GravBoxNodeService.pushStatusUpdate(context)
-                                            },
-                                            onUpdateDeviceName = { newName ->
-                                                app.configStore.update {
-                                                    it.copy(
-                                                        deviceName = newName.ifBlank {
-                                                            NodeConfig.defaultDeviceName()
-                                                        },
-                                                    )
-                                                }
-                                            },
-                                        )
-
-                                        PeripheralSubTab.PERMS -> PermissionsTab(
-                                            context = context,
-                                            config = config,
-                                            bottomClearance = bottomClearance,
-                                            onTogglePermission = { key, enabled ->
-                                                app.configStore.setPermission(key, enabled)
-                                                app.auditStore.record(
-                                                    action = "permission_change",
-                                                    summary = "$key=$enabled",
-                                                    status = AuditStatus.INFO,
-                                                    code = 200,
-                                                )
-                                                GravBoxNodeService.pushStatusUpdate(context)
-                                            },
-                                        )
-
-                                        PeripheralSubTab.AUDIT -> AuditTab(
-                                            entries = auditEntries,
-                                            bottomClearance = bottomClearance,
-                                            onClear = { app.auditStore.clear() },
-                                        )
-                                    }
-                                }
-                            }
-
-                            AppMode.PHONE_SERVER -> {
-                                PhoneServerScreen(
-                                    context = context,
-                                    activeSubTab = activeServerTab,
-                                    initialNodeState = localNodeState,
-                                    bottomClearance = bottomClearance,
-                                    onNodeStateChanged = { latest -> localNodeState = latest },
-                                    onAudit = { action, summary, status, code, detail ->
-                                        app.auditStore.record(
-                                            action = action,
-                                            summary = summary,
-                                            status = status,
-                                            code = code,
-                                            detail = detail,
-                                        )
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
             }
 
-            // Floating translucent Liquid Glass bottom dock
+            // Layer 2 Bottom: Free-floating crystal Liquid Glass dock (NO opaque scrim blocking refraction!)
             AnimatedVisibility(
                 visible = !imeVisible,
                 enter = slideInVertically(initialOffsetY = { it }) + fadeIn(tween(180)),
@@ -445,17 +489,8 @@ private fun GravBoxMainScreen() {
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    Color.Transparent,
-                                    GravBoxColors.CanvasBottom.copy(alpha = 0.92f),
-                                ),
-                            ),
-                        )
                         .navigationBarsPadding()
-                        .padding(top = 14.dp, bottom = 12.dp),
+                        .padding(bottom = 14.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     val dockItems = if (selectedMode == AppMode.PERIPHERAL) {
@@ -492,11 +527,22 @@ private fun LanguageGlassPill(
     modifier: Modifier = Modifier,
 ) {
     val interaction = remember { MutableInteractionSource() }
+    val backdrop = LocalContentBackdrop.current ?: LocalBgBackdrop.current
     Row(
         modifier = modifier
             .height(GlassSize.Sm.height)
             .liquidPress(interaction)
-            .liquidGlass(CapsuleShape, tint = null, elevation = 3.dp, clearAlpha = 0.92f)
+            .liquidGlass(
+                shape = CapsuleShape,
+                tint = null,
+                elevation = 6.dp,
+                clearAlpha = 0.26f,
+                blurRadius = 6.dp,
+                refractionHeight = 12.dp,
+                refractionAmount = 18.dp,
+                chromaticAberration = 1.0f,
+                backdrop = backdrop,
+            )
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -511,7 +557,7 @@ private fun LanguageGlassPill(
             text = "中",
             fontSize = 12.sp,
             fontWeight = if (zh) FontWeight.Bold else FontWeight.Medium,
-            color = if (zh) GravBoxColors.Primary else GravBoxColors.TextTertiary,
+            color = if (zh) GravBoxColors.TextPrimary else GravBoxColors.TextTertiary,
         )
         Text(
             text = "/",
@@ -522,7 +568,7 @@ private fun LanguageGlassPill(
             text = "EN",
             fontSize = 12.sp,
             fontWeight = if (!zh) FontWeight.Bold else FontWeight.Medium,
-            color = if (!zh) GravBoxColors.Primary else GravBoxColors.TextTertiary,
+            color = if (!zh) GravBoxColors.TextPrimary else GravBoxColors.TextTertiary,
         )
     }
 }
@@ -534,12 +580,18 @@ private fun PeripheralConnectTab(
     runtime: NodeRuntimeStatus,
     accEnabled: Boolean,
     notifEnabled: Boolean,
+    topClearance: Dp,
     bottomClearance: Dp,
     onTogglePause: (Boolean) -> Unit,
     onUpdateDeviceName: (String) -> Unit,
 ) {
     val tr = LocalTr.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scrollState = rememberScrollState()
+    val scrollHub = LocalScrollHub.current
+    LaunchedEffect(scrollState) {
+        snapshotFlow { scrollState.value }.collect { scrollHub?.notifyScrolled(it) }
+    }
 
     var serverUrlInput by rememberSaveable(config.serverWsUrl) {
         mutableStateOf(config.serverWsUrl.ifBlank { "wss://" })
@@ -575,11 +627,11 @@ private fun PeripheralConnectTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(
                 start = ScreenHPad,
                 end = ScreenHPad,
-                top = 4.dp,
+                top = topClearance,
                 bottom = bottomClearance,
             ),
         verticalArrangement = Arrangement.spacedBy(PanelGap),
@@ -988,11 +1040,17 @@ private fun SystemBridgeItem(
 private fun PermissionsTab(
     context: Context,
     config: NodeConfig,
+    topClearance: Dp,
     bottomClearance: Dp,
     onTogglePermission: (String, Boolean) -> Unit,
 ) {
     val tr = LocalTr.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scrollState = rememberScrollState()
+    val scrollHub = LocalScrollHub.current
+    LaunchedEffect(scrollState) {
+        snapshotFlow { scrollState.value }.collect { scrollHub?.notifyScrolled(it) }
+    }
 
     var smsRuntimeGranted by remember {
         mutableStateOf(
@@ -1041,11 +1099,11 @@ private fun PermissionsTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(
                 start = ScreenHPad,
                 end = ScreenHPad,
-                top = 4.dp,
+                top = topClearance,
                 bottom = bottomClearance,
             ),
         verticalArrangement = Arrangement.spacedBy(PanelGap),
@@ -1174,11 +1232,19 @@ private fun PermissionRow(
 @Composable
 private fun AuditTab(
     entries: List<AuditEntry>,
+    topClearance: Dp,
     bottomClearance: Dp,
     onClear: () -> Unit,
 ) {
     val tr = LocalTr.current
     val formatter = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+    val listState = rememberLazyListState()
+    val scrollHub = LocalScrollHub.current
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            listState.firstVisibleItemIndex * 240 + listState.firstVisibleItemScrollOffset
+        }.collect { scrollHub?.notifyScrolled(it) }
+    }
 
     Column(
         modifier = Modifier
@@ -1188,7 +1254,7 @@ private fun AuditTab(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 4.dp, bottom = 12.dp),
+                .padding(top = topClearance, bottom = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1242,6 +1308,7 @@ private fun AuditTab(
             }
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),

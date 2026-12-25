@@ -6,55 +6,66 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
 /**
- * Apple Liquid Glass (light) palette.
+ * Pure Crystal Liquid Glass (light gallery) palette.
  *
- * Rule of thumb (liquidglass.onemorethink.dev/docs/layout): glass lives on the controls,
- * panels stay plain crisp white on a soft gallery canvas.
+ * Achromatic obsidian ink + crystal-clear refractive glass + restrained semantic status dots
+ * (zero heavy blue chrome, matching liquidglass.onemorethink.dev).
  */
 object GravBoxColors {
-    // Canvas
-    val Canvas = Color(0xFFF7F7F8)
-    val CanvasTop = Color(0xFFFAFAFB)
-    val CanvasBottom = Color(0xFFF3F3F5)
+    // Luminous pearl-porcelain gallery canvas
+    val CanvasTop = Color(0xFFF6F7FB)
+    val Canvas = Color(0xFFF0F2F7)
+    val CanvasBottom = Color(0xFFE7EBF3)
 
-    // Plain panels
-    val Panel = Color(0xFFFFFFFF)
-    val PanelBorder = Color(0xFFE5E5E7)
-    val Hairline = Color(0xFFECECEF)
+    // Translucent crystal glass panel & control veils
+    val Panel = Color(0x88FFFFFF)           // ~53% milky crystal glass over GPU blur + refraction
+    val PanelBorder = Color(0x99FFFFFF)
+    val Hairline = Color(0x18141418)        // crisp 9% graphite hairline over glass
 
-    // Recessed surfaces
-    val Track = Color(0xFFEFEFF4)
-    val InputFill = Color(0xFFF5F5F7)
-    val SwitchOff = Color(0xFFE2E2E7)
+    // Crystal optical veils
+    val GlassCrystalVeil = Color(0x38FFFFFF)    // ~22% pure clear glass
+    val GlassDockVeil = Color(0x3DFFFFFF)       // ~24% floating dock glass
+    val GlassOrbVeil = Color(0x26FFFFFF)        // ~15% ultra-clear convex lens orb
+    val GlassSmokePrimary = Color(0xBE16161C)   // ~75% smoked obsidian crystal glass for primary CTA
 
-    // Apple system accents
-    val Primary = Color(0xFF007AFF)
-    val PrimaryPressed = Color(0xFF0062CC)
-    val PrimaryTint = Color(0x1F007AFF)
-    val Success = Color(0xFF34C759)
-    val SuccessTint = Color(0x1A34C759)
-    val Danger = Color(0xFFFF3B30)
-    val DangerTint = Color(0x18FF3B30)
-    val DangerSoft = Color(0xFFFFF2F1)
-    val Warning = Color(0xFFFF9500)
-    val WarningTint = Color(0x1FFF9500)
-    val Neutral = Color(0xFF8E8E93)
+    // Recessed frosted surfaces
+    val Track = Color(0x17141418)
+    val InputFill = Color(0x70FFFFFF)
+    val SwitchOff = Color(0x26141418)
 
-    // Text
-    val TextPrimary = Color(0xFF1D1D1F)
-    val TextSecondary = Color(0xFF6E6E73)
-    val TextTertiary = Color(0xFF8E8E93)
+    // Achromatic Obsidian primary + semantic accents ONLY
+    val Primary = Color(0xFF141418)
+    val PrimaryPressed = Color(0xFF09090B)
+    val PrimaryTint = Color(0x14141418)
 
-    // Glass optics
+    val Success = Color(0xFF16A34A)
+    val SuccessGlass = Color(0xB815803D)
+    val SuccessTint = Color(0x1C16A34A)
+
+    val Danger = Color(0xFFDC2626)
+    val DangerGlass = Color(0xBDDC2626)
+    val DangerTint = Color(0x1ADC2626)
+    val DangerSoft = Color(0x88FFF0F0)
+
+    val Warning = Color(0xFFD97706)
+    val WarningTint = Color(0x1FD97706)
+    val Neutral = Color(0xFF71717A)
+
+    // Crisp obsidian gallery typography
+    val TextPrimary = Color(0xFF111114)
+    val TextSecondary = Color(0xFF52525B)
+    val TextTertiary = Color(0xFF8A8A94)
+
+    // Glass rim optics & soft floating shadows
     val RimLight = Color(0xFFFFFFFF)
-    val RimShade = Color(0xFFD1D1D6)
-    val GlassAmbient = Color(0x16000000)
-    val GlassSpot = Color(0x1A000000)
+    val RimShade = Color(0x40141418)
+    val GlassAmbient = Color(0x1A0F172A)
+    val GlassSpot = Color(0x220F172A)
 
-    // Apple dark terminal
-    val Terminal = Color(0xFF1C1C1E)
-    val TerminalText = Color(0xFFE5E5EA)
-    val TerminalDim = Color(0xFF8E8E93)
+    // Dark smoked glass terminal
+    val Terminal = Color(0xE816161B)
+    val TerminalText = Color(0xFFE4E4E7)
+    val TerminalDim = Color(0xFF94A3B8)
 
     // Material aliases
     val Background = Canvas
