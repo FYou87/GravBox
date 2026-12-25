@@ -79,8 +79,9 @@ class ScrollInvalidationHub {
         private set
 
     fun notifyScrolled(scrollPx: Int) {
-        if (tick != scrollPx) {
-            tick = scrollPx
+        val bucket = scrollPx / 3
+        if (tick != bucket) {
+            tick = bucket
         }
     }
 }

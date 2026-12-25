@@ -87,6 +87,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -375,6 +376,7 @@ private fun GravBoxMainScreen() {
                         .weight(1f)
                         .fillMaxWidth()
                         .imePadding()
+                        .clipToBounds()
                         .onGloballyPositioned { coords ->
                             if (coords.isAttached) viewportCoords = coords
                         }
