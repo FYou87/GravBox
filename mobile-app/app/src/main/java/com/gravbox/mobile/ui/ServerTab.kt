@@ -1014,41 +1014,98 @@ internal class PhoneServerController(
         }
     }
 
-    private fun togglePlugin(plugin: LocalPluginInfo, enabled: Boolean) {
+    private val togglingPluginIds = mutableSetOf<String>()
+    private var pluginsSummarySubtitleView: TextView? = null
+    private var pluginsRestartBannerView: View? = null
+
+    private fun updatePluginsHeaderInPlace() {
         val tr = getTr()
+        val plugins = pluginsState.plugins
+        pluginsSummarySubtitleView?.text = tr.pluginsSummary(plugins.count { it.enabled }, plugins.size)
+        pluginsRestartBannerView?.visibility =
+            if (pluginsState.botRunning && pluginsState.needsRestart) View.VISIBLE else View.GONE
+    }
+
+    private fun togglePlugin(
+        pluginId: String,
+        fallbackName: String,
+        enabled: Boolean,
+        switchView: GlassSwitch,
+        onVisualSync: (LocalPluginInfo) -> Unit,
+    ) {
+        val tr = getTr()
+        if (!togglingPluginIds.add(pluginId)) {
+            val cur = pluginsState.plugins.firstOrNull { it.id == pluginId }?.enabled ?: !enabled
+            switchView.setCheckedSilent(cur, animate = true)
+            return
+        }
+        val prevState = pluginsState
+        val prevPlugin = prevState.plugins.firstOrNull { it.id == pluginId }
+        val optimisticPlugin = (prevPlugin ?: LocalPluginInfo(id = pluginId, name = fallbackName)).copy(
+            enabled = enabled,
+            installed = (prevPlugin?.installed == true) || enabled,
+        )
+        // Optimistic in-place update: never destroy the page mid-spring-animation!
+        pluginsState = prevState.copy(
+            plugins = prevState.plugins.map { if (it.id == pluginId) optimisticPlugin else it },
+            needsRestart = prevState.needsRestart || prevState.botRunning,
+        )
+        onVisualSync(optimisticPlugin)
+        updatePluginsHeaderInPlace()
+
         scope.launch {
-            isActionBusy = true
-            onStateChanged()
-            val res = LocalServerClient.togglePlugin(
-                pluginId = plugin.id,
-                enabled = enabled,
-                botId = selectedBotId,
-            )
-            if (res.ok) {
-                pluginsState = res
-                pluginsFeedbackMessage = null
-                GlassToaster.of(activity).show(
-                    tr.pluginFriendlyName(plugin.id, plugin.name),
-                    if (enabled) tr.badgePluginEnabled else tr.badgePluginDisabled,
-                    icon = GlassIconType.CHECK,
+            try {
+                val res = LocalServerClient.togglePlugin(
+                    pluginId = pluginId,
+                    enabled = enabled,
+                    botId = selectedBotId,
                 )
-                onAudit("plugin_toggle", "$selectedBotId:${plugin.id}=$enabled", AuditStatus.ALLOWED, 200, "")
-                nodeState = LocalServerClient.fetchState(refreshEnv = false)
-            } else {
-                pluginsFeedbackMessage = tr.actionErrorHint(res.error)
-                pluginsFeedbackIsError = true
-                onAudit("plugin_toggle", "failed:${plugin.id}", AuditStatus.FAILED, 400, res.error)
+                if (res.ok) {
+                    pluginsState = res
+                    pluginsFeedbackMessage = null
+                    val updated = res.plugins.firstOrNull { it.id == pluginId } ?: optimisticPlugin
+                    if (switchView.checked != updated.enabled) {
+                        switchView.setCheckedSilent(updated.enabled, animate = true)
+                    }
+                    onVisualSync(updated)
+                    updatePluginsHeaderInPlace()
+                    GlassToaster.of(activity).show(
+                        tr.pluginFriendlyName(pluginId, updated.name.ifBlank { fallbackName }),
+                        if (updated.enabled) tr.badgePluginEnabled else tr.badgePluginDisabled,
+                        icon = GlassIconType.CHECK,
+                    )
+                    onAudit("plugin_toggle", "$selectedBotId:$pluginId=${updated.enabled}", AuditStatus.ALLOWED, 200, "")
+                    nodeState = LocalServerClient.fetchState(refreshEnv = false)
+                } else {
+                    pluginsState = prevState
+                    val reverted = prevPlugin ?: optimisticPlugin.copy(enabled = !enabled)
+                    switchView.setCheckedSilent(reverted.enabled, animate = true)
+                    onVisualSync(reverted)
+                    updatePluginsHeaderInPlace()
+                    pluginsFeedbackMessage = tr.actionErrorHint(res.error)
+                    pluginsFeedbackIsError = true
+                    GlassToaster.of(activity).show(
+                        tr.pluginFriendlyName(pluginId, fallbackName),
+                        tr.actionErrorHint(res.error),
+                        icon = GlassIconType.INFO,
+                    )
+                    onAudit("plugin_toggle", "failed:$pluginId", AuditStatus.FAILED, 400, res.error)
+                }
+            } finally {
+                togglingPluginIds.remove(pluginId)
             }
-            isActionBusy = false
-            onStateChanged()
         }
     }
 
-    private fun setAgentDiscovery(enabled: Boolean) {
+    private fun setAgentDiscovery(enabled: Boolean, switchView: GlassSwitch) {
         val tr = getTr()
+        val prevState = pluginsState
+        pluginsState = prevState.copy(
+            agentDiscovery = enabled,
+            needsRestart = prevState.needsRestart || prevState.botRunning,
+        )
+        updatePluginsHeaderInPlace()
         scope.launch {
-            isActionBusy = true
-            onStateChanged()
             val res = LocalServerClient.updatePluginSettings(
                 botId = selectedBotId,
                 agentDiscovery = enabled,
@@ -1056,17 +1113,27 @@ internal class PhoneServerController(
             if (res.ok) {
                 pluginsState = res
                 pluginsFeedbackMessage = null
+                if (switchView.checked != res.agentDiscovery) {
+                    switchView.setCheckedSilent(res.agentDiscovery, animate = true)
+                }
+                updatePluginsHeaderInPlace()
                 GlassToaster.of(activity).show(
                     tr.pluginsAgentDiscoveryTitle,
-                    if (enabled) tr.badgePluginEnabled else tr.badgePluginDisabled,
+                    if (res.agentDiscovery) tr.badgePluginEnabled else tr.badgePluginDisabled,
                     icon = GlassIconType.SPARKLE,
                 )
             } else {
+                pluginsState = prevState
+                switchView.setCheckedSilent(prevState.agentDiscovery, animate = true)
+                updatePluginsHeaderInPlace()
                 pluginsFeedbackMessage = tr.actionErrorHint(res.error)
                 pluginsFeedbackIsError = true
+                GlassToaster.of(activity).show(
+                    tr.pluginsAgentDiscoveryTitle,
+                    tr.actionErrorHint(res.error),
+                    icon = GlassIconType.INFO,
+                )
             }
-            isActionBusy = false
-            onStateChanged()
         }
     }
 
@@ -2887,23 +2954,27 @@ internal class PhoneServerController(
 
         val plugins = pluginsState.plugins
         val enabledCount = plugins.count { it.enabled }
+        pluginsSummarySubtitleView = null
+        pluginsRestartBannerView = null
 
         val headerCard = GravBoxViewKit.buildGlassCard(context = ctx) {
-            addView(
-                GravBoxViewKit.buildCardHeader(
+            val headerRow = GravBoxViewKit.buildCardHeader(
+                context = ctx,
+                title = tr.pluginsTitle,
+                subtitle = tr.pluginsSummary(enabledCount, plugins.size),
+                trailing = GravBoxViewKit.buildClearButton(
                     context = ctx,
-                    title = tr.pluginsTitle,
-                    subtitle = tr.pluginsSummary(enabledCount, plugins.size),
-                    trailing = GravBoxViewKit.buildClearButton(
-                        context = ctx,
-                        label = if (isPluginsRefreshing) tr.checkingStatus else tr.refreshStatus,
-                        size = GlassButtonSize.XS,
-                        icon = GlassIconType.REFRESH,
-                        enabled = !isPluginsRefreshing && !isActionBusy,
-                        onClick = { refreshPlugins() },
-                    ),
+                    label = if (isPluginsRefreshing) tr.checkingStatus else tr.refreshStatus,
+                    size = GlassButtonSize.XS,
+                    icon = GlassIconType.REFRESH,
+                    enabled = !isPluginsRefreshing && !isActionBusy,
+                    onClick = { refreshPlugins() },
                 ),
             )
+            // Locate subtitle TextView inside headerRow's left LinearLayout so togglePlugin updates count in-place
+            val leftCol = headerRow.getChildAt(0) as? LinearLayout
+            pluginsSummarySubtitleView = leftCol?.getChildAt(1) as? TextView
+            addView(headerRow)
 
             if (bots.size > 1) {
                 addView(GravBoxViewKit.buildHairline(ctx, 10f, 8f))
@@ -2936,35 +3007,37 @@ internal class PhoneServerController(
                 addView(botPickRow)
             }
 
-            if (pluginsState.botRunning && pluginsState.needsRestart) {
-                addView(
-                    GravBoxViewKit.buildBanner(
-                        context = ctx,
-                        message = tr.pluginsRestartBanner,
-                        color = p.warning,
-                        actionButton = GravBoxViewKit.buildTintedButton(
-                            context = ctx,
-                            label = tr.restartBotAction,
-                            tintColor = p.warning,
-                            size = GlassButtonSize.XS,
-                            icon = GlassIconType.REFRESH,
-                            enabled = !isActionBusy,
-                            onClick = { restartBot(selectedBotId) },
-                        ),
-                    ),
-                    LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { topMargin = ctx.glassDpPx(10f) },
-                )
+            val restartBanner = GravBoxViewKit.buildBanner(
+                context = ctx,
+                message = tr.pluginsRestartBanner,
+                color = p.warning,
+                actionButton = GravBoxViewKit.buildTintedButton(
+                    context = ctx,
+                    label = tr.restartBotAction,
+                    tintColor = p.warning,
+                    size = GlassButtonSize.XS,
+                    icon = GlassIconType.REFRESH,
+                    enabled = !isActionBusy,
+                    onClick = { restartBot(selectedBotId) },
+                ),
+            ).apply {
+                visibility = if (pluginsState.botRunning && pluginsState.needsRestart) View.VISIBLE else View.GONE
             }
+            pluginsRestartBannerView = restartBanner
+            addView(
+                restartBanner,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = ctx.glassDpPx(10f) },
+            )
 
             addView(GravBoxViewKit.buildHairline(ctx, 10f, 8f))
             val discSwitch = GlassSwitch(ctx).apply {
                 setCheckedImmediate(pluginsState.agentDiscovery)
                 onCheckedChanged = { checked ->
                     if (pluginsState.agentDiscovery != checked) {
-                        setAgentDiscovery(checked)
+                        setAgentDiscovery(checked, this)
                     }
                 }
             }
@@ -3041,6 +3114,51 @@ internal class PhoneServerController(
         tr: Tr,
         p: GlassPalette,
     ): LinearLayout {
+        var currentPlugin = plugin
+        val statusPillSlot = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        fun renderStatusPill(info: LocalPluginInfo) {
+            statusPillSlot.removeAllViews()
+            val (stTxt, stCol) = when {
+                info.enabled -> tr.badgePluginEnabled to p.success
+                !info.installed && info.hasTemplate -> tr.badgePluginTemplate to p.textMuted
+                else -> tr.badgePluginDisabled to p.textMuted
+            }
+            statusPillSlot.addView(
+                GravBoxViewKit.buildStatusPill(ctx, stTxt, stCol, withDot = info.enabled),
+            )
+        }
+        renderStatusPill(plugin)
+
+        val footRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, ctx.glassDpPx(6f), 0, 0)
+            visibility = if (plugin.installed || plugin.configJson != "{}") View.VISIBLE else View.GONE
+            addView(
+                TextView(ctx).apply {
+                    text = "v${plugin.version}"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(p.textMuted)
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            addView(
+                GravBoxViewKit.buildClearButton(
+                    context = ctx,
+                    label = tr.pluginConfigAction,
+                    size = GlassButtonSize.XS,
+                    icon = GlassIconType.SLIDERS,
+                    enabled = !isActionBusy,
+                    onClick = { showPluginConfigDialog(currentPlugin) },
+                ),
+            )
+        }
+
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
 
@@ -3070,13 +3188,8 @@ internal class PhoneServerController(
                                 withDot = false,
                             ),
                         )
-                        val (stTxt, stCol) = when {
-                            plugin.enabled -> tr.badgePluginEnabled to p.success
-                            !plugin.installed && plugin.hasTemplate -> tr.badgePluginTemplate to p.textMuted
-                            else -> tr.badgePluginDisabled to p.textMuted
-                        }
                         addView(
-                            GravBoxViewKit.buildStatusPill(ctx, stTxt, stCol, withDot = plugin.enabled),
+                            statusPillSlot,
                             LinearLayout.LayoutParams(
                                 ViewGroup.LayoutParams.WRAP_CONTENT,
                                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -3090,8 +3203,13 @@ internal class PhoneServerController(
                 val toggle = GlassSwitch(ctx).apply {
                     setCheckedImmediate(plugin.enabled)
                     onCheckedChanged = { checked ->
-                        if (plugin.enabled != checked) {
-                            togglePlugin(plugin, checked)
+                        if (currentPlugin.enabled != checked) {
+                            togglePlugin(plugin.id, plugin.name, checked, this) { updated ->
+                                currentPlugin = updated
+                                renderStatusPill(updated)
+                                footRow.visibility =
+                                    if (updated.installed || updated.configJson != "{}") View.VISIBLE else View.GONE
+                            }
                         }
                     }
                 }
@@ -3129,33 +3247,7 @@ internal class PhoneServerController(
                 )
             }
 
-            if (plugin.installed || plugin.configJson != "{}") {
-                val footRow = LinearLayout(ctx).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, ctx.glassDpPx(6f), 0, 0)
-                    addView(
-                        TextView(ctx).apply {
-                            text = "v${plugin.version}"
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                            typeface = Typeface.MONOSPACE
-                            setTextColor(p.textMuted)
-                        },
-                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-                    )
-                    addView(
-                        GravBoxViewKit.buildClearButton(
-                            context = ctx,
-                            label = tr.pluginConfigAction,
-                            size = GlassButtonSize.XS,
-                            icon = GlassIconType.SLIDERS,
-                            enabled = !isActionBusy,
-                            onClick = { showPluginConfigDialog(plugin) },
-                        ),
-                    )
-                }
-                addView(footRow)
-            }
+            addView(footRow)
         }
     }
 

@@ -12,6 +12,7 @@ import android.graphics.Shader
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import dev.liquidglass.core.GlassConfig
 import dev.liquidglass.core.GlassDrawParams
 import dev.liquidglass.core.GlassOptics
@@ -38,6 +39,8 @@ class GlassSwitch @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
 
+    private var suppressCallback = false
+
     var checked: Boolean = false
         set(value) {
             if (field != value) {
@@ -49,7 +52,9 @@ class GlassSwitch @JvmOverloads constructor(
                 } else {
                     scheduleTick()
                 }
-                onCheckedChanged?.invoke(value)
+                if (!suppressCallback) {
+                    onCheckedChanged?.invoke(value)
+                }
             }
         }
 
@@ -87,6 +92,7 @@ class GlassSwitch @JvmOverloads constructor(
     private var startPos = 0f
     private var dragPos = 0f
     private var downX = 0f
+    private var downY = 0f
     private val touchTrail = ArrayDeque<Pair<Float, Long>>(12)
     private var animating = false
     private var lastFrameNs = 0L
@@ -126,10 +132,32 @@ class GlassSwitch @JvmOverloads constructor(
     }
 
     fun setCheckedImmediate(value: Boolean) {
-        checked = value
-        posSpring.snap(if (value) 1f else 0f)
-        lensSpring.snap(0f)
-        invalidate()
+        suppressCallback = true
+        try {
+            checked = value
+            posSpring.snap(if (value) 1f else 0f)
+            lensSpring.snap(0f)
+            invalidate()
+        } finally {
+            suppressCallback = false
+        }
+    }
+
+    fun setCheckedSilent(value: Boolean, animate: Boolean = true) {
+        suppressCallback = true
+        try {
+            if (animate && isAttachedToWindow && !GlassConfig.isReducedMotion()) {
+                checked = value
+                scheduleTick()
+            } else {
+                checked = value
+                posSpring.snap(if (value) 1f else 0f)
+                lensSpring.snap(0f)
+                invalidate()
+            }
+        } finally {
+            suppressCallback = false
+        }
     }
 
     private fun scheduleTick() {
@@ -170,11 +198,13 @@ class GlassSwitch @JvmOverloads constructor(
         val knobW = dp(40f)
         val knobPad = dp(2.4f)
         val travel = (trackW - knobW - knobPad * 2f).coerceAtLeast(1f)
+        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceAtLeast(dp(8f))
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 pressed = true
                 dragging = false
                 downX = event.x
+                downY = event.y
                 startPos = if (checked) 1f else 0f
                 dragPos = posSpring.x.coerceIn(0f, 1f)
                 touchTrail.clear()
@@ -189,7 +219,16 @@ class GlassSwitch @JvmOverloads constructor(
                     touchTrail.removeFirst()
                 }
                 val dx = event.x - downX
-                if (!dragging && abs(dx) > dp(3f)) {
+                val dy = event.y - downY
+                if (!dragging && abs(dy) > touchSlop && abs(dy) > abs(dx) * 1.2f) {
+                    // User is scrolling vertically; release touch cleanly without accidental toggle
+                    pressed = false
+                    dragging = false
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    scheduleTick()
+                    return false
+                }
+                if (!dragging && abs(dx) > touchSlop) {
                     dragging = true
                 }
                 if (dragging) {
