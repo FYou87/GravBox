@@ -94,6 +94,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var backdropCanvas: GravBoxBackdropView
     private lateinit var pageScroll: ScrollView
     private lateinit var pageContainer: LinearLayout
+    private lateinit var headerTopSlot: FrameLayout
+    private lateinit var modeTabs: GlassTabs
+    private lateinit var contentContainer: LinearLayout
     private lateinit var topScrim: View
     private lateinit var bottomScrim: View
     private lateinit var tabBar: GlassTabBar
@@ -282,6 +285,56 @@ class MainActivity : AppCompatActivity() {
             clipChildren = false
             clipToPadding = false
         }
+        headerTopSlot = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        modeTabs = GlassTabs(this).apply {
+            options = listOf(tr.bigTabPeripheral, tr.bigTabPhoneServer)
+            selectedIndex = currentMode.ordinal
+            onSelectionChanged = { idx, _ ->
+                val nextMode = AppMode.entries.getOrElse(idx) { AppMode.PERIPHERAL }
+                if (currentMode != nextMode) {
+                    currentMode = nextMode
+                    syncBottomTabBar()
+                    updateTopStatusPill()
+                    if (nextMode == AppMode.PHONE_SERVER) {
+                        serverController.refreshAll(forceEnv = false, forceReloadConfig = false)
+                    }
+                    renderPage(force = true, rebuildHeader = false)
+                    pageScroll.smoothScrollTo(0, 0)
+                }
+            }
+        }
+        contentContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
+        pageContainer.addView(
+            headerTopSlot,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        pageContainer.addView(
+            modeTabs,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = glassDpPx(4f)
+                bottomMargin = glassDpPx(6f)
+            },
+        )
+        pageContainer.addView(
+            contentContainer,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
         pageScroll.addView(
             pageContainer,
             ViewGroup.LayoutParams(
@@ -530,7 +583,7 @@ class MainActivity : AppCompatActivity() {
                 val target = PeripheralSubTab.entries.getOrElse(idx) { PeripheralSubTab.CONNECT }
                 if (peripheralSubTab != target) {
                     peripheralSubTab = target
-                    renderPage(force = true)
+                    renderPage(force = true, rebuildHeader = false)
                     pageScroll.smoothScrollTo(0, 0)
                 }
             }
@@ -547,7 +600,7 @@ class MainActivity : AppCompatActivity() {
                     if (target == PhoneServerSubTab.LOGS) {
                         serverController.refreshLogs()
                     }
-                    renderPage(force = true)
+                    renderPage(force = true, rebuildHeader = false)
                     pageScroll.smoothScrollTo(0, 0)
                 }
             }
@@ -588,29 +641,44 @@ class MainActivity : AppCompatActivity() {
         holder.addView(GravBoxViewKit.buildStatusPill(this, label, color, withDot = true))
     }
 
-    private fun renderPage(force: Boolean) {
+    private fun renderPage(force: Boolean, rebuildHeader: Boolean = true) {
         // Avoid tearing down an EditText while the user is actively typing unless forced (tab/theme/language switch)
         if (!force && currentFocus is EditText) {
             updateTopStatusPill()
             return
         }
         val prevScrollY = pageScroll.scrollY
-        pageContainer.removeAllViews()
         backdropLayout.markBackdropDirty()
         applySystemBars()
         updateScrims()
         backdropCanvas.invalidate()
 
-        pageContainer.addView(buildHeader())
+        val nextModeLabels = listOf(tr.bigTabPeripheral, tr.bigTabPhoneServer)
+        if (modeTabs.options != nextModeLabels) {
+            val savedListener = modeTabs.onSelectionChanged
+            modeTabs.onSelectionChanged = null
+            modeTabs.options = nextModeLabels
+            modeTabs.selectedIndex = currentMode.ordinal
+            modeTabs.onSelectionChanged = savedListener
+        }
+
+        if (rebuildHeader || headerTopSlot.childCount == 0) {
+            headerTopSlot.removeAllViews()
+            headerTopSlot.addView(buildHeaderTop())
+        } else {
+            updateTopStatusPill()
+        }
+
+        contentContainer.removeAllViews()
         when (currentMode) {
             AppMode.PERIPHERAL -> when (peripheralSubTab) {
-                PeripheralSubTab.CONNECT -> buildPeripheralConnectPage(pageContainer)
-                PeripheralSubTab.PERMS -> buildPermissionsPage(pageContainer)
-                PeripheralSubTab.AUDIT -> buildAuditPage(pageContainer)
+                PeripheralSubTab.CONNECT -> buildPeripheralConnectPage(contentContainer)
+                PeripheralSubTab.PERMS -> buildPermissionsPage(contentContainer)
+                PeripheralSubTab.AUDIT -> buildAuditPage(contentContainer)
             }
 
             AppMode.PHONE_SERVER -> {
-                serverController.renderSubTab(pageContainer, serverSubTab)
+                serverController.renderSubTab(contentContainer, serverSubTab)
             }
         }
 
@@ -631,14 +699,14 @@ class MainActivity : AppCompatActivity() {
             marginEnd = glassDpPx(gapDp)
         }
 
-    private fun buildHeader(): View {
+    private fun buildHeaderTop(): View {
         val p = GlassConfig.palette
         val t = tr
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(glassDpPx(2f), 0, glassDpPx(2f), glassDpPx(6f))
+            setPadding(glassDpPx(2f), 0, glassDpPx(2f), 0)
 
             // Row 1: Title + Status Pill + Bilingual Switch
             val topRow = LinearLayout(this@MainActivity).apply {
@@ -793,31 +861,6 @@ class MainActivity : AppCompatActivity() {
 
             controlsScroll.addView(controls)
             addView(controlsScroll)
-
-            // Row 3: Top 2-Mode GlassTabs (03 Travel magnifying lens switcher)
-            val modeTabs = GlassTabs(this@MainActivity).apply {
-                options = listOf(t.bigTabPeripheral, t.bigTabPhoneServer)
-                selectedIndex = currentMode.ordinal
-                onSelectionChanged = { idx, _ ->
-                    val nextMode = AppMode.entries.getOrElse(idx) { AppMode.PERIPHERAL }
-                    if (currentMode != nextMode) {
-                        currentMode = nextMode
-                        syncBottomTabBar()
-                        if (nextMode == AppMode.PHONE_SERVER) {
-                            serverController.refreshAll(forceEnv = false, forceReloadConfig = false)
-                        }
-                        renderPage(force = true)
-                        pageScroll.smoothScrollTo(0, 0)
-                    }
-                }
-            }
-            addView(
-                modeTabs,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = glassDpPx(4f) },
-            )
         }
     }
 

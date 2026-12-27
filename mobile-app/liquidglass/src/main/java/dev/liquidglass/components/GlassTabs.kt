@@ -88,9 +88,10 @@ class GlassTabs @JvmOverloads constructor(
     private val darkLiquidPillColor = 0xFF3E4047.toInt()
     private val darkBackFallback = 0xFF22242A.toInt()
     private val lightBackFallback = 0xFFF3F4F7.toInt()
-    private var sceneBmp: Bitmap? = null
-    private var sceneCanvas: Canvas? = null
-    private var sceneShader: BitmapShader? = null
+    private val sceneBmps = arrayOfNulls<Bitmap>(2)
+    private val sceneCanvases = arrayOfNulls<Canvas>(2)
+    private val sceneShaders = arrayOfNulls<BitmapShader>(2)
+    private var sceneSlot = 0
 
     private val posSpring = SpringState(0f, 0f)
     private val liftSpring = SpringState(0f, 0f) // 0 = resting pill, 1 = lifted clear refractive lens
@@ -131,9 +132,10 @@ class GlassTabs @JvmOverloads constructor(
         GlassConfig.removeThemeListener(themeListener)
         removeCallbacks(holdRunnable)
         removeCallbacks(tick)
-        sceneBmp = null
-        sceneCanvas = null
-        sceneShader = null
+        sceneBmps.fill(null)
+        sceneCanvases.fill(null)
+        sceneShaders.fill(null)
+        sceneSlot = 0
         animating = false
         lastFrameNs = 0L
         super.onDetachedFromWindow()
@@ -391,14 +393,17 @@ class GlassTabs @JvmOverloads constructor(
             return
         }
 
-        if (sceneBmp == null || sceneBmp?.width != width || sceneBmp?.height != height) {
-            val b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            sceneBmp = b
-            sceneCanvas = Canvas(b)
-            sceneShader = BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        sceneSlot = sceneSlot xor 1
+        var curBmp = sceneBmps[sceneSlot]
+        if (curBmp == null || curBmp.width != width || curBmp.height != height) {
+            curBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            sceneBmps[sceneSlot] = curBmp
+            sceneCanvases[sceneSlot] = Canvas(curBmp)
+            sceneShaders[sceneSlot] = BitmapShader(curBmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
         }
-        val sc = sceneCanvas ?: return
-        sceneBmp?.eraseColor(Color.TRANSPARENT)
+        val sc = sceneCanvases[sceneSlot] ?: return
+        val curShader = sceneShaders[sceneSlot]
+        curBmp.eraseColor(Color.TRANSPARENT)
 
         drawTabsScene(
             target = sc,
@@ -420,7 +425,7 @@ class GlassTabs @JvmOverloads constructor(
         )
 
         // Draw track + resting pill + labels to screen
-        sceneBmp?.let { canvas.drawBitmap(it, 0f, 0f, null) }
+        canvas.drawBitmap(curBmp, 0f, 0f, null)
 
         // 4. When lifted/traveling, render the overhanging magnifying refractive lens (no unrefracted overlay text!)
         val optics = GlassOptics.LENS_CAPSULE.copy(
@@ -455,7 +460,7 @@ class GlassTabs @JvmOverloads constructor(
                 shadowOpacity = (if (p.isDark) 0.16f else 0.08f) * pc,
                 backFallbackColor = if (p.isDark) darkBackFallback else lightBackFallback
             ),
-            sceneShader
+            curShader
         )
     }
 }
