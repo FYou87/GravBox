@@ -1018,9 +1018,15 @@ half4 main(float2 px) {
     float w = max(uBandW, 0.08);
     float band = exp(-(delta * delta) / (w * w));
     float leading = exp(-pow(max(abs(delta - w * 0.45), 0.0001) / (w * 0.35), 2.0));
-    if (band < 0.002 && leading < 0.002) return half4(0.0);
+    float oldAlpha = smoothstep(-w * 0.28, w * 0.28, delta);
+    if (band < 0.002 && leading < 0.002) {
+        if (oldAlpha <= 0.001) return half4(0.0);
+        float3 oldCol = float3(uBack.eval(clamp(px, float2(0.5), maxCl)).rgb);
+        return half4(oldCol * oldAlpha, oldAlpha);
+    }
 
-    float dispAmt = band * 32.0 * sin(clamp(delta / w, -1.0, 1.0) * 1.5707);
+    float entry = smoothstep(0.0, 0.08, uProgress) * smoothstep(1.0, 0.90, uProgress);
+    float dispAmt = band * 32.0 * entry * sin(clamp(delta / w, -1.0, 1.0) * 1.5707);
     float2 split = bendDir * dispAmt * 0.32;
     float2 baseP = px + bendDir * dispAmt;
     float3 s0 = float3(uBack.eval(clamp(baseP - split, float2(0.5), maxCl)).rgb);
@@ -1035,10 +1041,11 @@ half4 main(float2 px) {
                  + s4 * float3(0.0, 0.0, 0.571);
 
     float3 tint = paletteBand(clamp(0.5 - delta / (w * 1.9), 0.0, 1.0));
-    float entry = mix(0.25, 1.0, clamp(4.0 * uProgress * (1.0 - uProgress), 0.0, 1.0));
     float3 lit = mix(scene, tint, clamp(band * 0.74 * entry, 0.0, 0.86)) + float3(1.0) * leading * 0.22 * entry;
-    float alpha = clamp((band * 0.94 + leading * 0.28) * entry, 0.0, 1.0);
-    return half4(lit * alpha, alpha);
+    float waveAlpha = clamp((band * 0.94 + leading * 0.28) * entry, 0.0, 1.0);
+    float outA = waveAlpha + oldAlpha * (1.0 - waveAlpha);
+    float3 outRgb = lit * waveAlpha + scene * oldAlpha * (1.0 - waveAlpha);
+    return half4(outRgb, clamp(outA, 0.0, 1.0));
 }
 """
 
