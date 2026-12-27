@@ -650,6 +650,34 @@ class PluginsAndBackendsTests(unittest.TestCase):
 
         self.assertTrue(zc.is_invalid_conversation_error("Session not found: sess_old"))
 
+    def test_shared_plugins_dir_with_per_bot_disabled_filter(self) -> None:
+        shared_dir = Path(self.tmp.name) / "shared_plugins"
+        shared_dir.mkdir(parents=True, exist_ok=True)
+        (shared_dir / "shared_ok.py").write_text(
+            "from gravbox.plugins import GravBoxPlugin\n"
+            "class SharedOk(GravBoxPlugin):\n"
+            "    name = 'shared_ok'\n"
+            "    scope = 'owner'\n"
+            "    commands = {'/sharedok'}\n"
+            "PLUGIN = SharedOk()\n",
+            encoding="utf-8",
+        )
+        (shared_dir / "disabled_demo.py").write_text(
+            "from gravbox.plugins import GravBoxPlugin\n"
+            "class DisabledDemo(GravBoxPlugin):\n"
+            "    name = 'disabled_demo'\n"
+            "    scope = 'owner'\n"
+            "    commands = {'/nope'}\n"
+            "PLUGIN = DisabledDemo()\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"GRAVBOX_SHARED_PLUGINS_DIR": str(shared_dir)}):
+            plugin_manager.load_all(force=True)
+            names = {p["name"]: p["source"] for p in plugin_manager.list_plugins()}
+        self.assertIn("shared_ok", names)
+        self.assertEqual(names["shared_ok"], "shared:plugins/shared_ok.py")
+        self.assertNotIn("disabled_demo", names)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import os
 from pathlib import Path
 import sys
 import threading
@@ -245,13 +246,28 @@ class PluginManager:
                 self.reset()
             self._loaded_base_dir = base
 
-            plugins_dir = base / "plugins"
-            if plugins_dir.is_dir():
+            plugin_dirs: list[tuple[Path, str]] = [(base / "plugins", "plugins")]
+            shared_raw = (os.environ.get("GRAVBOX_SHARED_PLUGINS_DIR") or "").strip()
+            if shared_raw:
+                try:
+                    shared_plugins = Path(shared_raw)
+                    if shared_plugins.is_dir() and shared_plugins.resolve() != (base / "plugins").resolve():
+                        plugin_dirs.append((shared_plugins, "shared:plugins"))
+                except Exception:
+                    pass
+
+            seen_stems: set[str] = set()
+            for plugins_dir, src_prefix in plugin_dirs:
+                if not plugins_dir.is_dir():
+                    continue
                 for py_file in sorted(plugins_dir.glob("*.py")):
                     fname = py_file.name
                     if fname.startswith("_") or fname.endswith(".example.py"):
                         continue
                     stem = py_file.stem
+                    if stem in seen_stems:
+                        continue
+                    seen_stems.add(stem)
                     mod_name = f"gravbox_user_plugin_{stem}"
                     try:
                         spec = importlib.util.spec_from_file_location(mod_name, str(py_file))
@@ -270,7 +286,7 @@ class PluginManager:
                             state.log.debug("Plugin file %s exported no GravBoxPlugin instances", fname)
                             continue
                         for inst in instances:
-                            self.register_plugin(inst, api=api, source=f"plugins/{fname}", stem=stem)
+                            self.register_plugin(inst, api=api, source=f"{src_prefix}/{fname}", stem=stem)
                     except Exception as exc:
                         state.log.exception("Failed to load plugin %s: %s", fname, exc)
                         self._load_errors[fname] = str(exc)

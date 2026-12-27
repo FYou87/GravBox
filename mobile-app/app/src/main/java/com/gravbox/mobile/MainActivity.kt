@@ -590,6 +590,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             tabBar.items = listOf(
                 GlassTabItem(t.tabServerSetup, GlassIconType.SLIDERS),
+                GlassTabItem(t.tabServerPlugins, GlassIconType.LAYERS),
                 GlassTabItem(t.tabServerLogs, GlassIconType.TERMINAL),
             )
             tabBar.selectedIndex = serverSubTab.ordinal
@@ -597,8 +598,10 @@ class MainActivity : AppCompatActivity() {
                 val target = PhoneServerSubTab.entries.getOrElse(idx) { PhoneServerSubTab.SETUP }
                 if (serverSubTab != target) {
                     serverSubTab = target
-                    if (target == PhoneServerSubTab.LOGS) {
-                        serverController.refreshLogs()
+                    when (target) {
+                        PhoneServerSubTab.PLUGINS -> serverController.refreshPlugins()
+                        PhoneServerSubTab.LOGS -> serverController.refreshLogs()
+                        PhoneServerSubTab.SETUP -> serverController.refreshAll(forceEnv = false, forceReloadConfig = false)
                     }
                     renderPage(force = true, rebuildHeader = false)
                     pageScroll.smoothScrollTo(0, 0)
@@ -626,8 +629,9 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             val st = serverController.nodeState
+            val runningCount = if (st.runningBotsCount > 0) st.runningBotsCount else if (st.server.running) 1 else 0
             when {
-                st.reachable && st.server.running -> t.pillBotRunning to p.success
+                st.reachable && runningCount > 0 -> t.pillBotsRunning(runningCount) to p.success
                 st.reachable -> t.pillEngineReady to p.warning
                 else -> t.pillEngineOff to p.textMuted
             }

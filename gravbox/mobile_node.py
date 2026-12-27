@@ -17,8 +17,10 @@ CLI usage::
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,6 +36,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -46,6 +49,78 @@ PLATFORM_ID = "termux-node"
 
 VALID_MODES: tuple[str, ...] = ("peripheral", "server", "dual")
 VALID_BACKENDS: tuple[str, ...] = ("agy", "opencode", "claude", "codex", "zcode", "dsh")
+DEFAULT_BOT_ID = "default"
+_BOT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_PLUGIN_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+
+BACKEND_SPECS: dict[str, dict[str, Any]] = {
+    "agy": {
+        "id": "agy",
+        "display_name": "Antigravity (agy)",
+        "bin_name": "agy",
+        "oauth_cmd": "agy login --no-browser",
+        "install_cmd": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        "api_key_env": "",
+        "api_key_envs": (),
+        "auth_check_args": ("login", "--status"),
+        "cred_rel_paths": (),
+    },
+    "opencode": {
+        "id": "opencode",
+        "display_name": "OpenCode (opencode)",
+        "bin_name": "opencode",
+        "oauth_cmd": "opencode --standalone auth login",
+        "install_cmd": "pkg install -y opencode || curl -fsSL https://opencode.ai/install | bash",
+        "api_key_env": "",
+        "api_key_envs": (),
+        "auth_check_args": ("--standalone", "auth", "list"),
+        "cred_rel_paths": (".local/share/opencode/auth.json", ".config/opencode/auth.json"),
+    },
+    "claude": {
+        "id": "claude",
+        "display_name": "Claude Code (claude)",
+        "bin_name": "claude",
+        "oauth_cmd": "claude login",
+        "install_cmd": "npm install -g @anthropic-ai/claude-code",
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "api_key_envs": ("ANTHROPIC_API_KEY",),
+        "auth_check_args": ("auth", "status"),
+        "cred_rel_paths": (".claude/.credentials.json", ".claude.json"),
+    },
+    "codex": {
+        "id": "codex",
+        "display_name": "OpenAI Codex (codex)",
+        "bin_name": "codex",
+        "oauth_cmd": "codex login",
+        "install_cmd": "npm install -g @openai/codex",
+        "api_key_env": "OPENAI_API_KEY",
+        "api_key_envs": ("OPENAI_API_KEY",),
+        "auth_check_args": ("login", "status"),
+        "cred_rel_paths": (".codex/auth.json",),
+    },
+    "zcode": {
+        "id": "zcode",
+        "display_name": "ZCode (zcode)",
+        "bin_name": "zcode",
+        "oauth_cmd": "zcode",
+        "install_cmd": "npm install -g @zhipu-ai/zcode",
+        "api_key_env": "ZHIPU_API_KEY",
+        "api_key_envs": ("ZCODE_API_KEY", "ZAI_API_KEY", "ZHIPU_API_KEY"),
+        "auth_check_args": (),
+        "cred_rel_paths": (".zcode/v2/provider_config.json", ".zcode/auth.json"),
+    },
+    "dsh": {
+        "id": "dsh",
+        "display_name": "DeepSeek Harness (dsh)",
+        "bin_name": "dsh",
+        "oauth_cmd": "",
+        "install_cmd": "",
+        "api_key_env": "DEEPSEEK_API_KEY",
+        "api_key_envs": ("DEEPSEEK_API_KEY",),
+        "auth_check_args": (),
+        "cred_rel_paths": (".dsh/auth.json", ".dsh/config.json"),
+    },
+}
 
 AUDIT_RING_CAP = 500
 SERVER_LOG_RING_CAP = 200
@@ -86,7 +161,22 @@ _FALLBACK_ACTION_PERMISSION_MAP: dict[str, str | None] = {
 }
 
 _SECRET_PARAM_KEYS = frozenset(
-    {"device_token", "token", "app_secret", "secret", "password", "pair_code", "authorization"}
+    {
+        "device_token",
+        "token",
+        "app_secret",
+        "secret",
+        "password",
+        "pair_code",
+        "authorization",
+        "api_key",
+        "anthropic_api_key",
+        "openai_api_key",
+        "deepseek_api_key",
+        "zhipu_api_key",
+        "zcode_api_key",
+        "zai_api_key",
+    }
 )
 
 
@@ -344,43 +434,49 @@ def probe_environment() -> dict[str, Any]:
     }
 
 
-def _run_cmd_no_leak(cmd: list[str], timeout: float = 2.0) -> tuple[int, str]:
+def _run_cmd_no_leak(
+    cmd: list[str],
+    timeout: float = 2.0,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str]:
     """Run a short-lived CLI wrapper and kill its whole process group on timeout.
 
-    Prevents Termux `/usr/bin/termux-*` shell wrappers from leaking orphaned
-    `libexec/termux-api` child processes when Termux:API is blocked by OEM Doze/Autostart,
-    which would otherwise accumulate toward Android 12+ Phantom Process Killer limits.
+    Uses an unbuffered temporary file for stdout rather than a pipe so an orphaned
+    grandchild process inheriting stdout can never deadlock ``wait()`` / ``communicate()``,
+    and kills the full process group on timeout to avoid Termux Phantom Process leaks.
     """
-    popen_kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-    }
-    if os.name == "posix":
-        popen_kwargs["start_new_session"] = True
-    proc = subprocess.Popen(cmd, **popen_kwargs)
-    try:
-        stdout, _ = proc.communicate(timeout=timeout)
-        return proc.returncode or 0, stdout or ""
-    except subprocess.TimeoutExpired:
+    with tempfile.TemporaryFile(mode="w+b") as out_fh:
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": out_fh,
+            "stderr": subprocess.DEVNULL,
+        }
+        if env is not None:
+            popen_kwargs["env"] = env
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         try:
-            if os.name == "posix" and hasattr(os, "killpg"):
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                proc.kill()
-        except Exception:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
             try:
-                proc.kill()
+                if os.name == "posix" and hasattr(os, "killpg"):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=0.5)
             except Exception:
                 pass
-        try:
-            proc.communicate(timeout=1.0)
-        except Exception:
-            pass
-        return -1, ""
+            return -1, ""
+        out_fh.seek(0)
+        raw = out_fh.read(65536)
+        return rc or 0, raw.decode("utf-8", errors="replace")
 
 
 def collect_device_telemetry() -> dict[str, Any]:
@@ -567,16 +663,313 @@ class AuditLog:
             self._rewrite_locked()
 
 
+def _parse_env_file(path: Path) -> dict[str, str]:
+    """Parse a simple KEY=VALUE `.env` file safely (never logs values)."""
+    if not path.is_file():
+        return {}
+    out: dict[str, str] = {}
+    try:
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if not key or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                continue
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            out[key] = val
+    except OSError:
+        return {}
+    return out
+
+
+def _upsert_env_secret(path: Path, key: str, value: str) -> None:
+    """Atomically set or update ``KEY=VALUE`` in a ``0600`` `.env` file."""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        raise ValueError(f"invalid_env_key:{key}")
+    clean_val = str(value).strip()
+    if any(ch in clean_val for ch in ("\r", "\n", "\x00")):
+        raise ValueError("invalid_env_value")
+    existing_lines: list[str] = []
+    if path.is_file():
+        try:
+            existing_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            existing_lines = []
+    new_lines: list[str] = []
+    replaced = False
+    key_prefix = f"{key}="
+    export_prefix = f"export {key}="
+    for ln in existing_lines:
+        stripped = ln.strip()
+        if stripped.startswith(key_prefix) or stripped.startswith(export_prefix):
+            if not replaced:
+                new_lines.append(f"{key}={clean_val}")
+                replaced = True
+            continue
+        new_lines.append(ln)
+    if not replaced:
+        new_lines.append(f"{key}={clean_val}")
+    _atomic_write_text(path, "\n".join(new_lines) + "\n", private=True)
+
+
+def _resolve_backend_bin(bin_name: str) -> str:
+    home = Path.home()
+    candidates: list[Path] = [home / ".local" / "bin" / bin_name]
+    prefix = (os.environ.get("PREFIX") or "").strip()
+    if prefix:
+        candidates.append(Path(prefix) / "bin" / bin_name)
+    candidates.append(Path("/usr/local/bin") / bin_name)
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    found = shutil.which(bin_name)
+    return found or ""
+
+
+def _probe_single_backend(
+    backend_id: str,
+    env_values: dict[str, str],
+    *,
+    run_cli_check: bool = True,
+) -> dict[str, Any]:
+    spec = BACKEND_SPECS[backend_id]
+    bin_path = _resolve_backend_bin(spec["bin_name"])
+    installed = bool(bin_path)
+
+    api_key_envs: tuple[str, ...] = spec["api_key_envs"]
+    has_api_key = False
+    for k in api_key_envs:
+        if (os.environ.get(k) or "").strip() or (env_values.get(k) or "").strip():
+            has_api_key = True
+            break
+
+    auth_ready = False
+    auth_status = "not_installed" if not installed else "unknown"
+    auth_detail = ""
+
+    if has_api_key:
+        auth_ready = True
+        auth_status = "api_key"
+        auth_detail = "API Key configured"
+
+    if not auth_ready:
+        home = Path.home()
+        for rel in spec["cred_rel_paths"]:
+            try:
+                if (home / rel).is_file():
+                    auth_ready = True
+                    auth_status = "ready"
+                    auth_detail = f"~/{rel}"
+                    break
+            except OSError:
+                continue
+
+    if installed and not auth_ready and run_cli_check and spec["auth_check_args"]:
+        check_env = os.environ.copy()
+        check_env.update(env_values)
+        rc, out = _run_cmd_no_leak([bin_path, *spec["auth_check_args"]], timeout=1.5, env=check_env)
+        if backend_id == "opencode":
+            # OpenCode prints configured providers; even unauthenticated, free models may work
+            clean_out = (out or "").strip()
+            if rc == 0 and clean_out and "no credentials" not in clean_out.lower() and "0 credentials" not in clean_out.lower():
+                auth_ready = True
+                auth_status = "ready"
+                auth_detail = "OAuth / Provider ready"
+            else:
+                auth_status = "unauthenticated"
+                auth_detail = "Not logged in (free models may still work)"
+        elif rc == 0:
+            auth_ready = True
+            auth_status = "ready"
+            auth_detail = "Logged in"
+        elif rc == -1:
+            auth_status = "unknown"
+            auth_detail = "Auth check timed out"
+        else:
+            auth_status = "unauthenticated"
+            auth_detail = "Not logged in"
+    elif installed and not auth_ready:
+        auth_status = "unauthenticated"
+        auth_detail = "API Key or login required"
+
+    return {
+        "id": backend_id,
+        "display_name": spec["display_name"],
+        "installed": installed,
+        "bin_path": bin_path,
+        "auth_ready": auth_ready,
+        "auth_status": auth_status,
+        "auth_detail": auth_detail,
+        "has_api_key": has_api_key,
+        "api_key_env": spec["api_key_env"],
+        "oauth_cmd": spec["oauth_cmd"],
+        "install_cmd": spec["install_cmd"],
+    }
+
+
+def _extract_ast_str(node: ast.AST, mod_consts: dict[str, str] | None = None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and mod_consts and node.id in mod_consts:
+        return mod_consts[node.id]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _extract_ast_str(node.left, mod_consts)
+        right = _extract_ast_str(node.right, mod_consts)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _extract_ast_str_list(node: ast.AST) -> list[str]:
+    if isinstance(node, (ast.Set, ast.List, ast.Tuple)):
+        out: list[str] = []
+        for elt in node.elts:
+            s = _extract_ast_str(elt)
+            if s and s.strip():
+                out.append(s.strip())
+        return sorted(set(out))
+    return []
+
+
+def _parse_plugin_file_metadata(path: Path, default_id: str) -> dict[str, Any]:
+    """Safely inspect a GravBox plugin `.py` file via AST without executing it."""
+    meta: dict[str, Any] = {
+        "id": default_id,
+        "name": default_id,
+        "version": "1.0.0",
+        "scope": "owner",
+        "commands": [],
+        "description": "",
+        "has_agent_instructions": False,
+    }
+    try:
+        src = path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=str(path))
+    except Exception:
+        return meta
+
+    mod_consts: dict[str, str] = {}
+    for top in tree.body:
+        if isinstance(top, ast.Assign) and len(top.targets) == 1 and isinstance(top.targets[0], ast.Name):
+            s = _extract_ast_str(top.value, mod_consts)
+            if s is not None:
+                mod_consts[top.targets[0].id] = s
+
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        is_plugin_cls = False
+        for base in node.bases:
+            if isinstance(base, ast.Name) and base.id == "GravBoxPlugin":
+                is_plugin_cls = True
+            elif isinstance(base, ast.Attribute) and base.attr == "GravBoxPlugin":
+                is_plugin_cls = True
+        if not is_plugin_cls:
+            continue
+        for stmt in node.body:
+            target_name: str | None = None
+            val_node: ast.AST | None = None
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                target_name = stmt.targets[0].id
+                val_node = stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                target_name = stmt.target.id
+                val_node = stmt.value
+            if not target_name or val_node is None:
+                continue
+            if target_name == "name":
+                s = _extract_ast_str(val_node, mod_consts)
+                if s and s.strip():
+                    meta["name"] = s.strip()
+            elif target_name == "version":
+                s = _extract_ast_str(val_node, mod_consts)
+                if s and s.strip():
+                    meta["version"] = s.strip()
+            elif target_name == "description":
+                s = _extract_ast_str(val_node, mod_consts)
+                if s is not None:
+                    meta["description"] = s.strip()
+            elif target_name == "scope":
+                s = _extract_ast_str(val_node, mod_consts)
+                if s and s.strip().lower() in ("owner", "all"):
+                    meta["scope"] = s.strip().lower()
+            elif target_name == "commands":
+                meta["commands"] = _extract_ast_str_list(val_node)
+            elif target_name == "agent_instructions":
+                s = _extract_ast_str(val_node, mod_consts)
+                if s and s.strip():
+                    meta["has_agent_instructions"] = True
+        break
+    return meta
+
+
+def _is_secret_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    if low in _SECRET_PARAM_KEYS:
+        return True
+    return any(tok in low for tok in ("secret", "token", "password", "api_key", "apikey"))
+
+
+def _redact_plugin_config(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if _is_secret_key(str(k)):
+                out[str(k)] = "[REDACTED]" if v else ""
+            else:
+                out[str(k)] = _redact_plugin_config(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact_plugin_config(x) for x in obj]
+    return obj
+
+
+def _merge_plugin_config_preserving_redacted(existing: Any, incoming: dict[str, Any]) -> dict[str, Any]:
+    prev = existing if isinstance(existing, dict) else {}
+    out: dict[str, Any] = {}
+    for k, v in incoming.items():
+        ks = str(k)
+        if _is_secret_key(ks) and v == "[REDACTED]" and ks in prev:
+            out[ks] = prev[ks]
+        elif isinstance(v, dict) and isinstance(prev.get(ks), dict):
+            out[ks] = _merge_plugin_config_preserving_redacted(prev[ks], v)
+        else:
+            out[ks] = v
+    return out
+
+
+class _BotRuntime:
+    """Runtime process handle and 200-line log ring for one managed local bot."""
+
+    def __init__(self, log_cap: int = SERVER_LOG_RING_CAP) -> None:
+        self.proc: subprocess.Popen[str] | None = None
+        self.started_at: float | None = None
+        self.logs: collections.deque[str] = collections.deque(maxlen=max(20, int(log_cap)))
+        self.reader_thread: threading.Thread | None = None
+        self.needs_restart: bool = False
+
+
 class LocalServerManager:
-    """Manages the local Mode B ``bot.py`` process and captures a 200-line log ring."""
+    """Manages one or more local Mode B ``bot.py`` instances, backend auth checks, and plugins."""
 
     def __init__(self, base_dir: Path, log_cap: int = SERVER_LOG_RING_CAP) -> None:
         self.base_dir = base_dir
-        self._lock = threading.Lock()
-        self._proc: subprocess.Popen[str] | None = None
-        self._started_at: float | None = None
-        self._logs: collections.deque[str] = collections.deque(maxlen=max(20, int(log_cap)))
-        self._reader_thread: threading.Thread | None = None
+        self._log_cap = max(20, int(log_cap))
+        self._lock = threading.RLock()
+        self._runtimes: dict[str, _BotRuntime] = {DEFAULT_BOT_ID: _BotRuntime(self._log_cap)}
+        self._backends_cache_ts: dict[str, float] = {}
+        self._backends_cache: dict[str, list[dict[str, Any]]] = {}
 
     @property
     def config_path(self) -> Path:
@@ -586,20 +979,85 @@ class LocalServerManager:
     def bot_script_path(self) -> Path:
         return self.base_dir / "bot.py"
 
-    def _append_log(self, line: str) -> None:
+    @property
+    def bots_root_dir(self) -> Path:
+        return self.base_dir / "bots"
+
+    @property
+    def registry_path(self) -> Path:
+        return self.base_dir / "mobile_bots.json"
+
+    def _normalize_bot_id(self, bot_id: str | None) -> str:
+        raw = str(bot_id or DEFAULT_BOT_ID).strip().lower()
+        if not raw or raw == DEFAULT_BOT_ID:
+            return DEFAULT_BOT_ID
+        if not _BOT_ID_RE.fullmatch(raw):
+            raise ValueError(f"invalid_bot_id:{raw}")
+        return raw
+
+    def bot_dir(self, bot_id: str | None = DEFAULT_BOT_ID) -> Path:
+        bid = self._normalize_bot_id(bot_id)
+        if bid == DEFAULT_BOT_ID:
+            return self.base_dir
+        return self.bots_root_dir / bid
+
+    def bot_config_path(self, bot_id: str | None = DEFAULT_BOT_ID) -> Path:
+        return self.bot_dir(bot_id) / "config.json"
+
+    def bot_env_path(self, bot_id: str | None = DEFAULT_BOT_ID) -> Path:
+        return self.bot_dir(bot_id) / ".env"
+
+    def _get_runtime(self, bot_id: str) -> _BotRuntime:
+        with self._lock:
+            rt = self._runtimes.get(bot_id)
+            if rt is None:
+                rt = _BotRuntime(self._log_cap)
+                self._runtimes[bot_id] = rt
+            return rt
+
+    def _load_registry(self) -> dict[str, dict[str, Any]]:
+        if not self.registry_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.registry_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                bots = raw.get("bots")
+                if isinstance(bots, dict):
+                    return {str(k): dict(v) for k, v in bots.items() if isinstance(v, dict)}
+        except Exception:
+            pass
+        return {}
+
+    def _save_registry(self, bots_meta: dict[str, dict[str, Any]]) -> None:
+        _atomic_write_json(self.registry_path, {"bots": bots_meta}, private=True)
+
+    def _all_bot_ids(self) -> list[str]:
+        ids: list[str] = [DEFAULT_BOT_ID]
+        reg = self._load_registry()
+        for bid in reg:
+            if bid != DEFAULT_BOT_ID and _BOT_ID_RE.fullmatch(bid) and bid not in ids:
+                ids.append(bid)
+        if self.bots_root_dir.is_dir():
+            for child in sorted(self.bots_root_dir.iterdir()):
+                if child.is_dir() and _BOT_ID_RE.fullmatch(child.name) and child.name != DEFAULT_BOT_ID:
+                    if child.name not in ids and (child / "config.json").is_file():
+                        ids.append(child.name)
+        return ids
+
+    def _append_log(self, line: str, bot_id: str = DEFAULT_BOT_ID) -> None:
         cleaned = line.rstrip("\r\n")
         if not cleaned:
             return
         with self._lock:
-            self._logs.append(cleaned)
+            self._get_runtime(bot_id).logs.append(cleaned)
 
-    def _read_stream(self, proc: subprocess.Popen[str]) -> None:
+    def _read_stream(self, proc: subprocess.Popen[str], bot_id: str) -> None:
         stream = proc.stdout
         if stream is None:
             return
         try:
             for line in stream:
-                self._append_log(line)
+                self._append_log(line, bot_id=bot_id)
         except Exception:
             pass
         finally:
@@ -609,30 +1067,69 @@ class LocalServerManager:
                 pass
             rc = proc.poll()
             if rc is not None:
-                self._append_log(f"[mobile_node] bot.py exited with code {rc}")
+                self._append_log(f"[mobile_node:{bot_id}] bot.py exited with code {rc}", bot_id=bot_id)
 
-    def read_raw_config(self) -> dict[str, Any]:
-        if not self.config_path.is_file():
+    def read_raw_config(self, bot_id: str | None = DEFAULT_BOT_ID) -> dict[str, Any]:
+        cfg_path = self.bot_config_path(bot_id)
+        if not cfg_path.is_file():
             return {}
         try:
-            data = json.loads(self.config_path.read_text(encoding="utf-8"))
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
         except Exception:
             return {}
 
-    def get_redacted_config(self) -> dict[str, Any]:
-        """Return safe Mode B server configuration — NEVER includes ``app_secret``."""
-        raw = self.read_raw_config()
+    def _bot_display_name(self, bot_id: str, raw: dict[str, Any], reg: dict[str, dict[str, Any]]) -> str:
+        meta = reg.get(bot_id) or {}
+        name = str(meta.get("name") or "").strip()
+        if name:
+            return name
+        gb = raw.get("group_bus") if isinstance(raw.get("group_bus"), dict) else {}
+        handle = str(gb.get("bot_handle") or "").strip()
+        if handle:
+            return handle
+        if bot_id == DEFAULT_BOT_ID:
+            return "Primary Bot"
+        return bot_id
+
+    def _effective_env_for_bot(self, bot_id: str) -> dict[str, str]:
+        merged = _parse_env_file(self.base_dir / ".env")
+        if bot_id != DEFAULT_BOT_ID:
+            merged.update(_parse_env_file(self.bot_env_path(bot_id)))
+        return merged
+
+    def _has_api_key_for_backend(self, bot_id: str, backend: str) -> bool:
+        spec = BACKEND_SPECS.get(backend)
+        if not spec or not spec["api_key_envs"]:
+            return False
+        env_vals = self._effective_env_for_bot(bot_id)
+        return any((os.environ.get(k) or "").strip() or (env_vals.get(k) or "").strip() for k in spec["api_key_envs"])
+
+    def get_redacted_config(self, bot_id: str | None = DEFAULT_BOT_ID) -> dict[str, Any]:
+        """Return safe Mode B server configuration — NEVER includes ``app_secret`` or ``api_key``."""
+        bid = self._normalize_bot_id(bot_id)
+        raw = self.read_raw_config(bid)
+        reg = self._load_registry()
         ag_raw = raw.get("android_gateway") if isinstance(raw.get("android_gateway"), dict) else {}
+        gb_raw = raw.get("group_bus") if isinstance(raw.get("group_bus"), dict) else {}
+        p_raw = raw.get("plugins") if isinstance(raw.get("plugins"), dict) else {}
         secret_val = str(raw.get("app_secret") or "").strip()
         owner_ids = raw.get("owner_open_ids")
         if not isinstance(owner_ids, list):
             owner_ids = []
+        backend = str(raw.get("backend") or "agy").strip().lower()
+        if backend not in VALID_BACKENDS:
+            backend = "agy"
         return {
+            "bot_id": bid,
+            "name": self._bot_display_name(bid, raw, reg),
+            "bot_handle": str(gb_raw.get("bot_handle") or "").strip(),
             "sandbox_mode": str(raw.get("sandbox_mode") or "local"),
-            "backend": str(raw.get("backend") or "agy"),
+            "backend": backend,
             "app_id": str(raw.get("app_id") or ""),
             "has_app_secret": bool(secret_val),
+            "has_api_key": self._has_api_key_for_backend(bid, backend),
+            "api_key_env": BACKEND_SPECS[backend]["api_key_env"],
             "unified_brain": bool(raw.get("unified_brain", False)),
             "owner_open_ids": [str(x).strip() for x in owner_ids if str(x).strip()],
             "android_gateway": {
@@ -643,13 +1140,22 @@ class LocalServerManager:
                 "public_ws_url": str(ag_raw.get("public_ws_url") or ""),
                 "data_dir": str(ag_raw.get("data_dir") or ""),
             },
+            "plugins": {
+                "agent_discovery": bool(p_raw.get("agent_discovery", True)),
+                "disabled": [str(x).strip() for x in (p_raw.get("disabled") or []) if str(x).strip()],
+            },
         }
 
-    def save_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+    def save_config(self, updates: dict[str, Any], bot_id: str | None = DEFAULT_BOT_ID) -> dict[str, Any]:
         """Persist Mode B ``config.json`` with ``sandbox_mode='local'`` and secret preservation."""
         if not isinstance(updates, dict):
             raise ValueError("invalid_config_payload")
-        existing = self.read_raw_config()
+        bid = self._normalize_bot_id(updates.get("bot_id") if bot_id == DEFAULT_BOT_ID and "bot_id" in updates else bot_id)
+        bdir = self.bot_dir(bid)
+        bdir.mkdir(parents=True, exist_ok=True)
+        cfg_path = self.bot_config_path(bid)
+
+        existing = self.read_raw_config(bid)
         cfg = dict(existing)
 
         # Always enforce Termux/mobile local sandbox mode on Mode B saves.
@@ -684,14 +1190,22 @@ class LocalServerManager:
         if "owner_open_ids" in updates:
             raw_owners = updates["owner_open_ids"]
             if isinstance(raw_owners, str):
-                owners = [x.strip() for x in re.split(r"[\s,;]+", raw_owners) if x.strip()]
+                owners = [x.strip() for x in re.split(r"[\s,;，；]+", raw_owners) if x.strip()]
             elif isinstance(raw_owners, list):
                 owners = [str(x).strip() for x in raw_owners if str(x).strip()]
             else:
                 owners = []
-            cfg["owner_open_ids"] = owners
+            cfg["owner_open_ids"] = list(dict.fromkeys(owners))
         elif "owner_open_ids" not in cfg:
             cfg["owner_open_ids"] = []
+
+        if "bot_handle" in updates:
+            handle = re.sub(r"[^a-zA-Z0-9._\-]", "", str(updates.get("bot_handle") or "").strip().lower())[:32]
+            prev_gb = cfg.get("group_bus") if isinstance(cfg.get("group_bus"), dict) else {}
+            gb_merged = dict(prev_gb)
+            gb_merged["enabled"] = bool(gb_merged.get("enabled", True))
+            gb_merged["bot_handle"] = handle
+            cfg["group_bus"] = gb_merged
 
         if "android_gateway" in updates and isinstance(updates["android_gateway"], dict):
             prev_ag = cfg.get("android_gateway") if isinstance(cfg.get("android_gateway"), dict) else {}
@@ -715,45 +1229,244 @@ class LocalServerManager:
                 "data_dir": "",
             }
 
-        _atomic_write_json(self.config_path, cfg, private=True)
-        return self.get_redacted_config()
+        # Optional per-bot API key written privately (0600) to `<bot_dir>/.env`
+        if "api_key" in updates:
+            new_api_key = str(updates.get("api_key") or "").strip()
+            if new_api_key:
+                eff_backend = str(cfg.get("backend") or "agy")
+                env_key = BACKEND_SPECS.get(eff_backend, {}).get("api_key_env", "")
+                if env_key:
+                    _upsert_env_secret(self.bot_env_path(bid), env_key, new_api_key)
+                    with self._lock:
+                        self._backends_cache.pop(bid, None)
+                        self._backends_cache_ts.pop(bid, None)
 
-    def status(self) -> dict[str, Any]:
+        if "name" in updates:
+            display_name = str(updates.get("name") or "").strip()[:48]
+            with self._lock:
+                reg = self._load_registry()
+                entry = dict(reg.get(bid) or {})
+                if display_name:
+                    entry["name"] = display_name
+                entry.setdefault("created_at", int(time.time()))
+                reg[bid] = entry
+                self._save_registry(reg)
+
+        _atomic_write_json(cfg_path, cfg, private=True)
         with self._lock:
-            proc = self._proc
+            rt = self._get_runtime(bid)
+            if rt.proc is not None and rt.proc.poll() is None:
+                rt.needs_restart = True
+        return self.get_redacted_config(bid)
+
+    def create_bot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Create a new isolated bot instance under ``bots/<bot_id>/``."""
+        if not isinstance(payload, dict):
+            raise ValueError("invalid_bot_payload")
+        raw_name = str(payload.get("name") or "").strip()[:48]
+        raw_id = str(payload.get("bot_id") or payload.get("id") or "").strip().lower()
+        if not raw_id:
+            # Generate clean slug from name or backend
+            backend_part = str(payload.get("backend") or "bot").strip().lower()
+            if backend_part not in VALID_BACKENDS:
+                backend_part = "bot"
+            ascii_slug = re.sub(r"[^a-z0-9]+", "-", raw_name.lower()).strip("-")[:20]
+            base_slug = ascii_slug if ascii_slug and ascii_slug != DEFAULT_BOT_ID else f"{backend_part}-bot"
+            existing_ids = set(self._all_bot_ids())
+            cand = base_slug
+            idx = 2
+            while cand in existing_ids or cand == DEFAULT_BOT_ID or not _BOT_ID_RE.fullmatch(cand):
+                cand = f"{base_slug[:26]}-{idx}"
+                idx += 1
+            bot_id = cand
+        else:
+            bot_id = self._normalize_bot_id(raw_id)
+            if bot_id == DEFAULT_BOT_ID:
+                raise ValueError("reserved_bot_id:default")
+            if bot_id in self._all_bot_ids():
+                raise ValueError(f"bot_already_exists:{bot_id}")
+
+        display_name = raw_name or bot_id
+        with self._lock:
+            reg = self._load_registry()
+            reg[bot_id] = {"name": display_name, "created_at": int(time.time())}
+            self._save_registry(reg)
+
+        save_payload = dict(payload)
+        save_payload["bot_id"] = bot_id
+        save_payload["name"] = display_name
+        if not save_payload.get("bot_handle"):
+            save_payload["bot_handle"] = bot_id
+        cfg = self.save_config(save_payload, bot_id=bot_id)
+        return {
+            "bot": self.bot_summary(bot_id),
+            "config": cfg,
+            "bots": self.list_bots(),
+        }
+
+    def delete_bot(self, bot_id: str) -> list[dict[str, Any]]:
+        bid = self._normalize_bot_id(bot_id)
+        if bid == DEFAULT_BOT_ID:
+            raise ValueError("cannot_delete_default_bot")
+        if bid not in self._all_bot_ids():
+            raise ValueError(f"bot_not_found:{bid}")
+        self.stop(bid)
+        bdir = self.bot_dir(bid)
+        if bdir.is_dir():
+            shutil.rmtree(bdir, ignore_errors=True)
+        with self._lock:
+            self._runtimes.pop(bid, None)
+            self._backends_cache.pop(bid, None)
+            self._backends_cache_ts.pop(bid, None)
+            reg = self._load_registry()
+            if bid in reg:
+                reg.pop(bid, None)
+                self._save_registry(reg)
+        return self.list_bots()
+
+    def collect_known_owner_open_ids(self) -> list[str]:
+        """Collect all configured or auto-bound Owner Open IDs across all local bots."""
+        found: list[str] = []
+        seen: set[str] = set()
+        for bid in self._all_bot_ids():
+            raw = self.read_raw_config(bid)
+            owners = raw.get("owner_open_ids")
+            if isinstance(owners, list):
+                for oid in owners:
+                    s = str(oid or "").strip()
+                    if s and s not in seen:
+                        seen.add(s)
+                        found.append(s)
+            acl_path = self.bot_dir(bid) / "users_acl.json"
+            if acl_path.is_file():
+                try:
+                    acl = json.loads(acl_path.read_text(encoding="utf-8"))
+                    users = acl.get("users") if isinstance(acl, dict) else None
+                    if isinstance(users, dict):
+                        for oid, info in users.items():
+                            if isinstance(info, dict) and str(info.get("role") or "").lower() == "owner":
+                                s = str(oid).strip()
+                                if s and s not in seen:
+                                    seen.add(s)
+                                    found.append(s)
+                except Exception:
+                    pass
+        return found
+
+    def status(self, bot_id: str | None = DEFAULT_BOT_ID) -> dict[str, Any]:
+        bid = self._normalize_bot_id(bot_id)
+        with self._lock:
+            rt = self._get_runtime(bid)
+            proc = rt.proc
             running = proc is not None and proc.poll() is None
             pid = proc.pid if running and proc is not None else None
             exit_code = None if running else (proc.returncode if proc is not None else None)
-            started_at = self._started_at if running else None
+            started_at = rt.started_at if running else None
             uptime = int(max(0.0, time.time() - started_at)) if started_at else None
+            needs_restart = bool(rt.needs_restart) if running else False
 
-        raw_cfg = self.read_raw_config()
+        cfg_path = self.bot_config_path(bid)
+        raw_cfg = self.read_raw_config(bid)
         has_secret = bool(str(raw_cfg.get("app_secret") or "").strip())
         return {
+            "bot_id": bid,
             "running": running,
             "pid": pid,
             "exit_code": exit_code,
             "started_at": started_at,
             "uptime_secs": uptime,
-            "config_exists": self.config_path.is_file(),
+            "config_exists": cfg_path.is_file(),
             "bot_py_exists": self.bot_script_path.is_file(),
             "has_app_secret": has_secret,
+            "needs_restart": needs_restart,
         }
 
-    def start(self) -> tuple[bool, str, dict[str, Any]]:
-        with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                return True, "already_running", self.status()
-        if not self.bot_script_path.is_file():
-            return False, f"bot_py_not_found:{self.bot_script_path}", self.status()
-        if not self.config_path.is_file():
-            return False, "config_json_not_found", self.status()
+    def bot_summary(self, bot_id: str) -> dict[str, Any]:
+        bid = self._normalize_bot_id(bot_id)
+        st = self.status(bid)
+        cfg = self.get_redacted_config(bid)
+        plug_info = self.list_plugins(bid)
+        enabled_plugins = sum(1 for item in plug_info["plugins"] if item["enabled"])
+        return {
+            "bot_id": bid,
+            "is_default": bid == DEFAULT_BOT_ID,
+            "name": cfg["name"],
+            "bot_handle": cfg["bot_handle"],
+            "backend": cfg["backend"],
+            "app_id": cfg["app_id"],
+            "has_app_secret": cfg["has_app_secret"],
+            "has_api_key": cfg["has_api_key"],
+            "owner_open_ids": cfg["owner_open_ids"],
+            "unified_brain": cfg["unified_brain"],
+            "android_gateway_enabled": bool(cfg["android_gateway"]["enabled"]),
+            "android_gateway_port": int(cfg["android_gateway"]["port"]),
+            "running": st["running"],
+            "pid": st["pid"],
+            "exit_code": st["exit_code"],
+            "uptime_secs": st["uptime_secs"],
+            "config_exists": st["config_exists"],
+            "needs_restart": st["needs_restart"],
+            "plugins_enabled_count": enabled_plugins,
+            "plugins_total_count": len(plug_info["plugins"]),
+        }
 
+    def list_bots(self) -> list[dict[str, Any]]:
+        return [self.bot_summary(bid) for bid in self._all_bot_ids()]
+
+    def running_count(self) -> int:
+        count = 0
+        for bid in self._all_bot_ids():
+            if self.status(bid)["running"]:
+                count += 1
+        return count
+
+    def probe_backends(self, bot_id: str | None = DEFAULT_BOT_ID, force: bool = False) -> list[dict[str, Any]]:
+        bid = self._normalize_bot_id(bot_id)
+        now = time.monotonic()
+        with self._lock:
+            if not force and bid in self._backends_cache and (now - self._backends_cache_ts.get(bid, 0.0)) < 15.0:
+                return [dict(item) for item in self._backends_cache[bid]]
+        env_vals = self._effective_env_for_bot(bid)
+        with ThreadPoolExecutor(max_workers=len(VALID_BACKENDS)) as pool:
+            futs = [pool.submit(_probe_single_backend, b, env_vals, run_cli_check=True) for b in VALID_BACKENDS]
+            results = [f.result() for f in futs]
+        with self._lock:
+            self._backends_cache[bid] = results
+            self._backends_cache_ts[bid] = now
+        return [dict(item) for item in results]
+
+    def start(self, bot_id: str | None = DEFAULT_BOT_ID) -> tuple[bool, str, dict[str, Any]]:
+        bid = self._normalize_bot_id(bot_id)
+        with self._lock:
+            rt = self._get_runtime(bid)
+            if rt.proc is not None and rt.proc.poll() is None:
+                return True, "already_running", self.status(bid)
+        if not self.bot_script_path.is_file():
+            return False, f"bot_py_not_found:{self.bot_script_path}", self.status(bid)
+        cfg_path = self.bot_config_path(bid)
+        if not cfg_path.is_file():
+            return False, "config_json_not_found", self.status(bid)
+
+        raw_cfg = self.read_raw_config(bid)
+        if not str(raw_cfg.get("app_id") or "").strip() or not str(raw_cfg.get("app_secret") or "").strip():
+            return False, "missing_app_id_or_secret", self.status(bid)
+
+        bdir = self.bot_dir(bid)
+        bdir.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
-        env["GRAVBOX_BASE_DIR"] = str(self.base_dir)
-        env["GRAVBOX_CONFIG"] = str(self.config_path)
+        # Inject repo-level + per-bot `.env` secrets cleanly into the child process only
+        env.update(self._effective_env_for_bot(bid))
+        env["GRAVBOX_BASE_DIR"] = str(bdir)
+        env["GRAVBOX_CONFIG"] = str(cfg_path)
+        env["GRAVBOX_SPACES_DIR"] = str(bdir / "spaces")
         env["GRAVBOX_SANDBOX_MODE"] = "local"
+        env["GRAVBOX_SHARED_PLUGINS_DIR"] = str(self.base_dir / "plugins")
         env["PYTHONUNBUFFERED"] = "1"
+        gb_cfg = raw_cfg.get("group_bus") if isinstance(raw_cfg.get("group_bus"), dict) else {}
+        if not str(gb_cfg.get("db_path") or "").strip():
+            env["GRAVBOX_GROUP_BUS_DB"] = str(self.base_dir / "shared_group_bus.db")
+        if bid != DEFAULT_BOT_ID and not str(gb_cfg.get("bot_handle") or "").strip():
+            env["GRAVBOX_BOT_HANDLE"] = bid
 
         try:
             proc = subprocess.Popen(
@@ -767,29 +1480,33 @@ class LocalServerManager:
                 errors="replace",
             )
         except Exception as exc:
-            self._append_log(f"[mobile_node] failed to start bot.py: {exc}")
-            return False, f"spawn_failed:{exc}", self.status()
+            self._append_log(f"[mobile_node:{bid}] failed to start bot.py: {exc}", bot_id=bid)
+            return False, f"spawn_failed:{exc}", self.status(bid)
 
         with self._lock:
-            self._proc = proc
-            self._started_at = time.time()
-            self._logs.append(f"[mobile_node] started bot.py (pid={proc.pid})")
+            rt = self._get_runtime(bid)
+            rt.proc = proc
+            rt.started_at = time.time()
+            rt.needs_restart = False
+            rt.logs.append(f"[mobile_node:{bid}] started bot.py (pid={proc.pid})")
             reader = threading.Thread(
                 target=self._read_stream,
-                args=(proc,),
-                name="gravbox-server-log-reader",
+                args=(proc, bid),
+                name=f"gravbox-server-log-reader-{bid}",
                 daemon=True,
             )
-            self._reader_thread = reader
+            rt.reader_thread = reader
             reader.start()
 
-        return True, "started", self.status()
+        return True, "started", self.status(bid)
 
-    def stop(self, timeout: float = 5.0) -> dict[str, Any]:
+    def stop(self, bot_id: str | None = DEFAULT_BOT_ID, timeout: float = 5.0) -> dict[str, Any]:
+        bid = self._normalize_bot_id(bot_id)
         with self._lock:
-            proc = self._proc
+            rt = self._get_runtime(bid)
+            proc = rt.proc
         if proc is not None and proc.poll() is None:
-            self._append_log(f"[mobile_node] stopping bot.py (pid={proc.pid})")
+            self._append_log(f"[mobile_node:{bid}] stopping bot.py (pid={proc.pid})", bot_id=bid)
             try:
                 proc.terminate()
                 proc.wait(timeout=timeout)
@@ -801,13 +1518,258 @@ class LocalServerManager:
                     pass
             except Exception:
                 pass
-        return self.status()
-
-    def logs(self, limit: int = SERVER_LOG_RING_CAP) -> list[str]:
-        lim = max(1, min(SERVER_LOG_RING_CAP, int(limit)))
         with self._lock:
-            items = list(self._logs)
+            self._get_runtime(bid).needs_restart = False
+        return self.status(bid)
+
+    def restart(self, bot_id: str | None = DEFAULT_BOT_ID) -> tuple[bool, str, dict[str, Any]]:
+        bid = self._normalize_bot_id(bot_id)
+        self.stop(bid)
+        return self.start(bid)
+
+    def stop_all(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            bids = list(self._runtimes.keys())
+        for bid in bids:
+            try:
+                self.stop(bid, timeout=timeout)
+            except Exception:
+                pass
+
+    def logs(self, limit: int = SERVER_LOG_RING_CAP, bot_id: str | None = DEFAULT_BOT_ID) -> list[str]:
+        bid = self._normalize_bot_id(bot_id)
+        lim = max(1, min(self._log_cap, int(limit)))
+        with self._lock:
+            items = list(self._get_runtime(bid).logs)
         return items[-lim:]
+
+    # ── Plugin Discovery & Per-Bot Management ─────────────────────────────
+
+    def _scan_plugin_catalog(self, bot_id: str) -> dict[str, dict[str, Any]]:
+        """Discover built-in templates (`*.example.py`) and installed plugins (`*.py`)."""
+        catalog: dict[str, dict[str, Any]] = {}
+        shared_dir = self.base_dir / "plugins"
+        bot_plugins_dir = self.bot_dir(bot_id) / "plugins"
+
+        if shared_dir.is_dir():
+            for ex_file in sorted(shared_dir.glob("*.example.py")):
+                pid = ex_file.name[: -len(".example.py")]
+                if not _PLUGIN_ID_RE.fullmatch(pid):
+                    continue
+                meta = _parse_plugin_file_metadata(ex_file, pid)
+                meta["installed"] = False
+                meta["has_template"] = True
+                meta["source"] = "builtin"
+                meta["template_path"] = str(ex_file)
+                catalog[pid] = meta
+
+            for py_file in sorted(shared_dir.glob("*.py")):
+                fname = py_file.name
+                if fname.startswith("_") or fname.endswith(".example.py"):
+                    continue
+                pid = py_file.stem
+                if not _PLUGIN_ID_RE.fullmatch(pid):
+                    continue
+                meta = _parse_plugin_file_metadata(py_file, pid)
+                prev = catalog.get(pid)
+                meta["installed"] = True
+                meta["has_template"] = bool(prev and prev.get("has_template"))
+                meta["source"] = "builtin" if meta["has_template"] else "custom"
+                if prev and prev.get("template_path"):
+                    meta["template_path"] = prev["template_path"]
+                catalog[pid] = meta
+
+        if bot_id != DEFAULT_BOT_ID and bot_plugins_dir.is_dir():
+            for py_file in sorted(bot_plugins_dir.glob("*.py")):
+                fname = py_file.name
+                if fname.startswith("_") or fname.endswith(".example.py"):
+                    continue
+                pid = py_file.stem
+                if not _PLUGIN_ID_RE.fullmatch(pid):
+                    continue
+                meta = _parse_plugin_file_metadata(py_file, pid)
+                prev = catalog.get(pid)
+                meta["installed"] = True
+                meta["has_template"] = bool(prev and prev.get("has_template"))
+                meta["source"] = "custom"
+                catalog[pid] = meta
+
+        return catalog
+
+    def list_plugins(self, bot_id: str | None = DEFAULT_BOT_ID) -> dict[str, Any]:
+        bid = self._normalize_bot_id(bot_id)
+        raw_cfg = self.read_raw_config(bid)
+        p_cfg = raw_cfg.get("plugins") if isinstance(raw_cfg.get("plugins"), dict) else {}
+        disabled_set = {str(x).strip().lower() for x in (p_cfg.get("disabled") or []) if str(x).strip()}
+        enabled_whitelist = {str(x).strip().lower() for x in (p_cfg.get("enabled") or []) if str(x).strip()}
+        cfg_map = p_cfg.get("config") if isinstance(p_cfg.get("config"), dict) else {}
+        agent_discovery = bool(p_cfg.get("agent_discovery", True))
+
+        catalog = self._scan_plugin_catalog(bid)
+        items: list[dict[str, Any]] = []
+        for pid in sorted(catalog.keys(), key=lambda k: (0 if catalog[k]["source"] == "builtin" else 1, k)):
+            meta = catalog[pid]
+            keys = {pid.lower(), str(meta["name"]).lower()}
+            allowed = not bool(keys & disabled_set) and (not enabled_whitelist or bool(keys & enabled_whitelist))
+            is_enabled = bool(meta["installed"]) and allowed
+            raw_p_conf = cfg_map.get(meta["name"]) or cfg_map.get(pid) or {}
+            safe_conf = _redact_plugin_config(raw_p_conf) if isinstance(raw_p_conf, dict) else {}
+            items.append(
+                {
+                    "id": pid,
+                    "name": meta["name"],
+                    "version": meta["version"],
+                    "scope": meta["scope"],
+                    "commands": meta["commands"],
+                    "description": meta["description"],
+                    "has_agent_instructions": bool(meta["has_agent_instructions"]),
+                    "installed": bool(meta["installed"]),
+                    "has_template": bool(meta["has_template"]),
+                    "enabled": is_enabled,
+                    "source": meta["source"],
+                    "config": safe_conf,
+                }
+            )
+
+        st = self.status(bid)
+        return {
+            "ok": True,
+            "bot_id": bid,
+            "bot_running": bool(st["running"]),
+            "needs_restart": bool(st["needs_restart"]),
+            "agent_discovery": agent_discovery,
+            "plugins": items,
+        }
+
+    def toggle_plugin(
+        self,
+        *,
+        plugin_id: str,
+        enabled: bool,
+        bot_id: str | None = DEFAULT_BOT_ID,
+    ) -> dict[str, Any]:
+        bid = self._normalize_bot_id(bot_id)
+        pid = str(plugin_id or "").strip()
+        if not _PLUGIN_ID_RE.fullmatch(pid):
+            raise ValueError(f"invalid_plugin_id:{pid}")
+
+        catalog = self._scan_plugin_catalog(bid)
+        meta = catalog.get(pid)
+        if meta is None:
+            raise FileNotFoundError(f"plugin_not_found:{pid}")
+
+        shared_dir = self.base_dir / "plugins"
+        target_py = shared_dir / f"{pid}.py"
+        newly_installed = False
+
+        if enabled and not meta["installed"]:
+            template_py = shared_dir / f"{pid}.example.py"
+            if not template_py.is_file():
+                raise FileNotFoundError(f"plugin_template_not_found:{pid}")
+            shared_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(template_py, target_py)
+            newly_installed = True
+
+        keys_to_match = {pid.lower(), str(meta["name"]).lower()}
+
+        # If newly activated from template into shared plugins/, keep other bots' effective state unchanged
+        if newly_installed:
+            for other_id in self._all_bot_ids():
+                if other_id == bid:
+                    continue
+                other_cfg_path = self.bot_config_path(other_id)
+                if not other_cfg_path.is_file():
+                    continue
+                other_cfg = self.read_raw_config(other_id)
+                other_p = dict(other_cfg.get("plugins") or {}) if isinstance(other_cfg.get("plugins"), dict) else {}
+                other_enabled = {str(x).strip().lower() for x in (other_p.get("enabled") or []) if str(x).strip()}
+                if other_enabled and (other_enabled & keys_to_match):
+                    continue
+                other_disabled = [str(x).strip() for x in (other_p.get("disabled") or []) if str(x).strip()]
+                if not ({x.lower() for x in other_disabled} & keys_to_match):
+                    other_disabled.append(pid)
+                    other_p["disabled"] = other_disabled
+                    other_cfg["plugins"] = other_p
+                    _atomic_write_json(other_cfg_path, other_cfg, private=True)
+
+        # Update target bot's config.json
+        bdir = self.bot_dir(bid)
+        bdir.mkdir(parents=True, exist_ok=True)
+        cfg = self.read_raw_config(bid)
+        cfg.setdefault("sandbox_mode", "local")
+        p_cfg = dict(cfg.get("plugins") or {}) if isinstance(cfg.get("plugins"), dict) else {}
+        disabled_list = [str(x).strip() for x in (p_cfg.get("disabled") or []) if str(x).strip()]
+
+        if enabled:
+            disabled_list = [x for x in disabled_list if x.lower() not in keys_to_match]
+            if isinstance(p_cfg.get("enabled"), list) and p_cfg["enabled"]:
+                en_list = [str(x).strip() for x in p_cfg["enabled"] if str(x).strip()]
+                if not ({x.lower() for x in en_list} & keys_to_match):
+                    en_list.append(pid)
+                p_cfg["enabled"] = en_list
+        else:
+            if not ({x.lower() for x in disabled_list} & keys_to_match):
+                disabled_list.append(pid)
+            if isinstance(p_cfg.get("enabled"), list) and p_cfg["enabled"]:
+                p_cfg["enabled"] = [
+                    str(x).strip()
+                    for x in p_cfg["enabled"]
+                    if str(x).strip() and str(x).strip().lower() not in keys_to_match
+                ]
+
+        p_cfg["disabled"] = disabled_list
+        p_cfg.setdefault("agent_discovery", True)
+        cfg["plugins"] = p_cfg
+        _atomic_write_json(self.bot_config_path(bid), cfg, private=True)
+
+        with self._lock:
+            rt = self._get_runtime(bid)
+            if rt.proc is not None and rt.proc.poll() is None:
+                rt.needs_restart = True
+
+        return self.list_plugins(bid)
+
+    def update_plugin_settings(
+        self,
+        *,
+        bot_id: str | None = DEFAULT_BOT_ID,
+        agent_discovery: bool | None = None,
+        plugin_id: str | None = None,
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        bid = self._normalize_bot_id(bot_id)
+        bdir = self.bot_dir(bid)
+        bdir.mkdir(parents=True, exist_ok=True)
+        cfg = self.read_raw_config(bid)
+        cfg.setdefault("sandbox_mode", "local")
+        p_cfg = dict(cfg.get("plugins") or {}) if isinstance(cfg.get("plugins"), dict) else {}
+
+        if agent_discovery is not None:
+            p_cfg["agent_discovery"] = bool(agent_discovery)
+
+        if plugin_id is not None:
+            pid = str(plugin_id or "").strip()
+            if not _PLUGIN_ID_RE.fullmatch(pid):
+                raise ValueError(f"invalid_plugin_id:{pid}")
+            if not isinstance(config, dict):
+                raise ValueError("plugin_config_object_required")
+            catalog = self._scan_plugin_catalog(bid)
+            meta = catalog.get(pid)
+            cfg_key = str(meta["name"]) if meta else pid
+            cfg_map = dict(p_cfg.get("config") or {}) if isinstance(p_cfg.get("config"), dict) else {}
+            prev_val = cfg_map.get(cfg_key) or cfg_map.get(pid) or {}
+            cfg_map[cfg_key] = _merge_plugin_config_preserving_redacted(prev_val, config)
+            p_cfg["config"] = cfg_map
+
+        cfg["plugins"] = p_cfg
+        _atomic_write_json(self.bot_config_path(bid), cfg, private=True)
+
+        with self._lock:
+            rt = self._get_runtime(bid)
+            if rt.proc is not None and rt.proc.poll() is None:
+                rt.needs_restart = True
+
+        return self.list_plugins(bid)
 
 
 class MobileNode:
@@ -949,7 +1911,9 @@ class MobileNode:
             connected_at = self._connected_at
             last_pong_at = self._last_pong_at
 
-        srv_status = self.server_mgr.status()
+        srv_status = self.server_mgr.status(DEFAULT_BOT_ID)
+        bots_list = self.server_mgr.list_bots()
+        running_bots_count = sum(1 for b in bots_list if b.get("running"))
         return {
             "ok": True,
             "mode": mode,
@@ -968,7 +1932,10 @@ class MobileNode:
             "permissions": permissions,
             "environment": self.get_environment(force=refresh_env),
             "server": srv_status,
-            "recent_logs": self.server_mgr.logs(limit=40),
+            "bots": bots_list,
+            "running_bots_count": running_bots_count,
+            "known_owner_open_ids": self.server_mgr.collect_known_owner_open_ids(),
+            "recent_logs": self.server_mgr.logs(limit=40, bot_id=DEFAULT_BOT_ID),
             "audit_count": self.audit.total(),
             "app_version": APP_VERSION,
             "platform": PLATFORM_ID,
@@ -1608,9 +2575,9 @@ class MobileNode:
             self._connected_at = None
 
     def shutdown(self) -> None:
-        """Gracefully stop WS client and Mode B server subprocess."""
+        """Gracefully stop WS client and all Mode B server subprocesses."""
         self.stop_ws_loop()
-        self.server_mgr.stop()
+        self.server_mgr.stop_all()
 
 
 class MobileNodeHTTPServer(ThreadingHTTPServer):
@@ -1752,23 +2719,75 @@ class MobileNodeRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/server/config":
-            self._send_json({"ok": True, "config": node.server_mgr.get_redacted_config()})
+            bot_id = (query.get("bot_id", [DEFAULT_BOT_ID])[0] or DEFAULT_BOT_ID).strip()
+            try:
+                cfg = node.server_mgr.get_redacted_config(bot_id=bot_id)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "config": cfg})
             return
 
         if path == "/api/server/logs":
+            bot_id = (query.get("bot_id", [DEFAULT_BOT_ID])[0] or DEFAULT_BOT_ID).strip()
             try:
                 limit = int(query.get("limit", [str(SERVER_LOG_RING_CAP)])[0])
             except ValueError:
                 limit = SERVER_LOG_RING_CAP
-            srv = node.server_mgr.status()
+            try:
+                srv = node.server_mgr.status(bot_id=bot_id)
+                log_lines = node.server_mgr.logs(limit=limit, bot_id=bot_id)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
             self._send_json(
                 {
                     "ok": True,
+                    "bot_id": srv["bot_id"],
                     "running": srv["running"],
                     "pid": srv["pid"],
-                    "logs": node.server_mgr.logs(limit=limit),
+                    "logs": log_lines,
                 }
             )
+            return
+
+        if path == "/api/bots":
+            with_backends = query.get("with_backends", ["0"])[0] in ("1", "true", "yes")
+            refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            bot_id = (query.get("bot_id", [DEFAULT_BOT_ID])[0] or DEFAULT_BOT_ID).strip()
+            resp: dict[str, Any] = {
+                "ok": True,
+                "bots": node.server_mgr.list_bots(),
+                "known_owner_open_ids": node.server_mgr.collect_known_owner_open_ids(),
+            }
+            if with_backends:
+                try:
+                    resp["backends"] = node.server_mgr.probe_backends(bot_id=bot_id, force=refresh)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+            self._send_json(resp)
+            return
+
+        if path == "/api/backends":
+            bot_id = (query.get("bot_id", [DEFAULT_BOT_ID])[0] or DEFAULT_BOT_ID).strip()
+            refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            try:
+                backends_info = node.server_mgr.probe_backends(bot_id=bot_id, force=refresh)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "bot_id": bot_id, "backends": backends_info})
+            return
+
+        if path == "/api/plugins":
+            bot_id = (query.get("bot_id", [DEFAULT_BOT_ID])[0] or DEFAULT_BOT_ID).strip()
+            try:
+                res = node.server_mgr.list_plugins(bot_id=bot_id)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(res)
             return
 
         self._send_json({"ok": False, "error": "not_found"}, status=HTTPStatus.NOT_FOUND)
@@ -1843,23 +2862,120 @@ class MobileNodeRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/server/config":
+            bot_id = str(payload.get("bot_id") or DEFAULT_BOT_ID).strip()
             try:
-                redacted = node.server_mgr.save_config(payload)
+                redacted = node.server_mgr.save_config(payload, bot_id=bot_id)
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
-            self._send_json({"ok": True, "config": redacted})
+            self._send_json({"ok": True, "config": redacted, "bots": node.server_mgr.list_bots()})
             return
 
-        if path == "/api/server/start":
-            ok, msg, srv = node.server_mgr.start()
+        if path in ("/api/server/start", "/api/bots/start"):
+            bot_id = str(payload.get("bot_id") or DEFAULT_BOT_ID).strip()
+            try:
+                ok, msg, srv = node.server_mgr.start(bot_id=bot_id)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
             status_code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
-            self._send_json({"ok": ok, "message": msg, "server": srv}, status=status_code)
+            self._send_json(
+                {"ok": ok, "message": msg, "server": srv, "bots": node.server_mgr.list_bots()},
+                status=status_code,
+            )
             return
 
-        if path == "/api/server/stop":
-            srv = node.server_mgr.stop()
-            self._send_json({"ok": True, "server": srv})
+        if path in ("/api/server/stop", "/api/bots/stop"):
+            bot_id = str(payload.get("bot_id") or DEFAULT_BOT_ID).strip()
+            try:
+                srv = node.server_mgr.stop(bot_id=bot_id)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "server": srv, "bots": node.server_mgr.list_bots()})
+            return
+
+        if path in ("/api/server/restart", "/api/bots/restart"):
+            bot_id = str(payload.get("bot_id") or DEFAULT_BOT_ID).strip()
+            try:
+                ok, msg, srv = node.server_mgr.restart(bot_id=bot_id)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            status_code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+            self._send_json(
+                {"ok": ok, "message": msg, "server": srv, "bots": node.server_mgr.list_bots()},
+                status=status_code,
+            )
+            return
+
+        if path == "/api/bots":
+            try:
+                created = node.server_mgr.create_bot(payload)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, **created})
+            return
+
+        if path == "/api/bots/update":
+            bot_id = str(payload.get("bot_id") or DEFAULT_BOT_ID).strip()
+            try:
+                cfg = node.server_mgr.save_config(payload, bot_id=bot_id)
+                bot_info = node.server_mgr.bot_summary(bot_id)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "bot": bot_info, "config": cfg, "bots": node.server_mgr.list_bots()})
+            return
+
+        if path == "/api/bots/delete":
+            bot_id = str(payload.get("bot_id") or "").strip()
+            try:
+                bots_after = node.server_mgr.delete_bot(bot_id)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "bots": bots_after})
+            return
+
+        if path == "/api/plugins/toggle":
+            bot_id = str(payload.get("bot_id") or DEFAULT_BOT_ID).strip()
+            plugin_id = str(payload.get("plugin_id") or "").strip()
+            if "enabled" not in payload:
+                self._send_json({"ok": False, "error": "enabled_required"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                res = node.server_mgr.toggle_plugin(
+                    plugin_id=plugin_id,
+                    enabled=bool(payload["enabled"]),
+                    bot_id=bot_id,
+                )
+            except FileNotFoundError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                return
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(res)
+            return
+
+        if path == "/api/plugins/settings":
+            bot_id = str(payload.get("bot_id") or DEFAULT_BOT_ID).strip()
+            agent_disc = payload["agent_discovery"] if "agent_discovery" in payload else None
+            plugin_id = str(payload["plugin_id"]).strip() if "plugin_id" in payload and payload["plugin_id"] is not None else None
+            p_conf = payload.get("config") if "config" in payload else None
+            try:
+                res = node.server_mgr.update_plugin_settings(
+                    bot_id=bot_id,
+                    agent_discovery=None if agent_disc is None else bool(agent_disc),
+                    plugin_id=plugin_id,
+                    config=p_conf,
+                )
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(res)
             return
 
         self._send_json({"ok": False, "error": "not_found"}, status=HTTPStatus.NOT_FOUND)

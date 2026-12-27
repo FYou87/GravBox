@@ -15,10 +15,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Proxy
 import java.net.URI
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class LocalBotStatus(
+    val botId: String = "default",
     val running: Boolean = false,
     val pid: Int? = null,
     val exitCode: Int? = null,
@@ -26,6 +28,62 @@ data class LocalBotStatus(
     val configExists: Boolean = false,
     val botPyExists: Boolean = false,
     val hasAppSecret: Boolean = false,
+    val needsRestart: Boolean = false,
+)
+
+data class ManagedBotSummary(
+    val botId: String = "default",
+    val isDefault: Boolean = true,
+    val name: String = "Primary Bot",
+    val botHandle: String = "",
+    val backend: String = "agy",
+    val appId: String = "",
+    val hasAppSecret: Boolean = false,
+    val hasApiKey: Boolean = false,
+    val ownerOpenIds: List<String> = emptyList(),
+    val unifiedBrain: Boolean = false,
+    val androidGatewayEnabled: Boolean = false,
+    val androidGatewayPort: Int = 8766,
+    val running: Boolean = false,
+    val pid: Int? = null,
+    val exitCode: Int? = null,
+    val uptimeSecs: Long? = null,
+    val configExists: Boolean = false,
+    val needsRestart: Boolean = false,
+    val pluginsEnabledCount: Int = 0,
+    val pluginsTotalCount: Int = 0,
+) {
+    val isConfigReady: Boolean
+        get() = configExists && appId.isNotBlank() && hasAppSecret
+}
+
+data class BackendProbeInfo(
+    val id: String,
+    val displayName: String,
+    val installed: Boolean = false,
+    val binPath: String = "",
+    val authReady: Boolean = false,
+    val authStatus: String = "unknown",
+    val authDetail: String = "",
+    val hasApiKey: Boolean = false,
+    val apiKeyEnv: String = "",
+    val oauthCmd: String = "",
+    val installCmd: String = "",
+)
+
+data class LocalPluginInfo(
+    val id: String,
+    val name: String,
+    val version: String = "1.0.0",
+    val scope: String = "owner",
+    val commands: List<String> = emptyList(),
+    val description: String = "",
+    val hasAgentInstructions: Boolean = false,
+    val installed: Boolean = false,
+    val hasTemplate: Boolean = false,
+    val enabled: Boolean = false,
+    val source: String = "builtin",
+    val configJson: String = "{}",
 )
 
 data class LocalEnvStatus(
@@ -46,26 +104,36 @@ data class LocalNodeState(
     val appVersion: String = "",
     val platform: String = "",
     val server: LocalBotStatus = LocalBotStatus(),
+    val bots: List<ManagedBotSummary> = emptyList(),
+    val runningBotsCount: Int = 0,
+    val knownOwnerOpenIds: List<String> = emptyList(),
     val environment: LocalEnvStatus = LocalEnvStatus(),
     val recentLogs: List<String> = emptyList(),
     val error: String = "",
 )
 
 data class LocalServerConfig(
+    val botId: String = "default",
+    val name: String = "Primary Bot",
+    val botHandle: String = "",
     val sandboxMode: String = "local",
     val backend: String = "agy",
     val appId: String = "",
     val hasAppSecret: Boolean = false,
+    val hasApiKey: Boolean = false,
+    val apiKeyEnv: String = "",
     val unifiedBrain: Boolean = false,
     val ownerOpenIds: List<String> = emptyList(),
     val androidGatewayEnabled: Boolean = false,
     val androidGatewayPort: Int = 8766,
     val androidGatewayPublicWsUrl: String = "",
+    val agentDiscovery: Boolean = true,
 )
 
 data class LocalServerConfigResult(
     val ok: Boolean,
     val config: LocalServerConfig = LocalServerConfig(),
+    val bots: List<ManagedBotSummary>? = null,
     val error: String = "",
 )
 
@@ -73,11 +141,38 @@ data class LocalServerActionResult(
     val ok: Boolean,
     val message: String = "",
     val server: LocalBotStatus? = null,
+    val bots: List<ManagedBotSummary>? = null,
     val mode: String? = null,
+)
+
+data class LocalBotMutationResult(
+    val ok: Boolean,
+    val bot: ManagedBotSummary? = null,
+    val config: LocalServerConfig? = null,
+    val bots: List<ManagedBotSummary> = emptyList(),
+    val error: String = "",
+)
+
+data class LocalBackendsResult(
+    val ok: Boolean,
+    val botId: String = "default",
+    val backends: List<BackendProbeInfo> = emptyList(),
+    val error: String = "",
+)
+
+data class LocalPluginsResult(
+    val ok: Boolean,
+    val botId: String = "default",
+    val botRunning: Boolean = false,
+    val needsRestart: Boolean = false,
+    val agentDiscovery: Boolean = true,
+    val plugins: List<LocalPluginInfo> = emptyList(),
+    val error: String = "",
 )
 
 data class LocalLogsResult(
     val ok: Boolean,
+    val botId: String = "default",
     val running: Boolean = false,
     val pid: Int? = null,
     val logs: List<String> = emptyList(),
@@ -93,12 +188,13 @@ sealed class TermuxLaunchResult {
 
 /**
  * Loopback HTTP bridge (127.0.0.1:8765) and Termux RUN_COMMAND launcher for Phone Server mode
- * (local GravBox Feishu server & control daemon running inside Termux on the same phone).
+ * (local multi-bot GravBox Feishu server, backend auth probes, and plugin manager running inside Termux).
  */
 object LocalServerClient {
     const val DEFAULT_HOST = "127.0.0.1"
     const val DEFAULT_PORT = 8765
     const val BASE_URL = "http://$DEFAULT_HOST:$DEFAULT_PORT"
+    const val DEFAULT_BOT_ID = "default"
 
     const val TERMUX_PACKAGE = "com.termux"
     const val TERMUX_API_PACKAGE = "com.termux.api"
@@ -132,8 +228,8 @@ object LocalServerClient {
 
     private val actionHttpClient: OkHttpClient by lazy {
         probeHttpClient.newBuilder()
-            .readTimeout(8, TimeUnit.SECONDS)
-            .callTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
             .build()
     }
 
@@ -179,8 +275,32 @@ object LocalServerClient {
             )
         }
 
-        val serverObj = obj.optJSONObject("server")
-        val envObj = obj.optJSONObject("environment")
+        val serverStatus = parseBotStatus(obj.optJSONObject("server"))
+        val envStatus = parseEnvStatus(obj.optJSONObject("environment"))
+        val parsedBots = parseBotsArray(obj.optJSONArray("bots"))
+        val effectiveBots = if (parsedBots.isNotEmpty()) {
+            parsedBots
+        } else {
+            listOf(
+                ManagedBotSummary(
+                    botId = DEFAULT_BOT_ID,
+                    isDefault = true,
+                    name = "Primary Bot",
+                    hasAppSecret = serverStatus.hasAppSecret,
+                    running = serverStatus.running,
+                    pid = serverStatus.pid,
+                    exitCode = serverStatus.exitCode,
+                    uptimeSecs = serverStatus.uptimeSecs,
+                    configExists = serverStatus.configExists,
+                    needsRestart = serverStatus.needsRestart,
+                ),
+            )
+        }
+        val runningCount = if (obj.has("running_bots_count")) {
+            obj.optInt("running_bots_count", 0)
+        } else {
+            effectiveBots.count { it.running }
+        }
 
         return LocalNodeState(
             reachable = true,
@@ -191,8 +311,11 @@ object LocalServerClient {
             paused = obj.optBoolean("paused", false),
             appVersion = optCleanString(obj, "app_version", ""),
             platform = optCleanString(obj, "platform", ""),
-            server = parseBotStatus(serverObj),
-            environment = parseEnvStatus(envObj),
+            server = serverStatus,
+            bots = effectiveBots,
+            runningBotsCount = runningCount,
+            knownOwnerOpenIds = parseStringList(obj.optJSONArray("known_owner_open_ids")),
+            environment = envStatus,
             recentLogs = parseStringList(obj.optJSONArray("recent_logs")),
             error = optCleanString(obj, "last_error", ""),
         )
@@ -212,7 +335,14 @@ object LocalServerClient {
         }
 
         val cfgObj = obj.optJSONObject("config") ?: obj
+        val parsed = parseConfigObject(cfgObj)
+        val botsArr = obj.optJSONArray("bots")?.let { parseBotsArray(it) }
+        return LocalServerConfigResult(ok = true, config = parsed, bots = botsArr)
+    }
+
+    private fun parseConfigObject(cfgObj: JSONObject): LocalServerConfig {
         val agObj = cfgObj.optJSONObject("android_gateway")
+        val plugObj = cfgObj.optJSONObject("plugins")
 
         val owners: List<String> = when {
             cfgObj.optJSONArray("owner_open_ids") != null ->
@@ -240,18 +370,24 @@ object LocalServerClient {
         val agPublicWsUrl = agObj?.let { optCleanString(it, "public_ws_url", "").trim() }
             ?: optCleanString(cfgObj, "android_gateway_public_ws_url", "").trim()
 
-        val parsed = LocalServerConfig(
+        val botId = optCleanString(cfgObj, "bot_id", DEFAULT_BOT_ID).trim().ifBlank { DEFAULT_BOT_ID }
+        return LocalServerConfig(
+            botId = botId,
+            name = optCleanString(cfgObj, "name", if (botId == DEFAULT_BOT_ID) "Primary Bot" else botId).trim(),
+            botHandle = optCleanString(cfgObj, "bot_handle", "").trim(),
             sandboxMode = optCleanString(cfgObj, "sandbox_mode", "local").trim().ifBlank { "local" },
             backend = backend,
             appId = optCleanString(cfgObj, "app_id", "").trim(),
             hasAppSecret = cfgObj.optBoolean("has_app_secret", false),
+            hasApiKey = cfgObj.optBoolean("has_api_key", false),
+            apiKeyEnv = optCleanString(cfgObj, "api_key_env", "").trim(),
             unifiedBrain = cfgObj.optBoolean("unified_brain", false),
             ownerOpenIds = owners,
             androidGatewayEnabled = agEnabled,
             androidGatewayPort = agPort,
             androidGatewayPublicWsUrl = agPublicWsUrl,
+            agentDiscovery = plugObj?.optBoolean("agent_discovery", true) ?: true,
         )
-        return LocalServerConfigResult(ok = true, config = parsed)
     }
 
     fun buildSaveConfigPayload(
@@ -263,6 +399,10 @@ object LocalServerClient {
         androidGatewayEnabled: Boolean = false,
         androidGatewayPort: Int = 8766,
         androidGatewayPublicWsUrl: String = "",
+        botId: String = DEFAULT_BOT_ID,
+        name: String? = null,
+        botHandle: String? = null,
+        apiKey: String? = null,
     ): JSONObject {
         val normalizedBackend = backend.trim().lowercase(Locale.US).ifBlank { "agy" }
         val ownersArray = JSONArray()
@@ -277,6 +417,7 @@ object LocalServerClient {
             .put("public_ws_url", androidGatewayPublicWsUrl.trim())
 
         val payload = JSONObject()
+            .put("bot_id", botId.trim().ifBlank { DEFAULT_BOT_ID })
             .put("sandbox_mode", "local")
             .put("backend", normalizedBackend)
             .put("app_id", appId.trim())
@@ -284,11 +425,132 @@ object LocalServerClient {
             .put("owner_open_ids", ownersArray)
             .put("android_gateway", gatewayObj)
 
+        val trimmedName = name?.trim().orEmpty()
+        if (trimmedName.isNotEmpty()) {
+            payload.put("name", trimmedName)
+        }
+        if (botHandle != null) {
+            payload.put("bot_handle", botHandle.trim())
+        }
         val trimmedSecret = appSecret?.trim().orEmpty()
         if (trimmedSecret.isNotEmpty()) {
             payload.put("app_secret", trimmedSecret)
         }
+        val trimmedApiKey = apiKey?.trim().orEmpty()
+        if (trimmedApiKey.isNotEmpty()) {
+            payload.put("api_key", trimmedApiKey)
+        }
         return payload
+    }
+
+    fun parseBackendsJson(rawJson: String): LocalBackendsResult {
+        val obj = try {
+            JSONObject(rawJson)
+        } catch (_: Exception) {
+            return LocalBackendsResult(ok = false, error = "invalid_json")
+        }
+        if (obj.has("ok") && !obj.optBoolean("ok", true)) {
+            return LocalBackendsResult(ok = false, error = optCleanString(obj, "error", "backends_error"))
+        }
+        val arr = obj.optJSONArray("backends")
+        val list = ArrayList<BackendProbeInfo>()
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val b = arr.optJSONObject(i) ?: continue
+                val id = optCleanString(b, "id", "").trim()
+                if (id.isEmpty()) continue
+                list.add(
+                    BackendProbeInfo(
+                        id = id,
+                        displayName = optCleanString(b, "display_name", id),
+                        installed = b.optBoolean("installed", false),
+                        binPath = optCleanString(b, "bin_path", ""),
+                        authReady = b.optBoolean("auth_ready", false),
+                        authStatus = optCleanString(b, "auth_status", "unknown"),
+                        authDetail = optCleanString(b, "auth_detail", ""),
+                        hasApiKey = b.optBoolean("has_api_key", false),
+                        apiKeyEnv = optCleanString(b, "api_key_env", ""),
+                        oauthCmd = optCleanString(b, "oauth_cmd", ""),
+                        installCmd = optCleanString(b, "install_cmd", ""),
+                    ),
+                )
+            }
+        }
+        return LocalBackendsResult(
+            ok = true,
+            botId = optCleanString(obj, "bot_id", DEFAULT_BOT_ID),
+            backends = list,
+        )
+    }
+
+    fun parsePluginsJson(rawJson: String): LocalPluginsResult {
+        val obj = try {
+            JSONObject(rawJson)
+        } catch (_: Exception) {
+            return LocalPluginsResult(ok = false, error = "invalid_json")
+        }
+        if (obj.has("ok") && !obj.optBoolean("ok", true)) {
+            return LocalPluginsResult(ok = false, error = optCleanString(obj, "error", "plugins_error"))
+        }
+        val arr = obj.optJSONArray("plugins")
+        val list = ArrayList<LocalPluginInfo>()
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val p = arr.optJSONObject(i) ?: continue
+                val id = optCleanString(p, "id", "").trim()
+                if (id.isEmpty()) continue
+                val cfgObj = p.optJSONObject("config")
+                val cfgPretty = if (cfgObj != null && cfgObj.length() > 0) cfgObj.toString(2) else "{}"
+                list.add(
+                    LocalPluginInfo(
+                        id = id,
+                        name = optCleanString(p, "name", id),
+                        version = optCleanString(p, "version", "1.0.0"),
+                        scope = optCleanString(p, "scope", "owner").lowercase(Locale.US),
+                        commands = parseStringList(p.optJSONArray("commands")),
+                        description = optCleanString(p, "description", ""),
+                        hasAgentInstructions = p.optBoolean("has_agent_instructions", false),
+                        installed = p.optBoolean("installed", false),
+                        hasTemplate = p.optBoolean("has_template", false),
+                        enabled = p.optBoolean("enabled", false),
+                        source = optCleanString(p, "source", "builtin"),
+                        configJson = cfgPretty,
+                    ),
+                )
+            }
+        }
+        return LocalPluginsResult(
+            ok = true,
+            botId = optCleanString(obj, "bot_id", DEFAULT_BOT_ID),
+            botRunning = obj.optBoolean("bot_running", false),
+            needsRestart = obj.optBoolean("needs_restart", false),
+            agentDiscovery = obj.optBoolean("agent_discovery", true),
+            plugins = list,
+        )
+    }
+
+    fun parseBotMutationJson(rawJson: String, httpOk: Boolean): LocalBotMutationResult {
+        val obj = try {
+            JSONObject(rawJson)
+        } catch (_: Exception) {
+            return LocalBotMutationResult(ok = false, error = "invalid_json")
+        }
+        val ok = obj.optBoolean("ok", httpOk)
+        if (!ok) {
+            return LocalBotMutationResult(
+                ok = false,
+                error = optCleanString(obj, "error", "request_failed"),
+            )
+        }
+        val botObj = obj.optJSONObject("bot")?.let { parseBotSummary(it) }
+        val cfgObj = obj.optJSONObject("config")?.let { parseConfigObject(it) }
+        val botsList = parseBotsArray(obj.optJSONArray("bots"))
+        return LocalBotMutationResult(
+            ok = true,
+            bot = botObj,
+            config = cfgObj,
+            bots = botsList,
+        )
     }
 
     fun parseLogsJson(rawJson: String): LocalLogsResult {
@@ -300,6 +562,7 @@ object LocalServerClient {
         val ok = obj.optBoolean("ok", true)
         return LocalLogsResult(
             ok = ok,
+            botId = optCleanString(obj, "bot_id", DEFAULT_BOT_ID),
             running = obj.optBoolean("running", false),
             pid = optNullableInt(obj, "pid"),
             logs = parseStringList(obj.optJSONArray("logs")),
@@ -322,11 +585,13 @@ object LocalServerClient {
         }
         val serverObj = obj.optJSONObject("server")
             ?: obj.optJSONObject("state")?.optJSONObject("server")
+        val botsArr = obj.optJSONArray("bots")?.let { parseBotsArray(it) }
         val mode = optCleanString(obj, "mode", "").ifBlank { null }
         return LocalServerActionResult(
             ok = ok,
             message = msg,
             server = serverObj?.let { parseBotStatus(it) },
+            bots = botsArr,
             mode = mode,
         )
     }
@@ -361,11 +626,13 @@ object LocalServerClient {
     }
 
     suspend fun fetchConfig(
+        botId: String = DEFAULT_BOT_ID,
         baseUrl: String = BASE_URL,
     ): LocalServerConfigResult = withContext(Dispatchers.IO) {
         val cleanBase = baseUrl.trimEnd('/')
+        val qBot = URLEncoder.encode(botId.ifBlank { DEFAULT_BOT_ID }, "UTF-8")
         val request = Request.Builder()
-            .url("$cleanBase/api/server/config")
+            .url("$cleanBase/api/server/config?bot_id=$qBot")
             .get()
             .build()
         try {
@@ -397,6 +664,10 @@ object LocalServerClient {
         androidGatewayEnabled: Boolean = false,
         androidGatewayPort: Int = 8766,
         androidGatewayPublicWsUrl: String = "",
+        botId: String = DEFAULT_BOT_ID,
+        name: String? = null,
+        botHandle: String? = null,
+        apiKey: String? = null,
         baseUrl: String = BASE_URL,
     ): LocalServerConfigResult = withContext(Dispatchers.IO) {
         val normalizedBackend = backend.trim().lowercase(Locale.US)
@@ -415,6 +686,10 @@ object LocalServerClient {
             androidGatewayEnabled = androidGatewayEnabled,
             androidGatewayPort = androidGatewayPort,
             androidGatewayPublicWsUrl = androidGatewayPublicWsUrl,
+            botId = botId,
+            name = name,
+            botHandle = botHandle,
+            apiKey = apiKey,
         )
         val cleanBase = baseUrl.trimEnd('/')
         val request = Request.Builder()
@@ -441,14 +716,215 @@ object LocalServerClient {
         }
     }
 
+    suspend fun createBot(
+        name: String,
+        backend: String,
+        appId: String = "",
+        appSecret: String? = null,
+        apiKey: String? = null,
+        botHandle: String = "",
+        ownerOpenIds: List<String> = emptyList(),
+        unifiedBrain: Boolean = false,
+        androidGatewayEnabled: Boolean = false,
+        androidGatewayPort: Int = 8766,
+        baseUrl: String = BASE_URL,
+    ): LocalBotMutationResult = withContext(Dispatchers.IO) {
+        val normalizedBackend = backend.trim().lowercase(Locale.US).ifBlank { "agy" }
+        val payload = buildSaveConfigPayload(
+            appId = appId,
+            appSecret = appSecret,
+            backend = normalizedBackend,
+            unifiedBrain = unifiedBrain,
+            ownerOpenIds = ownerOpenIds,
+            androidGatewayEnabled = androidGatewayEnabled,
+            androidGatewayPort = androidGatewayPort,
+            botId = "",
+            name = name,
+            botHandle = botHandle,
+            apiKey = apiKey,
+        ).apply {
+            remove("bot_id")
+        }
+        val cleanBase = baseUrl.trimEnd('/')
+        val request = Request.Builder()
+            .url("$cleanBase/api/bots")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        try {
+            actionHttpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                parseBotMutationJson(body, httpOk = resp.isSuccessful)
+            }
+        } catch (e: Exception) {
+            LocalBotMutationResult(
+                ok = false,
+                error = e.message?.take(120) ?: e.javaClass.simpleName,
+            )
+        }
+    }
+
+    suspend fun deleteBot(
+        botId: String,
+        baseUrl: String = BASE_URL,
+    ): LocalBotMutationResult = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trimEnd('/')
+        val payload = JSONObject().put("bot_id", botId.trim())
+        val request = Request.Builder()
+            .url("$cleanBase/api/bots/delete")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        try {
+            actionHttpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                parseBotMutationJson(body, httpOk = resp.isSuccessful)
+            }
+        } catch (e: Exception) {
+            LocalBotMutationResult(
+                ok = false,
+                error = e.message?.take(120) ?: e.javaClass.simpleName,
+            )
+        }
+    }
+
+    suspend fun fetchBackends(
+        botId: String = DEFAULT_BOT_ID,
+        refresh: Boolean = false,
+        baseUrl: String = BASE_URL,
+    ): LocalBackendsResult = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trimEnd('/')
+        val qBot = URLEncoder.encode(botId.ifBlank { DEFAULT_BOT_ID }, "UTF-8")
+        val ref = if (refresh) "&refresh=1" else ""
+        val request = Request.Builder()
+            .url("$cleanBase/api/backends?bot_id=$qBot$ref")
+            .get()
+            .build()
+        try {
+            actionHttpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext LocalBackendsResult(ok = false, error = "http_${resp.code}")
+                }
+                parseBackendsJson(body)
+            }
+        } catch (e: Exception) {
+            LocalBackendsResult(
+                ok = false,
+                error = e.message?.take(120) ?: e.javaClass.simpleName,
+            )
+        }
+    }
+
+    suspend fun fetchPlugins(
+        botId: String = DEFAULT_BOT_ID,
+        baseUrl: String = BASE_URL,
+    ): LocalPluginsResult = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trimEnd('/')
+        val qBot = URLEncoder.encode(botId.ifBlank { DEFAULT_BOT_ID }, "UTF-8")
+        val request = Request.Builder()
+            .url("$cleanBase/api/plugins?bot_id=$qBot")
+            .get()
+            .build()
+        try {
+            probeHttpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext LocalPluginsResult(ok = false, error = "http_${resp.code}")
+                }
+                parsePluginsJson(body)
+            }
+        } catch (e: Exception) {
+            LocalPluginsResult(
+                ok = false,
+                error = e.message?.take(120) ?: e.javaClass.simpleName,
+            )
+        }
+    }
+
+    suspend fun togglePlugin(
+        pluginId: String,
+        enabled: Boolean,
+        botId: String = DEFAULT_BOT_ID,
+        baseUrl: String = BASE_URL,
+    ): LocalPluginsResult = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trimEnd('/')
+        val payload = JSONObject()
+            .put("bot_id", botId.ifBlank { DEFAULT_BOT_ID })
+            .put("plugin_id", pluginId.trim())
+            .put("enabled", enabled)
+        val request = Request.Builder()
+            .url("$cleanBase/api/plugins/toggle")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        try {
+            actionHttpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                val parsed = parsePluginsJson(body)
+                if (!resp.isSuccessful) {
+                    return@withContext LocalPluginsResult(
+                        ok = false,
+                        error = parsed.error.ifBlank { "http_${resp.code}" },
+                    )
+                }
+                parsed
+            }
+        } catch (e: Exception) {
+            LocalPluginsResult(
+                ok = false,
+                error = e.message?.take(120) ?: e.javaClass.simpleName,
+            )
+        }
+    }
+
+    suspend fun updatePluginSettings(
+        botId: String = DEFAULT_BOT_ID,
+        agentDiscovery: Boolean? = null,
+        pluginId: String? = null,
+        configObj: JSONObject? = null,
+        baseUrl: String = BASE_URL,
+    ): LocalPluginsResult = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trimEnd('/')
+        val payload = JSONObject().put("bot_id", botId.ifBlank { DEFAULT_BOT_ID })
+        if (agentDiscovery != null) {
+            payload.put("agent_discovery", agentDiscovery)
+        }
+        if (pluginId != null && configObj != null) {
+            payload.put("plugin_id", pluginId.trim())
+            payload.put("config", configObj)
+        }
+        val request = Request.Builder()
+            .url("$cleanBase/api/plugins/settings")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        try {
+            actionHttpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                val parsed = parsePluginsJson(body)
+                if (!resp.isSuccessful) {
+                    return@withContext LocalPluginsResult(
+                        ok = false,
+                        error = parsed.error.ifBlank { "http_${resp.code}" },
+                    )
+                }
+                parsed
+            }
+        } catch (e: Exception) {
+            LocalPluginsResult(
+                ok = false,
+                error = e.message?.take(120) ?: e.javaClass.simpleName,
+            )
+        }
+    }
+
     suspend fun fetchLogs(
         baseUrl: String = BASE_URL,
         limit: Int = 120,
+        botId: String = DEFAULT_BOT_ID,
     ): LocalLogsResult = withContext(Dispatchers.IO) {
         val cleanBase = baseUrl.trimEnd('/')
         val safeLimit = limit.coerceIn(1, 200)
+        val qBot = URLEncoder.encode(botId.ifBlank { DEFAULT_BOT_ID }, "UTF-8")
         val request = Request.Builder()
-            .url("$cleanBase/api/server/logs?limit=$safeLimit")
+            .url("$cleanBase/api/server/logs?bot_id=$qBot&limit=$safeLimit")
             .get()
             .build()
         try {
@@ -467,11 +943,35 @@ object LocalServerClient {
         }
     }
 
-    suspend fun startServer(baseUrl: String = BASE_URL): LocalServerActionResult =
-        postJsonAction(baseUrl = baseUrl, path = "/api/server/start", payload = JSONObject())
+    suspend fun startServer(
+        botId: String = DEFAULT_BOT_ID,
+        baseUrl: String = BASE_URL,
+    ): LocalServerActionResult =
+        postJsonAction(
+            baseUrl = baseUrl,
+            path = "/api/server/start",
+            payload = JSONObject().put("bot_id", botId.ifBlank { DEFAULT_BOT_ID }),
+        )
 
-    suspend fun stopServer(baseUrl: String = BASE_URL): LocalServerActionResult =
-        postJsonAction(baseUrl = baseUrl, path = "/api/server/stop", payload = JSONObject())
+    suspend fun stopServer(
+        botId: String = DEFAULT_BOT_ID,
+        baseUrl: String = BASE_URL,
+    ): LocalServerActionResult =
+        postJsonAction(
+            baseUrl = baseUrl,
+            path = "/api/server/stop",
+            payload = JSONObject().put("bot_id", botId.ifBlank { DEFAULT_BOT_ID }),
+        )
+
+    suspend fun restartServer(
+        botId: String = DEFAULT_BOT_ID,
+        baseUrl: String = BASE_URL,
+    ): LocalServerActionResult =
+        postJsonAction(
+            baseUrl = baseUrl,
+            path = "/api/server/restart",
+            payload = JSONObject().put("bot_id", botId.ifBlank { DEFAULT_BOT_ID }),
+        )
 
     suspend fun setMode(mode: String, baseUrl: String = BASE_URL): LocalServerActionResult {
         val normalized = mode.trim().lowercase(Locale.US)
@@ -531,22 +1031,34 @@ object LocalServerClient {
         ContextCompat.checkSelfPermission(context, TERMUX_RUN_COMMAND_PERMISSION) ==
             PackageManager.PERMISSION_GRANTED
 
-    fun buildTermuxRunCommandIntent(): Intent = Intent().apply {
+    fun buildTermuxRunCommandIntent(
+        command: String = TERMUX_LAUNCH_CMD,
+        background: Boolean = true,
+    ): Intent = Intent().apply {
         action = TERMUX_RUN_COMMAND_ACTION
         setClassName(TERMUX_PACKAGE, TERMUX_RUN_COMMAND_SERVICE)
         putExtra("com.termux.RUN_COMMAND_PATH", TERMUX_BASH_PATH)
         putExtra(
             "com.termux.RUN_COMMAND_ARGUMENTS",
-            arrayOf("-lc", TERMUX_LAUNCH_CMD),
+            arrayOf("-lc", command),
         )
-        putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
+        putExtra("com.termux.RUN_COMMAND_BACKGROUND", background)
     }
 
-    fun launchTermuxNode(context: Context): TermuxLaunchResult {
+    fun launchTermuxCommand(
+        context: Context,
+        command: String,
+        background: Boolean = false,
+    ): TermuxLaunchResult {
         if (!isPackageInstalled(context, TERMUX_PACKAGE)) {
             return TermuxLaunchResult.NotInstalled
         }
-        val intent = buildTermuxRunCommandIntent()
+        val wrapped = if (background) {
+            command
+        } else {
+            "export PATH=\"\$HOME/.local/bin:\$PREFIX/bin:\$PATH\"; $command; echo ''; read -n 1 -s -r -p 'Press any key to close...'"
+        }
+        val intent = buildTermuxRunCommandIntent(command = wrapped, background = background)
         return try {
             val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -565,6 +1077,9 @@ object LocalServerClient {
         }
     }
 
+    fun launchTermuxNode(context: Context): TermuxLaunchResult =
+        launchTermuxCommand(context, TERMUX_LAUNCH_CMD, background = true)
+
     fun openTermuxApp(context: Context): Boolean {
         val launchIntent = context.packageManager.getLaunchIntentForPackage(TERMUX_PACKAGE)
             ?: return false
@@ -572,9 +1087,46 @@ object LocalServerClient {
         return runCatching { context.startActivity(launchIntent) }.isSuccess
     }
 
+    private fun parseBotsArray(arr: JSONArray?): List<ManagedBotSummary> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<ManagedBotSummary>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            out.add(parseBotSummary(obj))
+        }
+        return out
+    }
+
+    private fun parseBotSummary(obj: JSONObject): ManagedBotSummary {
+        val botId = optCleanString(obj, "bot_id", DEFAULT_BOT_ID).trim().ifBlank { DEFAULT_BOT_ID }
+        return ManagedBotSummary(
+            botId = botId,
+            isDefault = obj.optBoolean("is_default", botId == DEFAULT_BOT_ID),
+            name = optCleanString(obj, "name", if (botId == DEFAULT_BOT_ID) "Primary Bot" else botId),
+            botHandle = optCleanString(obj, "bot_handle", ""),
+            backend = optCleanString(obj, "backend", "agy").lowercase(Locale.US).ifBlank { "agy" },
+            appId = optCleanString(obj, "app_id", ""),
+            hasAppSecret = obj.optBoolean("has_app_secret", false),
+            hasApiKey = obj.optBoolean("has_api_key", false),
+            ownerOpenIds = parseStringList(obj.optJSONArray("owner_open_ids")),
+            unifiedBrain = obj.optBoolean("unified_brain", false),
+            androidGatewayEnabled = obj.optBoolean("android_gateway_enabled", false),
+            androidGatewayPort = (optNullableInt(obj, "android_gateway_port") ?: 8766).coerceIn(1, 65535),
+            running = obj.optBoolean("running", false),
+            pid = optNullableInt(obj, "pid"),
+            exitCode = optNullableInt(obj, "exit_code"),
+            uptimeSecs = optNullableLong(obj, "uptime_secs"),
+            configExists = obj.optBoolean("config_exists", false),
+            needsRestart = obj.optBoolean("needs_restart", false),
+            pluginsEnabledCount = obj.optInt("plugins_enabled_count", 0),
+            pluginsTotalCount = obj.optInt("plugins_total_count", 0),
+        )
+    }
+
     private fun parseBotStatus(obj: JSONObject?): LocalBotStatus {
         if (obj == null) return LocalBotStatus()
         return LocalBotStatus(
+            botId = optCleanString(obj, "bot_id", DEFAULT_BOT_ID),
             running = obj.optBoolean("running", false),
             pid = optNullableInt(obj, "pid"),
             exitCode = optNullableInt(obj, "exit_code"),
@@ -582,6 +1134,7 @@ object LocalServerClient {
             configExists = obj.optBoolean("config_exists", false),
             botPyExists = obj.optBoolean("bot_py_exists", false),
             hasAppSecret = obj.optBoolean("has_app_secret", false),
+            needsRestart = obj.optBoolean("needs_restart", false),
         )
     }
 

@@ -13,8 +13,9 @@ class Tr(val zh: Boolean) {
     val tabPerms: String get() = t("Perms", "权限")
     val tabAudit: String get() = t("Audit", "审计")
 
-    // Floating dock — Server mode (2 items)
-    val tabServerSetup: String get() = t("Setup", "配置")
+    // Floating dock — Server mode (3 items: Bots / Plugins / Logs)
+    val tabServerSetup: String get() = t("Bots", "机器人")
+    val tabServerPlugins: String get() = t("Plugins", "插件")
     val tabServerLogs: String get() = t("Logs", "日志")
 
     // Top bar utility pills
@@ -25,6 +26,7 @@ class Tr(val zh: Boolean) {
 
     // Top bar 1-word status capsules
     val pillBotRunning: String get() = t("Running", "运行中")
+    fun pillBotsRunning(count: Int): String = if (count <= 1) pillBotRunning else t("$count On", "${count}运行")
     val pillEngineReady: String get() = t("Ready", "已就绪")
     val pillEngineOff: String get() = t("Offline", "未启动")
 
@@ -278,4 +280,128 @@ class Tr(val zh: Boolean) {
         )
 
     fun logsCount(count: Int): String = t("$count lines", "共 $count 行")
+
+    // Multi-Bot Management
+    val botsListTitle: String get() = t("Bot Instances", "多 Bot 实例")
+    fun botsListSubtitle(running: Int, total: Int): String =
+        t("$running of $total running · shared group bus", "运行中 $running / $total · 自动共享群协作总线")
+    val addBotAction: String get() = t("Add Bot", "添加 Bot")
+    val addBotDialogTitle: String get() = t("New Feishu Bot", "新增飞书机器人")
+    val addBotDialogDesc: String
+        get() = t(
+            "Create an isolated bot instance with its own Feishu credentials, workspace, and plugin toggles.",
+            "创建独立 Bot 实例，隔离飞书凭证、工作区与插件开关，同群自动支持多 Bot 协作。",
+        )
+    val botNameLabel: String get() = t("Bot Name", "机器人名称")
+    val botNamePlaceholder: String get() = t("e.g. Claude Dev Bot", "例如：Claude 研发助手")
+    val botHandleLabel: String get() = t("Group Handle (optional)", "群协作代号（可选）")
+    val botHandlePlaceholder: String get() = t("e.g. claude-dev", "例如：claude-dev（留空自动生成）")
+    val botHandleHint: String
+        get() = t(
+            "Used for multi-bot @handoff & /relay in shared Feishu groups.",
+            "用于在同群多 Bot 接棒与 /relay 协作中标识当前机器人。",
+        )
+    val primaryBotDefaultName: String get() = t("Primary Bot", "主机器人")
+    val badgePrimaryBot: String get() = t("Primary", "主")
+    val badgeNeedsRestart: String get() = t("Restart", "需重启")
+    val restartBotAction: String get() = t("Restart", "重启")
+    val saveAndRestartAction: String get() = t("Save & Restart", "保存并重启")
+    val selectBotAction: String get() = t("Edit", "配置")
+    val selectedBotBadge: String get() = t("Editing", "当前编辑")
+    val deleteBotAction: String get() = t("Delete", "删除")
+    val deleteBotDialogTitle: String get() = t("Delete Bot?", "确认删除该机器人？")
+    fun deleteBotDialogDesc(name: String): String =
+        t(
+            "Stop and permanently remove \"$name\" along with its local config and sessions.",
+            "将停止并永久删除「$name」及其本机配置与会话数据，无法恢复。",
+        )
+    val botCreatedHint: String get() = t("Bot created. Complete Feishu credentials below to start.", "已添加新机器人，请在下方补全飞书凭证后启动。")
+    val botDeletedHint: String get() = t("Bot deleted.", "机器人已删除。")
+    val botRestartedHint: String get() = t("Bot restarted.", "机器人已重启生效。")
+    val syncOwnersAction: String get() = t("Sync Owners", "同步管理员")
+    val syncOwnersAppliedHint: String get() = t("Synced known admin Open IDs.", "已同步本机已有管理员 Open ID。")
+    fun gatewayPortConflictHint(otherName: String, port: Int): String =
+        t(
+            "Note: \"$otherName\" also uses gateway port $port. Keep only one enabled or use another port.",
+            "提示：「$otherName」也开启了 $port 外设网关，建议同一端口只开一个 Bot。",
+        )
+
+    // Agent CLI Auth & API Key
+    val agentAuthTitle: String get() = t("Agent CLI & Auth", "Agent CLI 与授权状态")
+    val badgeCliReady: String get() = t("Authorized", "已授权")
+    val badgeCliApiKey: String get() = t("API Key", "已配 Key")
+    val badgeCliUnauth: String get() = t("Login Needed", "待授权")
+    val badgeCliMissing: String get() = t("Not Installed", "未安装")
+    val badgeCliChecking: String get() = t("Checking…", "检测中…")
+    val authLoginAction: String get() = t("Termux Login", "Termux 授权登录")
+    val installCliAction: String get() = t("Install CLI", "安装 CLI")
+    val recheckAuthAction: String get() = t("Recheck", "重检")
+    val authLaunchSentHint: String
+        get() = t(
+            "Opened Termux for login/install. Tap Recheck when done.",
+            "已拉起 Termux 执行授权/安装命令，完成后点「重检」。",
+        )
+    val authCmdCopiedHint: String
+        get() = t(
+            "Command copied to clipboard. Paste it in Termux.",
+            "已将命令复制到剪贴板，请切到 Termux 粘贴执行。",
+        )
+    fun apiKeyLabel(envName: String): String = t("API Key ($envName, optional)", "API Key（$envName，可选）")
+    val apiKeyConfiguredPlaceholder: String get() = t("Saved in .env — leave blank to keep", "已私密保存至 .env，留空保持不变")
+    val apiKeyEmptyPlaceholder: String get() = t("Paste API Key (written to 0600 .env)", "填入 API Key（写入 0600 私有 .env）")
+    val apiKeySavedHint: String get() = t("API Key configured privately for this bot.", "当前 Bot 已配置私有 API Key，不回显明文。")
+
+    // Plugin Management Tab
+    val pluginsTitle: String get() = t("Plugin Manager", "插件管理")
+    fun pluginsSummary(enabled: Int, total: Int): String =
+        t("$enabled of $total enabled for selected bot", "当前 Bot 已启用 $enabled / $total 个插件")
+    val pluginsBotSelectorLabel: String get() = t("Target Bot", "管理对象")
+    val pluginsAgentDiscoveryTitle: String get() = t("Agent Auto-Discovery", "允许 Agent 主动调用插件")
+    val pluginsAgentDiscoveryDesc: String
+        get() = t(
+            "Expose enabled plugin instructions to the LLM (strictly respecting Owner/All RBAC)",
+            "将已启用插件的能力与指令暴露给大模型（严格遵循 Owner/All 权限隔离）",
+        )
+    val pluginsRestartBanner: String
+        get() = t(
+            "Plugin changes saved. Restart this running bot to apply.",
+            "插件配置已保存，重启该运行中的 Bot 后生效。",
+        )
+    val pluginsBuiltinSection: String get() = t("Built-in Plugins", "官方内置插件")
+    val pluginsCustomSection: String get() = t("Custom Plugins", "自定义插件")
+    val pluginsEmptyNotice: String
+        get() = t(
+            "No plugins found under ~/GravBox/plugins/.",
+            "未在 ~/GravBox/plugins/ 目录发现插件文件。",
+        )
+    val pluginsOfflineNotice: String
+        get() = t(
+            "Local engine (127.0.0.1:8765) is offline. Launch it on Bots tab first.",
+            "本机引擎（127.0.0.1:8765）离线，请先在「机器人」页拉起引擎。",
+        )
+    val badgeScopeOwner: String get() = t("Owner", "仅管理员")
+    val badgeScopeAll: String get() = t("All", "全员/群聊")
+    val badgePluginTemplate: String get() = t("Template", "内置模板")
+    val badgePluginEnabled: String get() = t("Active", "已启用")
+    val badgePluginDisabled: String get() = t("Off", "已停用")
+    val pluginConfigAction: String get() = t("Config", "参数")
+    fun pluginConfigDialogTitle(name: String): String = t("Plugin Config · $name", "插件参数 · $name")
+    val pluginConfigDialogDesc: String
+        get() = t(
+            "Edit JSON object for plugins.config (secret fields shown as [REDACTED] stay preserved).",
+            "编辑 plugins.config 的 JSON 对象（[REDACTED] 占位符保持原密钥不变）。",
+        )
+    val pluginConfigInvalidJson: String get() = t("Invalid JSON object.", "JSON 格式不正确，需要是合法的 {} 对象。")
+    val pluginToggledHint: String get() = t("Plugin updated.", "插件状态已更新。")
+    val pluginConfigSavedHint: String get() = t("Plugin config saved.", "插件参数已保存。")
+
+    fun pluginFriendlyName(id: String, fallback: String): String = when (id.lowercase()) {
+        "android" -> t("Android Control", "手机操控 (android)")
+        "sysinfo" -> t("System Health", "系统状态 (sysinfo)")
+        "autochat" -> t("Multi-Bot Meeting", "多 Bot 开会互聊 (autochat)")
+        "daily_life" -> t("Daily Banter", "群聊日常冒泡 (daily_life)")
+        "evolve" -> t("Self-Evolve", "经验沉淀进化 (evolve)")
+        "desktop" -> t("Desktop Browser", "桌面浏览器控制 (desktop)")
+        else -> fallback
+    }
 }

@@ -669,6 +669,245 @@ class MobileNodeAndPWATests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertFalse(stop_res["server"]["running"])
 
+    def test_multi_bot_crud_isolation_secrets_and_logs(self) -> None:
+        # Seed primary bot with an owner in config + auto-bound owner in users_acl.json
+        code, _, _ = self._http_post_json(
+            "/api/server/config",
+            {
+                "name": "主助手",
+                "app_id": "cli_primary_1",
+                "app_secret": "primary_secret_abc",
+                "backend": "agy",
+                "owner_open_ids": ["ou_owner_primary"],
+            },
+        )
+        self.assertEqual(code, 200)
+        (self.base_dir / "users_acl.json").write_text(
+            json.dumps({"users": {"ou_owner_auto": {"role": "owner", "label": "AutoOwner"}}}),
+            encoding="utf-8",
+        )
+
+        # Create a second Claude bot with per-bot API Key
+        code, created, raw_created = self._http_post_json(
+            "/api/bots",
+            {
+                "name": "Claude 研发",
+                "backend": "claude",
+                "app_id": "cli_claude_2",
+                "app_secret": "claude_feishu_secret_xyz",
+                "api_key": "sk-ant-secret-key-999",
+                "bot_handle": "claude-dev",
+                "owner_open_ids": ["ou_owner_primary"],
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(created["ok"])
+        self.assertNotIn("claude_feishu_secret_xyz", raw_created)
+        self.assertNotIn("sk-ant-secret-key-999", raw_created)
+        bot2_id = created["bot"]["bot_id"]
+        self.assertNotEqual(bot2_id, "default")
+        self.assertTrue(created["config"]["has_app_secret"])
+        self.assertTrue(created["config"]["has_api_key"])
+        self.assertEqual(created["config"]["bot_handle"], "claude-dev")
+
+        # Verify isolated .env written for bot2 only
+        bot2_env = self.base_dir / "bots" / bot2_id / ".env"
+        self.assertTrue(bot2_env.is_file())
+        self.assertIn("ANTHROPIC_API_KEY=sk-ant-secret-key-999", bot2_env.read_text(encoding="utf-8"))
+
+        # GET /api/bots lists both bots + known_owner_open_ids without leaking secrets
+        code, _, raw_bots = self._http_get("/api/bots?with_backends=1")
+        self.assertEqual(code, 200)
+        bots_text = raw_bots.decode("utf-8")
+        self.assertNotIn("primary_secret_abc", bots_text)
+        self.assertNotIn("claude_feishu_secret_xyz", bots_text)
+        self.assertNotIn("sk-ant-secret-key-999", bots_text)
+        bots_data = json.loads(bots_text)
+        self.assertEqual([b["bot_id"] for b in bots_data["bots"]], ["default", bot2_id])
+        self.assertIn("ou_owner_primary", bots_data["known_owner_open_ids"])
+        self.assertIn("ou_owner_auto", bots_data["known_owner_open_ids"])
+
+        # Backends probe for bot2 sees its .env API key
+        code, _, raw_be = self._http_get(f"/api/backends?bot_id={bot2_id}&refresh=1")
+        self.assertEqual(code, 200)
+        be_map = {b["id"]: b for b in json.loads(raw_be.decode("utf-8"))["backends"]}
+        self.assertTrue(be_map["claude"]["has_api_key"])
+        self.assertTrue(be_map["claude"]["auth_ready"])
+
+        # Start both bots independently with a mock bot.py printing its isolated env vars
+        (self.base_dir / "bot.py").write_text(
+            "import os, time\n"
+            "print('BOOT base=' + os.environ.get('GRAVBOX_BASE_DIR', '') "
+            "+ ' bus=' + os.environ.get('GRAVBOX_GROUP_BUS_DB', '') "
+            "+ ' shared_plug=' + os.environ.get('GRAVBOX_SHARED_PLUGINS_DIR', '') "
+            "+ ' has_ant=' + str(bool(os.environ.get('ANTHROPIC_API_KEY'))), flush=True)\n"
+            "for _ in range(120):\n"
+            "    time.sleep(0.1)\n",
+            encoding="utf-8",
+        )
+        code1, res1, _ = self._http_post_json("/api/bots/start", {"bot_id": "default"})
+        code2, res2, _ = self._http_post_json("/api/bots/start", {"bot_id": bot2_id})
+        self.assertEqual(code1, 200)
+        self.assertEqual(code2, 200)
+        self.assertTrue(res1["server"]["running"])
+        self.assertTrue(res2["server"]["running"])
+
+        # Verify each bot gets its own log stream and shared group bus DB
+        deadline = time.monotonic() + 3.0
+        bot2_logs: list[str] = []
+        while time.monotonic() < deadline:
+            _, _, raw_l2 = self._http_get(f"/api/server/logs?bot_id={bot2_id}")
+            bot2_logs = json.loads(raw_l2.decode("utf-8")).get("logs", [])
+            if any("BOOT base=" in ln for ln in bot2_logs):
+                break
+            time.sleep(0.05)
+        boot_line = next((ln for ln in bot2_logs if "BOOT base=" in ln), "")
+        self.assertIn(bot2_id, boot_line)
+        self.assertIn("shared_group_bus.db", boot_line)
+        self.assertIn("has_ant=True", boot_line)
+
+        # Updating a running bot sets needs_restart=True, restarting clears it
+        code, _, _ = self._http_post_json(
+            "/api/bots/update",
+            {"bot_id": bot2_id, "unified_brain": True},
+        )
+        self.assertEqual(code, 200)
+        _, _, raw_st = self._http_get("/api/state")
+        st_bots = {b["bot_id"]: b for b in json.loads(raw_st.decode("utf-8"))["bots"]}
+        self.assertTrue(st_bots[bot2_id]["needs_restart"])
+
+        code, rst, _ = self._http_post_json("/api/bots/restart", {"bot_id": bot2_id})
+        self.assertEqual(code, 200)
+        self.assertTrue(rst["server"]["running"])
+        self.assertFalse(rst["server"]["needs_restart"])
+
+        # Path traversal & default deletion must be rejected
+        code_bad, _, _ = self._http_post_json("/api/bots/delete", {"bot_id": "default"})
+        self.assertEqual(code_bad, 400)
+        code_trav, _, _ = self._http_post_json("/api/bots", {"bot_id": "../evil", "backend": "agy"})
+        self.assertEqual(code_trav, 400)
+
+        # Delete bot2 cleanly stops and removes it
+        code_del, del_res, _ = self._http_post_json("/api/bots/delete", {"bot_id": bot2_id})
+        self.assertEqual(code_del, 200)
+        self.assertEqual([b["bot_id"] for b in del_res["bots"]], ["default"])
+        self.assertFalse((self.base_dir / "bots" / bot2_id).exists())
+
+        # Clean up default bot
+        self._http_post_json("/api/bots/stop", {"bot_id": "default"})
+
+    def test_plugin_catalog_per_bot_toggle_and_redacted_settings(self) -> None:
+        # Prepare a built-in template plugin and a custom installed plugin
+        plug_dir = self.base_dir / "plugins"
+        plug_dir.mkdir(parents=True, exist_ok=True)
+        (plug_dir / "sysinfo.example.py").write_text(
+            "from gravbox.plugins import GravBoxPlugin\n"
+            "class SysInfoPlugin(GravBoxPlugin):\n"
+            "    name = 'sysinfo'\n"
+            "    version = '1.0.0'\n"
+            "    description = 'Host health check'\n"
+            "    scope = 'owner'\n"
+            "    commands = {'/ping', '/sysinfo'}\n"
+            "    agent_instructions = 'Use /sysinfo for diagnostics'\n",
+            encoding="utf-8",
+        )
+        (plug_dir / "custom_note.py").write_text(
+            "from gravbox.plugins import GravBoxPlugin\n"
+            "class CustomNotePlugin(GravBoxPlugin):\n"
+            "    name = 'custom_note'\n"
+            "    version = '0.2.0'\n"
+            "    description = 'Public note tool'\n"
+            "    scope = 'all'\n"
+            "    commands = {'/note'}\n",
+            encoding="utf-8",
+        )
+
+        # Seed default bot and a second bot
+        self._http_post_json(
+            "/api/server/config",
+            {"app_id": "cli_p1", "app_secret": "sec_p1", "backend": "agy"},
+        )
+        _, c2, _ = self._http_post_json(
+            "/api/bots",
+            {"name": "Bot Two", "app_id": "cli_p2", "app_secret": "sec_p2", "backend": "codex"},
+        )
+        bot2_id = c2["bot"]["bot_id"]
+
+        # Initially: sysinfo is uninstalled template (enabled=False), custom_note is installed (enabled=True)
+        code, _, raw_p1 = self._http_get("/api/plugins?bot_id=default")
+        self.assertEqual(code, 200)
+        p1_map = {p["id"]: p for p in json.loads(raw_p1.decode("utf-8"))["plugins"]}
+        self.assertFalse(p1_map["sysinfo"]["installed"])
+        self.assertFalse(p1_map["sysinfo"]["enabled"])
+        self.assertEqual(p1_map["sysinfo"]["commands"], ["/ping", "/sysinfo"])
+        self.assertTrue(p1_map["sysinfo"]["has_agent_instructions"])
+        self.assertTrue(p1_map["custom_note"]["installed"])
+        self.assertTrue(p1_map["custom_note"]["enabled"])
+        self.assertEqual(p1_map["custom_note"]["source"], "custom")
+
+        # Enable sysinfo on bot2 ONLY -> copies template to sysinfo.py AND keeps default bot disabled!
+        code, tog_b2, _ = self._http_post_json(
+            "/api/plugins/toggle",
+            {"bot_id": bot2_id, "plugin_id": "sysinfo", "enabled": True},
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue((plug_dir / "sysinfo.py").is_file())
+        b2_map = {p["id"]: p for p in tog_b2["plugins"]}
+        self.assertTrue(b2_map["sysinfo"]["enabled"])
+
+        # Default bot must still have sysinfo disabled!
+        _, _, raw_p1_after = self._http_get("/api/plugins?bot_id=default")
+        p1_after = {p["id"]: p for p in json.loads(raw_p1_after.decode("utf-8"))["plugins"]}
+        self.assertTrue(p1_after["sysinfo"]["installed"])
+        self.assertFalse(p1_after["sysinfo"]["enabled"])
+
+        # Disable custom_note on default bot -> non-destructive (file still exists)
+        code, tog_off, _ = self._http_post_json(
+            "/api/plugins/toggle",
+            {"bot_id": "default", "plugin_id": "custom_note", "enabled": False},
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue((plug_dir / "custom_note.py").is_file())
+        self.assertFalse({p["id"]: p for p in tog_off["plugins"]}["custom_note"]["enabled"])
+
+        # Update agent_discovery & plugin config with a secret field -> redacted on read, preserved on re-save
+        code, set_res, raw_set = self._http_post_json(
+            "/api/plugins/settings",
+            {
+                "bot_id": bot2_id,
+                "agent_discovery": False,
+                "plugin_id": "custom_note",
+                "config": {"prefix": "Memo", "webhook_token": "tok_secret_777"},
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertFalse(set_res["agent_discovery"])
+        self.assertNotIn("tok_secret_777", raw_set)
+        b2_note_cfg = {p["id"]: p for p in set_res["plugins"]}["custom_note"]["config"]
+        self.assertEqual(b2_note_cfg["prefix"], "Memo")
+        self.assertEqual(b2_note_cfg["webhook_token"], "[REDACTED]")
+
+        # Re-saving with "[REDACTED]" preserves real secret on disk
+        code, _, _ = self._http_post_json(
+            "/api/plugins/settings",
+            {
+                "bot_id": bot2_id,
+                "plugin_id": "custom_note",
+                "config": {"prefix": "Memo2", "webhook_token": "[REDACTED]"},
+            },
+        )
+        self.assertEqual(code, 200)
+        disk_b2 = json.loads((self.base_dir / "bots" / bot2_id / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk_b2["plugins"]["config"]["custom_note"]["prefix"], "Memo2")
+        self.assertEqual(disk_b2["plugins"]["config"]["custom_note"]["webhook_token"], "tok_secret_777")
+
+        # Invalid plugin_id path traversal rejected
+        code_bad, _, _ = self._http_post_json(
+            "/api/plugins/toggle",
+            {"bot_id": "default", "plugin_id": "../evil", "enabled": True},
+        )
+        self.assertEqual(code_bad, 400)
+
 
 if __name__ == "__main__":
     unittest.main()
