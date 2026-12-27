@@ -418,6 +418,23 @@ class PeripheralTrustAndLeaseTests(unittest.TestCase):
             self.assertIn("外设权限受限", combined)
             self.assertIn("白名单", combined)
 
+        # 3. AgentBackend.build_owner_env() & state.run_tool_script() propagate live trust & REPO_DIR/tools fallback
+        from gravbox import backends
+
+        state.cfg["group_bus"]["bot_handle"] = "unlisted_linux_bot"
+        owner_env = backends.get_backend("agy").build_owner_env()
+        self.assertEqual(owner_env.get("GRAVBOX_BOT_HANDLE"), "unlisted_linux_bot")
+        self.assertEqual(owner_env.get("GRAVBOX_PERIPHERAL_ACCESS"), "internal")
+        # BASE_DIR has no tools/ subdir -> run_tool_script falls back to REPO_DIR/tools and blocks via propagated env!
+        out_blocked = state.run_tool_script("android_ctl.py", ["status"], timeout=15)
+        self.assertIn("internal_only", out_blocked)
+
+        peripheral_trust.grant_peripheral_trust("unlisted_linux_bot", bus=group_bus)
+        owner_env2 = backends.get_backend("agy").build_owner_env()
+        self.assertEqual(owner_env2.get("GRAVBOX_PERIPHERAL_ACCESS"), "trusted")
+        peripheral_trust.clear_peripheral_trust_policy(bus=group_bus)
+        state.cfg["group_bus"]["bot_handle"] = "bot_alpha"
+
     def test_android_and_desktop_plugin_guards_and_owner_leases(self) -> None:
         shutil.copy2(REPO_ROOT / "plugins" / "android.example.py", self.base_dir / "plugins" / "android.py")
         shutil.copy2(REPO_ROOT / "plugins" / "desktop.example.py", self.base_dir / "plugins" / "desktop.py")

@@ -686,10 +686,31 @@ def is_owner_user(open_id: str, chat_type: str = "p2p") -> bool:
 
 
 def run_tool_script(script_name: str, args: list[str] | None = None, timeout: int = 45) -> str:
-    """Execute a helper Python script inside `<BASE_DIR>/tools/` using the active interpreter."""
-    cmd = [sys.executable, str(BASE_DIR / "tools" / script_name)] + (args or [])
+    """Execute a helper Python script inside `<BASE_DIR>/tools/` (or `<REPO_DIR>/tools/` fallback)."""
+    script_path = BASE_DIR / "tools" / script_name
+    if not script_path.is_file():
+        repo_fallback = REPO_DIR / "tools" / script_name
+        if repo_fallback.is_file():
+            script_path = repo_fallback
+    cmd = [sys.executable, str(script_path)] + (args or [])
+    env = os.environ.copy()
+    env["GRAVBOX_BASE_DIR"] = str(BASE_DIR)
+    env["GRAVBOX_CONFIG"] = str(CONFIG_PATH)
     try:
-        p = subprocess.run(cmd, cwd=str(BASE_DIR), capture_output=True, text=True, timeout=timeout)
+        from . import peripheral_trust
+        from .group_bus import group_bus
+
+        eff_handle = peripheral_trust.get_effective_bot_handle(bus=group_bus)
+        if eff_handle:
+            env["GRAVBOX_BOT_HANDLE"] = eff_handle
+        if group_bus.is_enabled():
+            env["GRAVBOX_GROUP_BUS_DB"] = str(group_bus.get_db_path())
+        trusted, _ = peripheral_trust.is_bot_trusted_for_peripherals(eff_handle, bus=group_bus)
+        env["GRAVBOX_PERIPHERAL_ACCESS"] = "trusted" if trusted else "internal"
+    except Exception:
+        pass
+    try:
+        p = subprocess.run(cmd, cwd=str(BASE_DIR), env=env, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         log.warning("tool script timeout: %s (>%ds)", script_name, timeout)
         return f"⏱️ 脚本 `{script_name}` 执行超时（>{timeout}s），请稍后重试。"
