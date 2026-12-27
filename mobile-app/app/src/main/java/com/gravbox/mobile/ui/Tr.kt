@@ -451,6 +451,7 @@ class Tr(val zh: Boolean) {
 
     fun pluginFriendlyName(id: String, fallback: String): String = when (id.lowercase()) {
         "android" -> t("Android Control", "手机操控 (android)")
+        "autonomy" -> t("Autonomous Life", "自主闲暇生活 (autonomy)")
         "sysinfo" -> t("System Health", "系统状态 (sysinfo)")
         "autochat" -> t("Multi-Bot Meeting", "多 Bot 开会互聊 (autochat)")
         "daily_life" -> t("Daily Banter", "群聊日常冒泡 (daily_life)")

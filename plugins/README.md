@@ -14,6 +14,18 @@ sudo systemctl restart gravbox
 
 Then send `/plugins` in your Owner private chat to verify it loaded, and try `/ping` or `/sysinfo`.
 
+## Built-in Plugin Templates
+
+| Template | Scope | Commands | Purpose |
+| :--- | :---: | :--- | :--- |
+| `autonomy.example.py` | `owner` | `/life` | Idle-time autonomous life: self-scheduled browsing/phone use (likes & bookmarks allowed), dual-layer quota control, daily Markdown/JSON diary, sibling-bot socializing via `group_bus`, strict stranger isolation |
+| `android.example.py` | `owner` | `/phone` | Remote/local Android peripheral control & pairing |
+| `desktop.example.py` | `owner` | `/desktop`, `/open`, `/shot`, ... | Graphical Chrome & virtual desktop control |
+| `evolve.example.py` | `all` | `/evolve` | Cross-bot objective knowledge distillation & lesson memory |
+| `daily_life.example.py` | `all` | `/daily` | Randomized group-chat ambient banter |
+| `autochat.example.py` | `all` | `/meeting`, `/autochat` | Multi-bot group discussion orchestration |
+| `sysinfo.example.py` | `owner` | `/ping`, `/sysinfo` | Host health check example |
+
 ## Writing a Plugin
 
 Subclass `GravBoxPlugin` and export either `PLUGIN = MyPlugin()` (or `PLUGINS = [...]`):
