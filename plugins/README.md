@@ -18,7 +18,8 @@ Then send `/plugins` in your Owner private chat to verify it loaded, and try `/p
 
 | Template | Scope | Commands | Purpose |
 | :--- | :---: | :--- | :--- |
-| `autonomy.example.py` | `owner` | `/life` | Idle-time autonomous life: self-scheduled browsing/phone use (likes & bookmarks allowed), dual-layer quota control, daily Markdown/JSON diary, sibling-bot socializing via `group_bus`, strict stranger isolation |
+| `autonomy.example.py` | `owner` | `/life` | Idle-time autonomous life: 9-state living state & circadian rhythm engine (`/life rhythm`), multi-bot peripheral trust & exclusive hardware lease arbitration (`/life trust`), dual-channel X browsing (browser/phone self-choice), authentic unfiltered human voice (`allow_profanity` / `/life tone`), dual-layer quota control, daily Markdown/JSON diary, sibling-bot socializing via `group_bus`, strict stranger isolation |
+| `x_browse.example.py` | `owner` | `/x` | Dedicated dual-channel X/Twitter browsing (headful Chrome + paired Android phone) with bot self-channel choice, dedicated bot account login/verify, multi-bot peripheral trust & lease arbitration, likes/bookmarks allowed, strict no-stranger-interaction guard |
 | `android.example.py` | `owner` | `/phone` | Remote/local Android peripheral control & pairing |
 | `desktop.example.py` | `owner` | `/desktop`, `/open`, `/shot`, ... | Graphical Chrome & virtual desktop control |
 | `evolve.example.py` | `all` | `/evolve` | Cross-bot objective knowledge distillation & lesson memory |

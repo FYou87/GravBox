@@ -17,6 +17,12 @@ Security:
 
 from __future__ import annotations
 
+from gravbox.peripheral_trust import (
+    acquire_peripheral_lease,
+    get_effective_bot_handle,
+    is_bot_trusted_for_peripherals,
+    release_peripheral_lease,
+)
 from gravbox.plugins import GravBoxPlugin, PluginAPI
 from gravbox.state import RequestContext
 
@@ -80,6 +86,31 @@ def _extract_subcommand_remainder(raw_text: str, subcmd: str) -> str:
     return ""
 
 
+def _run_android_tool(
+    api: PluginAPI,
+    args: list[str],
+    *,
+    timeout: int,
+    purpose: str,
+) -> tuple[bool, str]:
+    """Acquire an owner-priority `android` hardware lease around `android_ctl.py` execution."""
+    handle = get_effective_bot_handle(bus=api.group_bus)
+    ok, lease_msg, _ = acquire_peripheral_lease(
+        "android",
+        bot_handle=handle,
+        ttl_secs=max(30.0, float(timeout) + 15.0),
+        priority="owner",
+        purpose=purpose,
+        bus=api.group_bus,
+    )
+    if not ok:
+        return False, f"⏳ {lease_msg}"
+    try:
+        return True, api.run_tool_script("android_ctl.py", args, timeout=timeout)
+    finally:
+        release_peripheral_lease("android", bot_handle=handle, bus=api.group_bus)
+
+
 class AndroidControlPlugin(GravBoxPlugin):
     name = "android"
     version = "1.0.0"
@@ -97,6 +128,9 @@ class AndroidControlPlugin(GravBoxPlugin):
     def on_before_prompt(self, ctx: RequestContext, prompt: str, api: PluginAPI) -> str:
         # Defense-in-depth: double-check Owner p2p even though PluginManager enforces scope="owner"
         if not ctx.is_owner_p2p:
+            return prompt
+        trusted, _ = is_bot_trusted_for_peripherals(bus=api.group_bus)
+        if not trusted:
             return prompt
         cfg = api.get_plugin_config(self.name)
         if cfg.get("inject_prompt_hint", True) is False:
@@ -117,8 +151,14 @@ class AndroidControlPlugin(GravBoxPlugin):
         if not ctx.is_owner_p2p or cmd != "/phone":
             return False, "", None
 
+        trusted, reason = is_bot_trusted_for_peripherals(bus=api.group_bus)
+        if not trusted:
+            return True, f"🔒 {reason}", "外设权限受限"
+
         if len(parts) < 2:
-            out = api.run_tool_script("android_ctl.py", ["status"], timeout=20)
+            ok_l, out = _run_android_tool(api, ["status"], timeout=20, purpose="/phone status")
+            if not ok_l:
+                return True, out, "外设忙碌中"
             return True, f"{out}\n\n{_PHONE_USAGE}", "Android 手机控制"
 
         sub = parts[1].strip().lower()
@@ -128,41 +168,43 @@ class AndroidControlPlugin(GravBoxPlugin):
             return True, _PHONE_USAGE, "Android 手机控制帮助"
 
         if sub == "status":
-            out = api.run_tool_script("android_ctl.py", ["status"] + dev_args, timeout=20)
-            return True, out, "Android 状态"
+            ok_l, out = _run_android_tool(api, ["status"] + dev_args, timeout=20, purpose="/phone status")
+            return True, out, "Android 状态" if ok_l else "外设忙碌中"
 
         if sub == "devices":
-            out = api.run_tool_script("android_ctl.py", ["devices"], timeout=15)
-            return True, out, "Android 设备列表"
+            ok_l, out = _run_android_tool(api, ["devices"], timeout=15, purpose="/phone devices")
+            return True, out, "Android 设备列表" if ok_l else "外设忙碌中"
 
         if sub == "pair":
             label = _extract_subcommand_remainder(raw_text, "pair")
             args = ["pair"] + ([label] if label else [])
-            out = api.run_tool_script("android_ctl.py", args, timeout=15)
-            return True, out, "Android 配对码"
+            ok_l, out = _run_android_tool(api, args, timeout=15, purpose="/phone pair")
+            return True, out, "Android 配对码" if ok_l else "外设忙碌中"
 
         if sub == "revoke":
             if not rest_tokens:
                 return True, "用法：`/phone revoke <设备ID或备注名>`（先发 `/phone devices` 查看列表）。", "参数提示"
-            out = api.run_tool_script("android_ctl.py", ["revoke", " ".join(rest_tokens)], timeout=15)
-            return True, out, "吊销 Android 设备"
+            ok_l, out = _run_android_tool(api, ["revoke", " ".join(rest_tokens)], timeout=15, purpose="/phone revoke")
+            return True, out, "吊销 Android 设备" if ok_l else "外设忙碌中"
 
         if sub == "shot":
             args = ["shot"]
             if any(t.lower() in ("grid", "--grid") for t in rest_tokens):
                 args.append("--grid")
-            out = api.run_tool_script("android_ctl.py", args + dev_args, timeout=30)
-            return True, out, "Android 截屏"
+            ok_l, out = _run_android_tool(api, args + dev_args, timeout=30, purpose="/phone shot")
+            return True, out, "Android 截屏" if ok_l else "外设忙碌中"
 
         if sub == "ui":
-            out = api.run_tool_script("android_ctl.py", ["ui"] + dev_args, timeout=30)
-            return True, out, "Android UI 控件树"
+            ok_l, out = _run_android_tool(api, ["ui"] + dev_args, timeout=30, purpose="/phone ui")
+            return True, out, "Android UI 控件树" if ok_l else "外设忙碌中"
 
         if sub == "tap":
             if len(rest_tokens) < 2 or not (rest_tokens[0].isdigit() and rest_tokens[1].isdigit()):
                 return True, "用法：`/phone tap <x> <y>`（可先发 `/phone shot grid` 查看坐标网格）。", "参数提示"
-            out = api.run_tool_script("android_ctl.py", ["tap", rest_tokens[0], rest_tokens[1]] + dev_args, timeout=20)
-            return True, out, "Android 点击"
+            ok_l, out = _run_android_tool(
+                api, ["tap", rest_tokens[0], rest_tokens[1]] + dev_args, timeout=20, purpose="/phone tap"
+            )
+            return True, out, "Android 点击" if ok_l else "外设忙碌中"
 
         if sub == "swipe":
             if len(rest_tokens) < 4 or not all(t.isdigit() for t in rest_tokens[:4]):
@@ -170,8 +212,8 @@ class AndroidControlPlugin(GravBoxPlugin):
             args = ["swipe", rest_tokens[0], rest_tokens[1], rest_tokens[2], rest_tokens[3]]
             if len(rest_tokens) >= 5 and rest_tokens[4].isdigit():
                 args.append(rest_tokens[4])
-            out = api.run_tool_script("android_ctl.py", args + dev_args, timeout=20)
-            return True, out, "Android 滑动"
+            ok_l, out = _run_android_tool(api, args + dev_args, timeout=20, purpose="/phone swipe")
+            return True, out, "Android 滑动" if ok_l else "外设忙碌中"
 
         if sub == "type":
             rem = _extract_subcommand_remainder(raw_text, "type")
@@ -193,27 +235,27 @@ class AndroidControlPlugin(GravBoxPlugin):
             args = ["type", rem]
             if enter_flag:
                 args.append("--enter")
-            out = api.run_tool_script("android_ctl.py", args + dev_args, timeout=25)
-            return True, out, "Android 输入"
+            ok_l, out = _run_android_tool(api, args + dev_args, timeout=25, purpose="/phone type")
+            return True, out, "Android 输入" if ok_l else "外设忙碌中"
 
         if sub == "key":
             if not rest_tokens:
                 return True, "用法：`/phone key <home|back|enter|recents|power|volup|voldown>`。", "参数提示"
-            out = api.run_tool_script("android_ctl.py", ["key", rest_tokens[0]] + dev_args, timeout=20)
-            return True, out, "Android 按键"
+            ok_l, out = _run_android_tool(api, ["key", rest_tokens[0]] + dev_args, timeout=20, purpose="/phone key")
+            return True, out, "Android 按键" if ok_l else "外设忙碌中"
 
         if sub == "open":
             if not rest_tokens:
                 return True, "用法：`/phone open <URL 或 Android 包名>`。", "参数提示"
-            out = api.run_tool_script("android_ctl.py", ["open", rest_tokens[0]] + dev_args, timeout=25)
-            return True, out, "Android 打开目标"
+            ok_l, out = _run_android_tool(api, ["open", rest_tokens[0]] + dev_args, timeout=25, purpose="/phone open")
+            return True, out, "Android 打开目标" if ok_l else "外设忙碌中"
 
         if sub == "notify":
             args = ["notify"]
             if rest_tokens and rest_tokens[0].isdigit():
                 args.extend(["--limit", rest_tokens[0]])
-            out = api.run_tool_script("android_ctl.py", args + dev_args, timeout=20)
-            return True, out, "Android 通知"
+            ok_l, out = _run_android_tool(api, args + dev_args, timeout=20, purpose="/phone notify")
+            return True, out, "Android 通知" if ok_l else "外设忙碌中"
 
         if sub == "sms":
             args = ["sms"]
@@ -222,8 +264,8 @@ class AndroidControlPlugin(GravBoxPlugin):
                     args.extend(["--limit", rest_tokens[0]])
                 elif rest_tokens[0] == "--limit" and len(rest_tokens) >= 2 and rest_tokens[1].isdigit():
                     args.extend(["--limit", rest_tokens[1]])
-            out = api.run_tool_script("android_ctl.py", args + dev_args, timeout=25)
-            return True, out, "Android 短信"
+            ok_l, out = _run_android_tool(api, args + dev_args, timeout=25, purpose="/phone sms")
+            return True, out, "Android 短信" if ok_l else "外设忙碌中"
 
         if sub == "clip":
             rem = _extract_subcommand_remainder(raw_text, "clip")
@@ -233,17 +275,17 @@ class AndroidControlPlugin(GravBoxPlugin):
                     if pat in rem:
                         rem = rem.replace(pat, "", 1).strip()
             args = ["clip"] + ([rem] if rem else [])
-            out = api.run_tool_script("android_ctl.py", args + dev_args, timeout=20)
-            return True, out, "Android 剪贴板"
+            ok_l, out = _run_android_tool(api, args + dev_args, timeout=20, purpose="/phone clip")
+            return True, out, "Android 剪贴板" if ok_l else "外设忙碌中"
 
         if sub == "photo":
             cam = "front" if any(t.lower() in ("front", "1") for t in rest_tokens) else "back"
-            out = api.run_tool_script("android_ctl.py", ["photo", "--camera", cam] + dev_args, timeout=35)
-            return True, out, "Android 拍照"
+            ok_l, out = _run_android_tool(api, ["photo", "--camera", cam] + dev_args, timeout=35, purpose="/phone photo")
+            return True, out, "Android 拍照" if ok_l else "外设忙碌中"
 
         if sub == "location":
-            out = api.run_tool_script("android_ctl.py", ["location"] + dev_args, timeout=35)
-            return True, out, "Android 定位"
+            ok_l, out = _run_android_tool(api, ["location"] + dev_args, timeout=35, purpose="/phone location")
+            return True, out, "Android 定位" if ok_l else "外设忙碌中"
 
         return True, f"未知 `/phone` 子命令：`{sub}`\n\n{_PHONE_USAGE}", "参数提示"
 

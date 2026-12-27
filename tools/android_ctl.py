@@ -31,6 +31,7 @@ from gravbox.android_protocol import (  # noqa: E402
     format_ui_tree,
     save_screenshot_bytes,
 )
+from gravbox.peripheral_trust import check_cli_peripheral_trust  # noqa: E402
 
 
 def _resolve_mode(requested: str) -> str:
@@ -494,6 +495,9 @@ def build_parser() -> argparse.ArgumentParser:
 def run_cli(argv: list[str] | None = None) -> str:
     parser = build_parser()
     args = parser.parse_args(argv)
+    ok, reason = check_cli_peripheral_trust("android")
+    if not ok:
+        raise PermissionError(f"🔒 外设权限受限：{reason}")
     handlers = {
         "status": cmd_status,
         "devices": cmd_devices,

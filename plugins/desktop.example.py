@@ -16,6 +16,12 @@ Security:
 
 from __future__ import annotations
 
+from gravbox.peripheral_trust import (
+    acquire_peripheral_lease,
+    get_effective_bot_handle,
+    is_bot_trusted_for_peripherals,
+    release_peripheral_lease,
+)
 from gravbox.plugins import GravBoxPlugin, PluginAPI
 from gravbox.state import RequestContext
 
@@ -26,6 +32,31 @@ _OWNER_DESKTOP_PROMPT_HINT = """[宿主机图形桌面与浏览器能力（仅�
 - `python3 tools/desktop_ctl.py screen --grid`（带 100px 坐标网格的整屏截图）/ `click <x> <y>` / `type <文本> --enter` / `key <快捷键>`
 规则：1) 如需给管理员看画面，在最终回复附 `[[IMAGE:<截图路径>]]`；2) 遇到账号登录、扫码、二次验证、验证码或支付页面时，**立刻暂停操作**，附当前截图并提示管理员通过 noVNC 亲自接管完成后再继续，切勿尝试破解或绕过任何验证码。
 [/宿主机图形桌面与浏览器能力]"""
+
+
+def _run_desktop_tool(
+    api: PluginAPI,
+    args: list[str],
+    *,
+    timeout: int,
+    purpose: str,
+) -> tuple[bool, str]:
+    """Acquire an owner-priority `desktop` hardware lease around `desktop_ctl.py` execution."""
+    handle = get_effective_bot_handle(bus=api.group_bus)
+    ok, lease_msg, _ = acquire_peripheral_lease(
+        "desktop",
+        bot_handle=handle,
+        ttl_secs=max(30.0, float(timeout) + 15.0),
+        priority="owner",
+        purpose=purpose,
+        bus=api.group_bus,
+    )
+    if not ok:
+        return False, f"⏳ {lease_msg}"
+    try:
+        return True, api.run_tool_script("desktop_ctl.py", args, timeout=timeout)
+    finally:
+        release_peripheral_lease("desktop", bot_handle=handle, bus=api.group_bus)
 
 
 class DesktopControlPlugin(GravBoxPlugin):
@@ -44,6 +75,9 @@ class DesktopControlPlugin(GravBoxPlugin):
         # Defense-in-depth: double-check Owner p2p even though PluginManager already enforces scope="owner"
         if not ctx.is_owner_p2p:
             return prompt
+        trusted, _ = is_bot_trusted_for_peripherals(bus=api.group_bus)
+        if not trusted:
+            return prompt
         cfg = api.get_plugin_config(self.name)
         if cfg.get("inject_prompt_hint", True) is False:
             return prompt
@@ -57,16 +91,22 @@ class DesktopControlPlugin(GravBoxPlugin):
         raw_text: str,
         api: PluginAPI,
     ) -> tuple[bool, str, str | None]:
-        if not ctx.is_owner_p2p:
+        if not ctx.is_owner_p2p or cmd not in self.commands:
             return False, "", None
 
+        trusted, reason = is_bot_trusted_for_peripherals(bus=api.group_bus)
+        if not trusted:
+            return True, f"🔒 {reason}", "外设权限受限"
+
         if cmd == "/desktop":
-            out = api.run_tool_script("desktop_ctl.py", ["status"], timeout=15)
-            return True, out, "图形化桌面状态"
+            if len(parts) >= 2 and parts[1].strip().lower() in ("help", "-h", "--help"):
+                return True, "\n".join(self.help_lines), "图形化桌面帮助"
+            ok_l, out = _run_desktop_tool(api, ["status"], timeout=15, purpose="/desktop status")
+            return True, out, "图形化桌面状态" if ok_l else "外设忙碌中"
 
         if cmd == "/tabs":
-            out = api.run_tool_script("desktop_ctl.py", ["tabs"], timeout=15)
-            return True, out, "浏览器标签页"
+            ok_l, out = _run_desktop_tool(api, ["tabs"], timeout=15, purpose="/tabs")
+            return True, out, "浏览器标签页" if ok_l else "外设忙碌中"
 
         if cmd == "/open":
             if len(parts) < 2:
@@ -74,8 +114,8 @@ class DesktopControlPlugin(GravBoxPlugin):
             args = ["open", parts[1]]
             if len(parts) >= 3 and parts[2].lower() == "grid":
                 args.append("--grid")
-            out = api.run_tool_script("desktop_ctl.py", args, timeout=45)
-            return True, out, "图形化浏览器"
+            ok_l, out = _run_desktop_tool(api, args, timeout=45, purpose="/open")
+            return True, out, "图形化浏览器" if ok_l else "外设忙碌中"
 
         if cmd == "/shot":
             args = ["screen"]
@@ -83,8 +123,8 @@ class DesktopControlPlugin(GravBoxPlugin):
                 args.append("--grid")
             elif len(parts) >= 2 and parts[1].lower() == "browser":
                 args.append("--browser-only")
-            out = api.run_tool_script("desktop_ctl.py", args, timeout=25)
-            return True, out, "桌面截屏"
+            ok_l, out = _run_desktop_tool(api, args, timeout=25, purpose="/shot")
+            return True, out, "桌面截屏" if ok_l else "外设忙碌中"
 
         if cmd == "/click":
             if len(parts) < 3 or not (parts[1].isdigit() and parts[2].isdigit()):
@@ -96,27 +136,27 @@ class DesktopControlPlugin(GravBoxPlugin):
                     args.append("--right")
                 elif mod == "double":
                     args.append("--double")
-            out = api.run_tool_script("desktop_ctl.py", args, timeout=25)
-            return True, out, "桌面点击"
+            ok_l, out = _run_desktop_tool(api, args, timeout=25, purpose="/click")
+            return True, out, "桌面点击" if ok_l else "外设忙碌中"
 
         if cmd == "/type":
             split2 = raw_text.split(None, 1)
             if len(split2) < 2 or not split2[1].strip():
                 return True, "用法：`/type <要输入的文本>`（支持中文，自动通过剪贴板粘贴）。", "参数提示"
-            out = api.run_tool_script("desktop_ctl.py", ["type", split2[1].strip()], timeout=25)
-            return True, out, "桌面输入"
+            ok_l, out = _run_desktop_tool(api, ["type", split2[1].strip()], timeout=25, purpose="/type")
+            return True, out, "桌面输入" if ok_l else "外设忙碌中"
 
         if cmd == "/key":
             if len(parts) < 2:
                 return True, "用法：`/key <按键或组合键>`（如 `/key Return`、`/key ctrl+l`、`/key Page_Down`）。", "参数提示"
-            out = api.run_tool_script("desktop_ctl.py", ["key", parts[1]], timeout=20)
-            return True, out, "桌面按键"
+            ok_l, out = _run_desktop_tool(api, ["key", parts[1]], timeout=20, purpose="/key")
+            return True, out, "桌面按键" if ok_l else "外设忙碌中"
 
         if cmd == "/scroll":
             direction = parts[1].lower() if len(parts) >= 2 and parts[1].lower() in ("up", "down") else "down"
             px = parts[2] if len(parts) >= 3 and parts[2].isdigit() else "600"
-            out = api.run_tool_script("desktop_ctl.py", ["scroll", direction, px], timeout=25)
-            return True, out, "页面滚动"
+            ok_l, out = _run_desktop_tool(api, ["scroll", direction, px], timeout=25, purpose="/scroll")
+            return True, out, "页面滚动" if ok_l else "外设忙碌中"
 
         return False, "", None
 

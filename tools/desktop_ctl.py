@@ -23,6 +23,12 @@ import sys
 import time
 import urllib.request
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from gravbox.peripheral_trust import check_cli_peripheral_trust  # noqa: E402
+
 DISPLAY = os.environ.get("GRAVBOX_DISPLAY", ":99")
 CDP_URL = os.environ.get("GRAVBOX_CDP_URL", "http://127.0.0.1:9222")
 VNC_PORT = int(os.environ.get("GRAVBOX_VNC_PORT", "5900"))
@@ -467,9 +473,13 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    ok, reason = check_cli_peripheral_trust("desktop")
+    if not ok:
+        print(f"🔒 外设权限受限：{reason}", file=sys.stderr)
+        sys.exit(1)
     handlers = {
         "status": cmd_status,
         "open": cmd_open,

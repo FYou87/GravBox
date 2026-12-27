@@ -457,6 +457,7 @@ class Tr(val zh: Boolean) {
         "daily_life" -> t("Daily Banter", "群聊日常冒泡 (daily_life)")
         "evolve" -> t("Self-Evolve", "经验沉淀进化 (evolve)")
         "desktop" -> t("Desktop Browser", "桌面浏览器控制 (desktop)")
+        "x_browse" -> t("X / Twitter Browse", "X / 刷推浏览 (x_browse)")
         else -> fallback
     }
 }

@@ -1390,6 +1390,19 @@ class LocalServerManager:
         env_vals = self._effective_env_for_bot(bot_id)
         return any((os.environ.get(k) or "").strip() or (env_vals.get(k) or "").strip() for k in spec["api_key_envs"])
 
+    def _resolve_peripheral_trusted(self, bid: str, raw: dict[str, Any]) -> bool:
+        """Resolve effective peripheral trust: explicit peripherals.access -> android_gateway.enabled -> default bot."""
+        periph = raw.get("peripherals") if isinstance(raw.get("peripherals"), dict) else {}
+        access = str(periph.get("access") or "").strip().lower()
+        if access == "trusted":
+            return True
+        if access in ("internal", "internal_only"):
+            return False
+        ag_raw = raw.get("android_gateway") if isinstance(raw.get("android_gateway"), dict) else {}
+        if bool(ag_raw.get("enabled", False)):
+            return True
+        return bid == DEFAULT_BOT_ID
+
     def get_redacted_config(self, bot_id: str | None = DEFAULT_BOT_ID) -> dict[str, Any]:
         """Return safe Mode B server configuration — NEVER includes ``app_secret`` or ``api_key``."""
         bid = self._normalize_bot_id(bot_id)
@@ -1420,6 +1433,7 @@ class LocalServerManager:
             "has_api_key": self._has_api_key_for_backend(bid, backend),
             "api_key_env": BACKEND_SPECS[backend]["api_key_env"],
             "unified_brain": bool(raw.get("unified_brain", False)),
+            "peripheral_trusted": self._resolve_peripheral_trusted(bid, raw),
             "owner_open_ids": [str(x).strip() for x in owner_ids if str(x).strip()],
             "android_gateway": {
                 "enabled": bool(ag_raw.get("enabled", False)),
@@ -1554,6 +1568,27 @@ class LocalServerManager:
                 "public_ws_url": "",
                 "data_dir": "",
             }
+
+        prev_periph = cfg.get("peripherals") if isinstance(cfg.get("peripherals"), dict) else {}
+        periph_merged = dict(prev_periph)
+        ag_enabled = bool((cfg.get("android_gateway") or {}).get("enabled", False))
+        if "peripheral_trusted" in updates:
+            periph_merged["access"] = "trusted" if bool(updates["peripheral_trusted"]) else "internal"
+        elif isinstance(updates.get("peripherals"), dict) and "access" in updates["peripherals"]:
+            raw_acc = str(updates["peripherals"].get("access") or "").strip().lower()
+            if raw_acc == "trusted":
+                periph_merged["access"] = "trusted"
+            elif raw_acc in ("internal", "internal_only"):
+                periph_merged["access"] = "internal"
+        elif str(periph_merged.get("access") or "").strip().lower() not in ("trusted", "internal"):
+            periph_merged["access"] = "trusted" if (bid == DEFAULT_BOT_ID or ag_enabled) else "internal"
+        elif (
+            "android_gateway" in updates
+            and isinstance(updates["android_gateway"], dict)
+            and bool(updates["android_gateway"].get("enabled", False))
+        ):
+            periph_merged["access"] = "trusted"
+        cfg["peripherals"] = periph_merged
 
         # Optional per-bot API key written privately (0600) to `<bot_dir>/.env`
         if "api_key" in updates:
@@ -1725,6 +1760,7 @@ class LocalServerManager:
             "has_api_key": cfg["has_api_key"],
             "owner_open_ids": cfg["owner_open_ids"],
             "unified_brain": cfg["unified_brain"],
+            "peripheral_trusted": bool(cfg["peripheral_trusted"]),
             "android_gateway_enabled": bool(cfg["android_gateway"]["enabled"]),
             "android_gateway_port": int(cfg["android_gateway"]["port"]),
             "running": st["running"],
@@ -1797,8 +1833,16 @@ class LocalServerManager:
         gb_cfg = raw_cfg.get("group_bus") if isinstance(raw_cfg.get("group_bus"), dict) else {}
         if not str(gb_cfg.get("db_path") or "").strip():
             env["GRAVBOX_GROUP_BUS_DB"] = str(self.base_dir / "shared_group_bus.db")
-        if bid != DEFAULT_BOT_ID and not str(gb_cfg.get("bot_handle") or "").strip():
+        cfg_handle = str(gb_cfg.get("bot_handle") or "").strip()
+        if cfg_handle:
+            env["GRAVBOX_BOT_HANDLE"] = cfg_handle
+        elif bid != DEFAULT_BOT_ID:
             env["GRAVBOX_BOT_HANDLE"] = bid
+        else:
+            env.pop("GRAVBOX_BOT_HANDLE", None)
+        env["GRAVBOX_PERIPHERAL_ACCESS"] = (
+            "trusted" if self._resolve_peripheral_trusted(bid, raw_cfg) else "internal"
+        )
 
         try:
             proc = subprocess.Popen(

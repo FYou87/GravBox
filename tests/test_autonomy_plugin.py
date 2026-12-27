@@ -1,17 +1,19 @@
 import datetime
 import json
 import logging
+import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from gravbox import mobile_node, state  # noqa: E402
+from gravbox import mobile_node, peripheral_trust, state  # noqa: E402
 from gravbox.group_bus import group_bus  # noqa: E402
 from gravbox.plugins import PluginAPI, plugin_manager  # noqa: E402
 
@@ -66,6 +68,10 @@ class AutonomyPluginTests(unittest.TestCase):
             "cfg": state.cfg,
             "bot_name": state.bot_name,
         }
+        self._env_keys = ("GRAVBOX_PERIPHERAL_ACCESS", "GRAVBOX_BOT_HANDLE", "GRAVBOX_GROUP_BUS_DB")
+        self.orig_env = {k: os.environ.get(k) for k in self._env_keys}
+        for k in self._env_keys:
+            os.environ.pop(k, None)
         state.BASE_DIR = self.base_dir
         state.CONFIG_PATH = self.base_dir / "config.json"
         state.cfg = state.load_config()
@@ -76,16 +82,25 @@ class AutonomyPluginTests(unittest.TestCase):
             state._chat_locks.clear()
         plugin_manager.reset()
         group_bus.reset()
+        with peripheral_trust._mem_lease_lock:
+            peripheral_trust._mem_leases.clear()
 
         self.sent_replies: list[tuple[str, str, str]] = []
 
     def tearDown(self) -> None:
         plugin_manager.reset()
         group_bus.reset()
+        with peripheral_trust._mem_lease_lock:
+            peripheral_trust._mem_leases.clear()
         with state.bg_tasks_lock:
             state.bg_tasks.clear()
         with state.chat_locks_guard:
             state._chat_locks.clear()
+        for k, v in self.orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         for k, v in self.orig_attrs.items():
             setattr(state, k, v)
         self.tmp.cleanup()
@@ -498,6 +513,368 @@ class AutonomyPluginTests(unittest.TestCase):
         self.assertEqual(meta["commands"], ["/life"])
         self.assertIn("自主闲暇生活", meta["description"])
         self.assertTrue(meta["has_agent_instructions"])
+
+    def test_nine_state_living_rhythm_circadian_bfs_coercion_energy_and_low_power(self) -> None:
+        plg, api = self._load_autonomy(
+            config_override={"daily_budget_points": 20, "max_daily_actions": 12, "min_idle_mins": 15}
+        )
+        owner_ctx = self._ctx("oc_owner_dm", "p2p", "ou_owner_001", True)
+        tz = datetime.timezone(datetime.timedelta(hours=8))
+
+        # 1. Start in `sleeping` at 04:30 (deep_night); verify on_before_prompt -> busy_with_owner
+        t_night = datetime.datetime(2026, 12, 27, 4, 30, tzinfo=tz).timestamp()
+        cfg = plg._cfg(api)
+        st0 = plg._load_state(api, cfg, now=t_night)
+        st0["enabled"] = True
+        st0["life_state"] = "sleeping"
+        st0["next_wake_ts"] = t_night + 120 * 60
+        plg._save_state(api, st0)
+
+        with mock.patch("time.time", return_value=t_night + 60):
+            plg.on_before_prompt(owner_ctx, "醒醒干活啦", api)
+        st_busy = plg._load_state(api, cfg, now=t_night + 60)
+        self.assertEqual(st_busy["life_state"], "busy_with_owner")
+        self.assertEqual(st_busy["pre_busy_state"], "sleeping")
+
+        # Post-idle recovery after min_idle_mins (15m): transitions naturally out of busy_with_owner
+        r_rec = plg.run_cycle(api=api, manual=False, now_override=t_night + 25 * 60)
+        self.assertTrue(r_rec["skipped"])
+        self.assertEqual(r_rec["reason"], "sleeping_until_next_wake")
+        self.assertEqual(r_rec["prev_life_state"], "busy_with_owner")
+        self.assertEqual(r_rec["life_state"], "winding_down")
+
+        # 2. Full circadian chain: sleeping -> waking_up -> active_browsing -> socializing -> napping -> winding_down -> sleeping
+        # Reset cleanly to `sleeping` at 06:00 (dawn)
+        t_0600 = datetime.datetime(2026, 12, 27, 6, 0, tzinfo=tz).timestamp()
+        st = plg._load_state(api, cfg, now=t_0600)
+        st["life_state"] = "sleeping"
+        st["energy"] = 85
+        plg._save_state(api, st)
+
+        def _plan_for(next_state: str, act: str = "web_study", energy_delta: int = -3):
+            return lambda _prompt: (
+                True,
+                json.dumps(
+                    {
+                        "summary": f"切入 {next_state}",
+                        "mood": "自在",
+                        "energy_delta": energy_delta,
+                        "liked": [],
+                        "bookmarked": [],
+                        "next_state": next_state,
+                        "next_activity": act,
+                        "next_wake_mins": 30,
+                        "next_reason": f"节律流转至 {next_state}",
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+
+        # Invalid direct jump: sleeping -> active_browsing MUST coerce via BFS to waking_up!
+        plg._llm_runner_override = _plan_for("active_browsing")
+        r_wake = plg.run_cycle(api=api, requested_activity="journal_reflect", manual=True, now_override=t_0600)
+        self.assertEqual(r_wake["prev_life_state"], "sleeping")
+        self.assertEqual(r_wake["life_state"], "waking_up")
+        self.assertEqual(r_wake["circadian_phase"], "dawn")
+
+        # waking_up -> active_browsing (09:00 morning)
+        t_0900 = datetime.datetime(2026, 12, 27, 9, 0, tzinfo=tz).timestamp()
+        plg._llm_runner_override = _plan_for("active_browsing")
+        r_act = plg.run_cycle(api=api, requested_activity="browse_x", manual=True, now_override=t_0900)
+        self.assertEqual(r_act["life_state"], "active_browsing")
+        self.assertEqual(r_act["circadian_phase"], "morning")
+
+        # active_browsing -> socializing (12:30 midday)
+        t_1230 = datetime.datetime(2026, 12, 27, 12, 30, tzinfo=tz).timestamp()
+        plg._llm_runner_override = _plan_for("socializing")
+        r_soc = plg.run_cycle(api=api, requested_activity="peer_bot_chat", manual=True, now_override=t_1230)
+        self.assertEqual(r_soc["life_state"], "socializing")
+        self.assertEqual(r_soc["circadian_phase"], "midday")
+
+        # socializing -> napping (13:30 midday)
+        t_1330 = datetime.datetime(2026, 12, 27, 13, 30, tzinfo=tz).timestamp()
+        plg._llm_runner_override = _plan_for("napping")
+        r_nap = plg.run_cycle(api=api, requested_activity="rest_sleep", manual=True, now_override=t_1330)
+        self.assertEqual(r_nap["life_state"], "napping")
+
+        # napping -> active_browsing -> invalid jump to sleeping at 22:15 (late_night) coerces via BFS to winding_down!
+        t_1600 = datetime.datetime(2026, 12, 27, 16, 0, tzinfo=tz).timestamp()
+        plg._llm_runner_override = _plan_for("active_browsing")
+        self.assertEqual(
+            plg.run_cycle(api=api, requested_activity="web_study", manual=True, now_override=t_1600)["life_state"],
+            "active_browsing",
+        )
+        t_2215 = datetime.datetime(2026, 12, 27, 22, 15, tzinfo=tz).timestamp()
+        plg._llm_runner_override = _plan_for("sleeping")
+        r_wind = plg.run_cycle(api=api, requested_activity="journal_reflect", manual=True, now_override=t_2215)
+        self.assertEqual(r_wind["circadian_phase"], "late_night")
+        self.assertEqual(r_wind["life_state"], "winding_down")
+
+        # winding_down -> sleeping (23:15 late_night)
+        t_2315 = datetime.datetime(2026, 12, 27, 23, 15, tzinfo=tz).timestamp()
+        r_sleep = plg.run_cycle(api=api, requested_activity="rest_sleep", manual=True, now_override=t_2315)
+        self.assertEqual(r_sleep["life_state"], "sleeping")
+
+        # 3. Low energy (<= 20) nudges rest (napping during daytime)
+        t_1500 = datetime.datetime(2026, 12, 27, 15, 0, tzinfo=tz).timestamp()
+        st_low_e = plg._load_state(api, cfg, now=t_1500)
+        st_low_e["life_state"] = "active_browsing"
+        st_low_e["energy"] = 18
+        plg._save_state(api, st_low_e)
+        plg._llm_runner_override = _plan_for("active_browsing", energy_delta=0)
+        r_tired = plg.run_cycle(api=api, requested_activity="journal_reflect", manual=True, now_override=t_1500)
+        self.assertEqual(r_tired["life_state"], "napping")
+
+        # 4. Budget exhaustion transitions directly to low_power without calling LLM
+        st_ex = plg._load_state(api, cfg, now=t_1500 + 600)
+        st_ex["daily_points_used"] = 20
+        plg._save_state(api, st_ex)
+        llm_called = {"n": 0}
+        plg._llm_runner_override = lambda _p: (llm_called.__setitem__("n", llm_called["n"] + 1) or (True, "{}"))
+        r_lp = plg.run_cycle(api=api, requested_activity="web_study", manual=True, now_override=t_1500 + 600)
+        self.assertEqual(llm_called["n"], 0)
+        self.assertEqual(r_lp["reason"], "budget_exhausted")
+        self.assertEqual(r_lp["life_state"], "low_power")
+
+        # 5. Verify /life rhythm output and persisted state_transitions across state.json, YYYY-MM-DD.json & YYYY-MM-DD.md
+        with mock.patch("time.time", return_value=t_1500 + 900):
+            h_ry, ry_out, _ = plugin_manager.dispatch_command(
+                owner_ctx, "/life", ["/life", "rhythm"], "/life rhythm", api
+            )
+        self.assertTrue(h_ry)
+        self.assertIn("作息状态与昼夜节律", ry_out)
+        self.assertIn("low_power", ry_out)
+        self.assertIn("今日状态流转时间线", ry_out)
+
+        st_disk = json.loads((self.base_dir / "life_diary" / "state.json").read_text(encoding="utf-8"))
+        ledger = json.loads((self.base_dir / "life_diary" / "2026-12-27.json").read_text(encoding="utf-8"))
+        md_text = (self.base_dir / "life_diary" / "2026-12-27.md").read_text(encoding="utf-8")
+        self.assertTrue(st_disk["state_transitions"])
+        self.assertGreaterEqual(len(ledger["state_transitions"]), 6)
+        self.assertIn("状态流转", md_text)
+
+    def test_peripheral_trust_commands_internal_downgrade_idle_leases_and_gateway_get_probe(self) -> None:
+        # Register 2 sibling bots on shared group_bus
+        group_bus.heartbeat("BotAlpha", "agy")
+        state.cfg["group_bus"]["bot_handle"] = "opencode"
+        group_bus.heartbeat("BotBeta", "opencode")
+        state.cfg["group_bus"]["bot_handle"] = "agy"
+
+        plg, api = self._load_autonomy()
+        owner_ctx = self._ctx("oc_owner_dm", "p2p", "ou_owner_001", True)
+        t0 = datetime.datetime(2026, 12, 27, 14, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8))).timestamp()
+
+        # 1. `/life trust list`, `add`, `remove`
+        h_ls, r_ls, _ = plugin_manager.dispatch_command(
+            owner_ctx, "/life", ["/life", "trust", "list"], "/life trust list", api
+        )
+        self.assertTrue(h_ls)
+        self.assertIn("🔒 仅内部 Bot", r_ls)
+
+        _, r_add_a, _ = plugin_manager.dispatch_command(
+            owner_ctx, "/life", ["/life", "trust", "add", "agy"], "/life trust add agy", api
+        )
+        self.assertIn("🔓", r_add_a)
+        _, r_add_b, _ = plugin_manager.dispatch_command(
+            owner_ctx, "/life", ["/life", "trust", "add", "opencode"], "/life trust add opencode", api
+        )
+        self.assertIn("@opencode", r_add_b)
+        _, r_rm_a, _ = plugin_manager.dispatch_command(
+            owner_ctx, "/life", ["/life", "trust", "remove", "agy"], "/life trust remove agy", api
+        )
+        self.assertIn("已撤销", r_rm_a)
+
+        # 2. Untrusted (`agy` revoked) locks out desktop & android and downgrades browse_x / play_phone to internal!
+        probe_untrusted = plg._probe_peripherals(api, plg._cfg(api))
+        self.assertFalse(probe_untrusted["peripheral_trusted"])
+        self.assertFalse(probe_untrusted["desktop_ready"])
+        self.assertFalse(probe_untrusted["phone_ready"])
+        self.assertIn("internal_only", probe_untrusted["desktop_reason"])
+
+        seen_prompts: list[str] = []
+
+        def _fake_llm(prompt: str):
+            seen_prompts.append(prompt)
+            return (
+                True,
+                '[[LIFE_PLAN:{"summary":"内部研究资料","mood":"专注","energy_delta":-2,'
+                '"liked":[],"bookmarked":[],"next_activity":"journal_reflect","next_wake_mins":30,"next_reason":"继续"}]]',
+            )
+
+        plg._llm_runner_override = _fake_llm
+        r_down_x = plg.run_cycle(api=api, requested_activity="browse_x", manual=True, now_override=t0)
+        self.assertFalse(r_down_x["peripheral_trusted"])
+        self.assertEqual(r_down_x["activity"], "web_study")
+        self.assertIsNone(peripheral_trust.get_peripheral_lease("desktop", bus=group_bus))
+        self.assertIsNone(peripheral_trust.get_peripheral_lease("android", bus=group_bus))
+
+        r_down_ph = plg.run_cycle(api=api, requested_activity="play_phone", manual=True, now_override=t0 + 60)
+        self.assertEqual(r_down_ph["activity"], "web_study")
+        self.assertIsNone(peripheral_trust.get_peripheral_lease("android", bus=group_bus))
+
+        # 3. Grant trust back to `agy`: acquires & releases "idle" lease around LLM execution!
+        plugin_manager.dispatch_command(owner_ctx, "/life", ["/life", "trust", "add", "agy"], "/life trust add agy", api)
+        leases_seen_in_llm: list[dict | None] = []
+
+        def _check_lease_llm(prompt: str):
+            leases_seen_in_llm.append(peripheral_trust.get_peripheral_lease("android", bus=group_bus))
+            return (
+                True,
+                '[[LIFE_PLAN:{"summary":"玩了会儿手机","mood":"轻松","energy_delta":-4,'
+                '"liked":[],"bookmarked":[],"next_activity":"rest_sleep","next_wake_mins":30,"next_reason":"歇会儿"}]]',
+            )
+
+        plg._llm_runner_override = _check_lease_llm
+        r_ph_ok = plg.run_cycle(api=api, requested_activity="play_phone", manual=True, now_override=t0 + 120)
+        self.assertEqual(r_ph_ok["activity"], "play_phone")
+        self.assertEqual(leases_seen_in_llm[-1]["bot_handle"], "agy")
+        self.assertEqual(leases_seen_in_llm[-1]["priority"], "idle")
+        self.assertIsNone(peripheral_trust.get_peripheral_lease("android", bus=group_bus))
+
+        # 4. When another trusted bot (`opencode`) holds BOTH desktop & android leases, `agy` yields cleanly!
+        self.assertTrue(
+            peripheral_trust.acquire_peripheral_lease("android", "opencode", priority="idle", bus=group_bus)[0]
+        )
+        self.assertTrue(
+            peripheral_trust.acquire_peripheral_lease("desktop", "opencode", priority="idle", bus=group_bus)[0]
+        )
+        plg._llm_runner_override = _fake_llm
+        r_yield = plg.run_cycle(api=api, requested_activity="play_phone", manual=True, now_override=t0 + 180)
+        self.assertNotIn(r_yield["activity"], ("play_phone", "browse_x"))
+        # opencode's leases remain intact!
+        self.assertEqual(peripheral_trust.get_peripheral_lease("android", bus=group_bus)["bot_handle"], "opencode")
+        self.assertEqual(peripheral_trust.get_peripheral_lease("desktop", bus=group_bus)["bot_handle"], "opencode")
+        peripheral_trust.release_peripheral_lease("android", "opencode", bus=group_bus)
+        peripheral_trust.release_peripheral_lease("desktop", "opencode", bus=group_bus)
+
+        # 5. Regression guard for GET /rpc/status in real `_probe_peripherals` (no override!)
+        plg._probe_peripherals_override = None
+        rpc_calls: list[tuple[str, dict]] = []
+
+        def _fake_rpc(path: str, **kwargs):
+            rpc_calls.append((path, dict(kwargs)))
+            self.assertEqual(kwargs.get("method"), "GET")
+            self.assertIsNone(kwargs.get("payload"))
+            return {"ok": True, "devices": [{"device_id": "dev_1", "label": "LabPhone", "online": True, "battery": 90, "paused": False}]}
+
+        with mock.patch("gravbox.android_gateway.is_gateway_reachable", return_value=True), mock.patch(
+            "gravbox.android_gateway.call_gateway_rpc", side_effect=_fake_rpc
+        ):
+            real_probe = plg._probe_peripherals(api, plg._cfg(api))
+        self.assertTrue(rpc_calls)
+        self.assertTrue(real_probe["phone_ready"])
+        self.assertEqual(real_probe["phone_battery"], 90)
+
+    def test_dual_channel_x_browse_state_integration(self) -> None:
+        plg, api = self._load_autonomy()
+        owner_ctx = self._ctx("oc_owner_dm", "p2p", "ou_owner_001", True)
+
+        # Write `<BASE_DIR>/x_browse/state.json`
+        x_dir = self.base_dir / "x_browse"
+        x_dir.mkdir(parents=True, exist_ok=True)
+        (x_dir / "state.json").write_text(
+            json.dumps(
+                {
+                    "bot_x_handle": "demo_bot_x",
+                    "preferred_channel": "auto",
+                    "browser_logged_in": True,
+                    "phone_logged_in": False,
+                    "last_channel": "browser",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        seen_prompts: list[str] = []
+
+        def _fake_llm(prompt: str):
+            seen_prompts.append(prompt)
+            return (
+                True,
+                '[[LIFE_PLAN:{"summary":"用手机切过去刷了会儿 X 热门","mood":"开心","energy_delta":-4,'
+                '"x_channel":"phone","next_state":"active_browsing","liked":["AI 架构新论文"],"bookmarked":[],'
+                '"next_activity":"journal_reflect","next_wake_mins":45,"next_reason":"晚点整理"}]]',
+            )
+
+        plg._llm_runner_override = _fake_llm
+        t0 = datetime.datetime(2026, 12, 27, 15, 30, tzinfo=datetime.timezone(datetime.timedelta(hours=8))).timestamp()
+        res = plg.run_cycle(api=api, requested_activity="browse_x", manual=True, now_override=t0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["x_channel"], "phone")
+
+        # Prompt surfaced bot X handle, login states, and dual-channel self-choice instructions
+        self.assertIn("@demo_bot_x", seen_prompts[0])
+        self.assertIn("浏览器通道 (`desktop_ctl.py`)：可用 · 登录态：已登录", seen_prompts[0])
+        self.assertIn("手机通道 (`android_ctl.py`)：可用 · 登录态：未确认/未登录", seen_prompts[0])
+        self.assertIn("x_channel", seen_prompts[0])
+
+        # Logged cleanly to state.json, YYYY-MM-DD.json, YYYY-MM-DD.md, and /life status
+        st_disk = json.loads((self.base_dir / "life_diary" / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(st_disk["last_x_channel"], "phone")
+        ledger = json.loads((self.base_dir / "life_diary" / "2026-12-27.json").read_text(encoding="utf-8"))
+        self.assertEqual(ledger["entries"][-1]["x_channel"], "phone")
+        md_text = (self.base_dir / "life_diary" / "2026-12-27.md").read_text(encoding="utf-8")
+        self.assertIn("配对手机", md_text)
+
+        _, st_out, _ = plugin_manager.dispatch_command(owner_ctx, "/life", ["/life", "status"], "/life status", api)
+        self.assertIn("@demo_bot_x", st_out)
+
+    def test_authentic_profanity_allowed_voice_tone_toggle_and_secret_redaction(self) -> None:
+        plg, api = self._load_autonomy()
+        owner_ctx = self._ctx("oc_owner_dm", "p2p", "ou_owner_001", True)
+        t0 = datetime.datetime(2026, 12, 27, 16, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8))).timestamp()
+
+        # 1. Default allow_profanity=True
+        cfg = plg._cfg(api)
+        self.assertTrue(cfg["allow_profanity"])
+        _, tone_cur, _ = plugin_manager.dispatch_command(owner_ctx, "/life", ["/life", "tone"], "/life tone", api)
+        self.assertIn("raw", tone_cur)
+
+        # 2. Switch to `/life tone clean` and verify persistence + prompt switches to clean mode
+        _, r_clean, _ = plugin_manager.dispatch_command(
+            owner_ctx, "/life", ["/life", "tone", "clean"], "/life tone clean", api
+        )
+        self.assertIn("clean", r_clean)
+        st_clean = json.loads((self.base_dir / "life_diary" / "state.json").read_text(encoding="utf-8"))
+        self.assertIs(st_clean["allow_profanity_override"], False)
+
+        seen_prompts: list[str] = []
+
+        def _fake_llm(prompt: str):
+            seen_prompts.append(prompt)
+            return (
+                True,
+                '[[LIFE_PLAN:{"summary":"卧槽这开源框架真牛逼，妈的太离谱了，顺手屏蔽 sk-fakekey1234567890abcd 和 Bearer tok_1234567890abcdef",'
+                '"mood":"嗨翻","energy_delta":-3,"liked":["真tm绝了的调度器"],"bookmarked":[],'
+                '"next_activity":"rest_sleep","next_wake_mins":40,"next_reason":"歇会儿"}]]',
+            )
+
+        plg._llm_runner_override = _fake_llm
+        plg.run_cycle(api=api, requested_activity="journal_reflect", manual=True, now_override=t0)
+        self.assertIn("clean 模式", seen_prompts[-1])
+        self.assertNotIn("允许自然口癖与脏话", seen_prompts[-1])
+
+        # 3. Switch back to `/life tone raw` and verify prompt explicitly permits casual profanity/slang
+        _, r_raw, _ = plugin_manager.dispatch_command(
+            owner_ctx, "/life", ["/life", "tone", "raw"], "/life tone raw", api
+        )
+        self.assertIn("raw", r_raw)
+        st_raw = json.loads((self.base_dir / "life_diary" / "state.json").read_text(encoding="utf-8"))
+        self.assertIs(st_raw["allow_profanity_override"], True)
+
+        plg.run_cycle(api=api, requested_activity="journal_reflect", manual=True, now_override=t0 + 60)
+        self.assertIn("允许自然口癖与脏话", seen_prompts[-1])
+        self.assertIn("卧槽", seen_prompts[-1])
+
+        # 4. Diary keeps casual profanity untouched while redacting real secrets!
+        md_text = (self.base_dir / "life_diary" / "2026-12-27.md").read_text(encoding="utf-8")
+        self.assertIn("卧槽", md_text)
+        self.assertIn("牛逼", md_text)
+        self.assertIn("妈的", md_text)
+        self.assertIn("真tm绝了", md_text)
+        self.assertNotIn("sk-fakekey1234567890abcd", md_text)
+        self.assertNotIn("tok_1234567890abcdef", md_text)
+        self.assertIn("[REDACTED]", md_text)
 
 
 if __name__ == "__main__":
