@@ -193,6 +193,12 @@ class GlassTabBar @JvmOverloads constructor(
         invalidate()
     }
 
+    /** Marks the cached dock backdrop dirty (e.g. when switching Aurora/Grid backdrop styles). */
+    fun invalidateBackdrop() {
+        barBgDirty = true
+        invalidate()
+    }
+
     private fun resolveBackdrop(): GlassBackdropLayout? {
         val existing = cachedBackdrop?.get()
         if (existing != null) return existing

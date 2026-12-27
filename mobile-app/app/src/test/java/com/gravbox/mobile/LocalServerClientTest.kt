@@ -165,6 +165,7 @@ class LocalServerClientTest {
             botId = "claude-dev",
             name = "Claude Dev",
             botHandle = "claude-dev",
+            botAliases = listOf("克劳德", "claude"),
             appId = "cli_demo",
             appSecret = "   ",
             apiKey = "sk-ant-123",
@@ -174,8 +175,33 @@ class LocalServerClientTest {
         assertEquals("claude-dev", payload.getString("bot_id"))
         assertEquals("Claude Dev", payload.getString("name"))
         assertEquals("claude-dev", payload.getString("bot_handle"))
+        assertEquals(2, payload.getJSONArray("bot_aliases").length())
         assertFalse(payload.has("app_secret"))
         assertEquals("sk-ant-123", payload.getString("api_key"))
         assertEquals(2, payload.getJSONArray("owner_open_ids").length())
+    }
+
+    @Test
+    fun parseAuthSessionJsonAndAliasesWork() {
+        val raw = """
+            {
+              "ok": true,
+              "session_id": "auth_abc123",
+              "backend": "agy",
+              "running": true,
+              "auth_url": "https://accounts.example.com/oauth",
+              "email": "user@example.com",
+              "auth_ready": false,
+              "lines": ["Open URL", "Waiting for code..."]
+            }
+        """.trimIndent()
+        val res = LocalServerClient.parseAuthSessionJson(raw)
+        assertTrue(res.ok)
+        assertEquals("auth_abc123", res.sessionId)
+        assertEquals("https://accounts.example.com/oauth", res.authUrl)
+        assertEquals("user@example.com", res.email)
+        assertEquals(2, res.lines.size)
+
+        assertEquals(listOf("小助手", "反重力"), LocalServerClient.parseBotAliases("小助手，反重力, 小助手"))
     }
 }

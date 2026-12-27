@@ -36,6 +36,7 @@ data class ManagedBotSummary(
     val isDefault: Boolean = true,
     val name: String = "Primary Bot",
     val botHandle: String = "",
+    val botAliases: List<String> = emptyList(),
     val backend: String = "agy",
     val appId: String = "",
     val hasAppSecret: Boolean = false,
@@ -65,10 +66,24 @@ data class BackendProbeInfo(
     val authReady: Boolean = false,
     val authStatus: String = "unknown",
     val authDetail: String = "",
+    val email: String = "",
     val hasApiKey: Boolean = false,
     val apiKeyEnv: String = "",
     val oauthCmd: String = "",
     val installCmd: String = "",
+)
+
+data class LocalAuthSessionState(
+    val ok: Boolean,
+    val sessionId: String = "",
+    val backend: String = "",
+    val running: Boolean = false,
+    val exitCode: Int? = null,
+    val authUrl: String = "",
+    val email: String = "",
+    val authReady: Boolean = false,
+    val lines: List<String> = emptyList(),
+    val error: String = "",
 )
 
 data class LocalPluginInfo(
@@ -116,6 +131,7 @@ data class LocalServerConfig(
     val botId: String = "default",
     val name: String = "Primary Bot",
     val botHandle: String = "",
+    val botAliases: List<String> = emptyList(),
     val sandboxMode: String = "local",
     val backend: String = "agy",
     val appId: String = "",
@@ -213,6 +229,7 @@ object LocalServerClient {
     val VALID_BACKENDS: List<String> = listOf("agy", "opencode", "claude", "codex", "zcode", "dsh")
 
     private val OWNER_SPLIT_REGEX = Regex("[\\s,;，；]+")
+    private val ALIAS_SPLIT_REGEX = Regex("[,;，；\\n]+")
 
     private val jsonMediaType by lazy { "application/json; charset=utf-8".toMediaType() }
 
@@ -258,6 +275,12 @@ object LocalServerClient {
 
     fun parseOwnerOpenIds(raw: String): List<String> =
         raw.split(OWNER_SPLIT_REGEX)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    fun parseBotAliases(raw: String): List<String> =
+        raw.split(ALIAS_SPLIT_REGEX)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
@@ -371,10 +394,15 @@ object LocalServerClient {
             ?: optCleanString(cfgObj, "android_gateway_public_ws_url", "").trim()
 
         val botId = optCleanString(cfgObj, "bot_id", DEFAULT_BOT_ID).trim().ifBlank { DEFAULT_BOT_ID }
+        val aliases = parseStringList(cfgObj.optJSONArray("bot_aliases"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
         return LocalServerConfig(
             botId = botId,
             name = optCleanString(cfgObj, "name", if (botId == DEFAULT_BOT_ID) "Primary Bot" else botId).trim(),
             botHandle = optCleanString(cfgObj, "bot_handle", "").trim(),
+            botAliases = aliases,
             sandboxMode = optCleanString(cfgObj, "sandbox_mode", "local").trim().ifBlank { "local" },
             backend = backend,
             appId = optCleanString(cfgObj, "app_id", "").trim(),
@@ -402,6 +430,7 @@ object LocalServerClient {
         botId: String = DEFAULT_BOT_ID,
         name: String? = null,
         botHandle: String? = null,
+        botAliases: List<String>? = null,
         apiKey: String? = null,
     ): JSONObject {
         val normalizedBackend = backend.trim().lowercase(Locale.US).ifBlank { "agy" }
@@ -431,6 +460,11 @@ object LocalServerClient {
         }
         if (botHandle != null) {
             payload.put("bot_handle", botHandle.trim())
+        }
+        if (botAliases != null) {
+            val aliasesArr = JSONArray()
+            botAliases.map { it.trim() }.filter { it.isNotEmpty() }.distinct().forEach { aliasesArr.put(it) }
+            payload.put("bot_aliases", aliasesArr)
         }
         val trimmedSecret = appSecret?.trim().orEmpty()
         if (trimmedSecret.isNotEmpty()) {
@@ -468,6 +502,7 @@ object LocalServerClient {
                         authReady = b.optBoolean("auth_ready", false),
                         authStatus = optCleanString(b, "auth_status", "unknown"),
                         authDetail = optCleanString(b, "auth_detail", ""),
+                        email = optCleanString(b, "email", ""),
                         hasApiKey = b.optBoolean("has_api_key", false),
                         apiKeyEnv = optCleanString(b, "api_key_env", ""),
                         oauthCmd = optCleanString(b, "oauth_cmd", ""),
@@ -480,6 +515,32 @@ object LocalServerClient {
             ok = true,
             botId = optCleanString(obj, "bot_id", DEFAULT_BOT_ID),
             backends = list,
+        )
+    }
+
+    fun parseAuthSessionJson(rawJson: String, httpOk: Boolean = true): LocalAuthSessionState {
+        val obj = try {
+            JSONObject(rawJson)
+        } catch (_: Exception) {
+            return LocalAuthSessionState(ok = false, error = "invalid_json")
+        }
+        val ok = obj.optBoolean("ok", httpOk)
+        if (!ok) {
+            return LocalAuthSessionState(
+                ok = false,
+                error = optCleanString(obj, "error", "auth_error"),
+            )
+        }
+        return LocalAuthSessionState(
+            ok = true,
+            sessionId = optCleanString(obj, "session_id", ""),
+            backend = optCleanString(obj, "backend", ""),
+            running = obj.optBoolean("running", false),
+            exitCode = optNullableInt(obj, "exit_code"),
+            authUrl = optCleanString(obj, "auth_url", ""),
+            email = optCleanString(obj, "email", ""),
+            authReady = obj.optBoolean("auth_ready", false),
+            lines = parseStringList(obj.optJSONArray("lines")),
         )
     }
 
@@ -667,6 +728,7 @@ object LocalServerClient {
         botId: String = DEFAULT_BOT_ID,
         name: String? = null,
         botHandle: String? = null,
+        botAliases: List<String>? = null,
         apiKey: String? = null,
         baseUrl: String = BASE_URL,
     ): LocalServerConfigResult = withContext(Dispatchers.IO) {
@@ -689,6 +751,7 @@ object LocalServerClient {
             botId = botId,
             name = name,
             botHandle = botHandle,
+            botAliases = botAliases,
             apiKey = apiKey,
         )
         val cleanBase = baseUrl.trimEnd('/')
@@ -723,6 +786,7 @@ object LocalServerClient {
         appSecret: String? = null,
         apiKey: String? = null,
         botHandle: String = "",
+        botAliases: List<String> = emptyList(),
         ownerOpenIds: List<String> = emptyList(),
         unifiedBrain: Boolean = false,
         androidGatewayEnabled: Boolean = false,
@@ -741,6 +805,7 @@ object LocalServerClient {
             botId = "",
             name = name,
             botHandle = botHandle,
+            botAliases = botAliases,
             apiKey = apiKey,
         ).apply {
             remove("bot_id")
@@ -812,6 +877,81 @@ object LocalServerClient {
                 error = e.message?.take(120) ?: e.javaClass.simpleName,
             )
         }
+    }
+
+    suspend fun startAuthSession(
+        backend: String,
+        baseUrl: String = BASE_URL,
+    ): LocalAuthSessionState = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trimEnd('/')
+        val payload = JSONObject().put("backend", backend.trim().lowercase(Locale.US))
+        val request = Request.Builder()
+            .url("$cleanBase/api/auth/start")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        try {
+            actionHttpClient.newCall(request).execute().use { resp ->
+                parseAuthSessionJson(resp.body?.string().orEmpty(), httpOk = resp.isSuccessful)
+            }
+        } catch (e: Exception) {
+            LocalAuthSessionState(ok = false, error = e.message?.take(120) ?: e.javaClass.simpleName)
+        }
+    }
+
+    suspend fun pollAuthSession(
+        sessionId: String,
+        baseUrl: String = BASE_URL,
+    ): LocalAuthSessionState = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trimEnd('/')
+        val qSid = URLEncoder.encode(sessionId.trim(), "UTF-8")
+        val request = Request.Builder()
+            .url("$cleanBase/api/auth/status?session_id=$qSid")
+            .get()
+            .build()
+        try {
+            probeHttpClient.newCall(request).execute().use { resp ->
+                parseAuthSessionJson(resp.body?.string().orEmpty(), httpOk = resp.isSuccessful)
+            }
+        } catch (e: Exception) {
+            LocalAuthSessionState(ok = false, error = e.message?.take(120) ?: e.javaClass.simpleName)
+        }
+    }
+
+    suspend fun submitAuthCode(
+        sessionId: String,
+        code: String,
+        baseUrl: String = BASE_URL,
+    ): LocalAuthSessionState = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trimEnd('/')
+        val payload = JSONObject()
+            .put("session_id", sessionId.trim())
+            .put("code", code.trim())
+        val request = Request.Builder()
+            .url("$cleanBase/api/auth/submit")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        try {
+            actionHttpClient.newCall(request).execute().use { resp ->
+                parseAuthSessionJson(resp.body?.string().orEmpty(), httpOk = resp.isSuccessful)
+            }
+        } catch (e: Exception) {
+            LocalAuthSessionState(ok = false, error = e.message?.take(120) ?: e.javaClass.simpleName)
+        }
+    }
+
+    suspend fun cancelAuthSession(
+        sessionId: String,
+        baseUrl: String = BASE_URL,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trimEnd('/')
+        val payload = JSONObject().put("session_id", sessionId.trim())
+        val request = Request.Builder()
+            .url("$cleanBase/api/auth/cancel")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        runCatching {
+            probeHttpClient.newCall(request).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
     }
 
     suspend fun fetchPlugins(
@@ -1104,6 +1244,7 @@ object LocalServerClient {
             isDefault = obj.optBoolean("is_default", botId == DEFAULT_BOT_ID),
             name = optCleanString(obj, "name", if (botId == DEFAULT_BOT_ID) "Primary Bot" else botId),
             botHandle = optCleanString(obj, "bot_handle", ""),
+            botAliases = parseStringList(obj.optJSONArray("bot_aliases")),
             backend = optCleanString(obj, "backend", "agy").lowercase(Locale.US).ifBlank { "agy" },
             appId = optCleanString(obj, "app_id", ""),
             hasAppSecret = obj.optBoolean("has_app_secret", false),

@@ -73,7 +73,6 @@ open class GlassSurfaceView @JvmOverloads constructor(
         set(value) {
             if (field != value) {
                 field = value
-                syncHardwareLayer()
                 invalidate()
             }
         }
@@ -132,18 +131,6 @@ open class GlassSurfaceView @JvmOverloads constructor(
         return found
     }
 
-    private fun syncHardwareLayer(w: Int = width, h: Int = height) {
-        val shouldUseHw = !liveBackdrop &&
-            isAttachedToWindow &&
-            w > 0 &&
-            h > 0 &&
-            w.toLong() * h.toLong() <= MAX_HARDWARE_LAYER_PIXELS
-        val desired = if (shouldUseHw) LAYER_TYPE_HARDWARE else LAYER_TYPE_NONE
-        if (layerType != desired) {
-            setLayerType(desired, null)
-        }
-    }
-
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
@@ -151,12 +138,6 @@ open class GlassSurfaceView @JvmOverloads constructor(
         if (explicitSurface == null) {
             optics = GlassOptics.forSurface(glassSurface)
         }
-        syncHardwareLayer()
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        syncHardwareLayer(w, h)
     }
 
     override fun onDetachedFromWindow() {
@@ -166,9 +147,6 @@ open class GlassSurfaceView @JvmOverloads constructor(
         cachedDrawParams = null
         animating = false
         lastFrameNs = 0L
-        if (layerType != LAYER_TYPE_NONE) {
-            setLayerType(LAYER_TYPE_NONE, null)
-        }
         super.onDetachedFromWindow()
     }
 
@@ -362,8 +340,4 @@ open class GlassSurfaceView @JvmOverloads constructor(
     }
 
     protected fun currentPressAmount(): Float = pressSpring.x
-
-    companion object {
-        private const val MAX_HARDWARE_LAYER_PIXELS = 3_500_000L
-    }
 }

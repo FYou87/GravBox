@@ -908,6 +908,63 @@ class MobileNodeAndPWATests(unittest.TestCase):
         )
         self.assertEqual(code_bad, 400)
 
+    def test_exclusive_gateway_binding_aliases_and_oauth_session_bridge(self) -> None:
+        # 1. Default enables android_gateway on port 8766 + sets bot_aliases
+        code, res1, _ = self._http_post_json(
+            "/api/server/config",
+            {
+                "app_id": "cli_gw_1",
+                "app_secret": "sec_gw_1",
+                "backend": "agy",
+                "bot_aliases": ["小助手", "反重力"],
+                "android_gateway": {"enabled": True, "port": 8766},
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(res1["config"]["bot_aliases"], ["小助手", "反重力"])
+        self.assertTrue(res1["config"]["android_gateway"]["enabled"])
+
+        # 2. Creating Bot 2 with android_gateway enabled on 8766 exclusively transfers port 8766 away from default!
+        code, res2, _ = self._http_post_json(
+            "/api/bots",
+            {
+                "name": "主控 Bot2",
+                "backend": "claude",
+                "app_id": "cli_gw_2",
+                "app_secret": "sec_gw_2",
+                "bot_aliases": "克劳德, claude",
+                "android_gateway": {"enabled": True, "port": 8766},
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(res2["config"]["bot_aliases"], ["克劳德", "claude"])
+        bots_by_id = {b["bot_id"]: b for b in res2["bots"]}
+        self.assertFalse(bots_by_id["default"]["android_gateway_enabled"])
+        self.assertTrue(bots_by_id[res2["bot"]["bot_id"]]["android_gateway_enabled"])
+
+        # 3. In-app OAuth session bridge: captures auth_url, accepts pasted code, captures email
+        mock_auth = self.base_dir / "mock_oauth.py"
+        mock_auth.write_text(
+            "import sys\n"
+            "print('Open this URL: https://accounts.example.com/oauth?state=abc123', flush=True)\n"
+            "code = sys.stdin.readline().strip()\n"
+            "if code == 'GOOD_CODE_42':\n"
+            "    print('Signed in as tester@example.org', flush=True)\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        sess_res = self.httpd.node.auth_mgr.start("agy", cmd_override=[sys.executable, str(mock_auth)])
+        self.assertTrue(sess_res["ok"])
+        self.assertEqual(sess_res["auth_url"], "https://accounts.example.com/oauth?state=abc123")
+        sid = sess_res["session_id"]
+
+        code, sub_res, _ = self._http_post_json("/api/auth/submit", {"session_id": sid, "code": "GOOD_CODE_42"})
+        self.assertEqual(code, 200)
+        self.assertTrue(sub_res["auth_ready"])
+        self.assertFalse(sub_res["running"])
+        self.assertEqual(sub_res["email"], "tester@example.org")
+
 
 if __name__ == "__main__":
     unittest.main()

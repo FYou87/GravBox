@@ -301,6 +301,13 @@ class Tr(val zh: Boolean) {
             "Used for multi-bot @handoff & /relay in shared Feishu groups.",
             "用于在同群多 Bot 接棒与 /relay 协作中标识当前机器人。",
         )
+    val botAliasesLabel: String get() = t("Wake Aliases (optional)", "群聊唤醒昵称（可选）")
+    val botAliasesPlaceholder: String get() = t("e.g. Assistant, Antigravity", "例如：小助手, 反重力（逗号分隔）")
+    val botAliasesHint: String
+        get() = t(
+            "Comma-separated names to wake this bot in groups without @mention.",
+            "逗号分隔，群里直呼这些昵称也能唤醒对应机器人。",
+        )
     val primaryBotDefaultName: String get() = t("Primary Bot", "主机器人")
     val badgePrimaryBot: String get() = t("Primary", "主")
     val badgeNeedsRestart: String get() = t("Restart", "需重启")
@@ -322,9 +329,56 @@ class Tr(val zh: Boolean) {
     val syncOwnersAppliedHint: String get() = t("Synced known admin Open IDs.", "已同步本机已有管理员 Open ID。")
     fun gatewayPortConflictHint(otherName: String, port: Int): String =
         t(
-            "Note: \"$otherName\" also uses gateway port $port. Keep only one enabled or use another port.",
-            "提示：「$otherName」也开启了 $port 外设网关，建议同一端口只开一个 Bot。",
+            "Saving will exclusively transfer port $port from \"$otherName\" to this bot so they never collide.",
+            "保存后将自动从「$otherName」接管 $port 端口（独占本机外设主控权，避免多 Bot 冲突）。",
         )
+    val botsOfflineHint: String
+        get() = t(
+            "Launch the local engine above to view, add, and manage multiple bots.",
+            "拉起上方本机引擎后，即可在此通过 4 步向导添加并管理多只机器人。",
+        )
+    val engineUpgradeHint: String
+        get() = t(
+            "Your Termux engine is on an older version. Run 'cd ~/GravBox && git pull' and restart it to unlock multi-bot, OAuth & plugins.",
+            "检测到本机 Termux 引擎版本较旧，请在 Termux 执行 cd ~/GravBox && git pull 并重启引擎以启用多 Bot、授权向导与插件管理。",
+        )
+
+    // 4-Step Add Bot Wizard & In-App OAuth
+    val wizardTitle: String get() = t("Add Bot · 4-Step Wizard", "添加新 Bot · 4 步向导")
+    fun wizardStepLabel(step: Int): String = when (step) {
+        0 -> t("Step 1/4 · Choose Agent", "第 1/4 步 · 选择 Agent 引擎")
+        1 -> t("Step 2/4 · Authorize & Login", "第 2/4 步 · 授权登录 / 填凭据")
+        2 -> t("Step 3/4 · Feishu Bot Config", "第 3/4 步 · 配置对应飞书机器人")
+        else -> t("Step 4/4 · Admin & Host Control", "第 4/4 步 · 设置为管理员与主控")
+    }
+    val wizardStepShort1: String get() = t("1.Agent", "1 选引擎")
+    val wizardStepShort2: String get() = t("2.Auth", "2 授权")
+    val wizardStepShort3: String get() = t("3.Feishu", "3 配飞书")
+    val wizardStepShort4: String get() = t("4.Admin", "4 管理员")
+    val wizardPrevAction: String get() = t("Back", "上一步")
+    val wizardNextAction: String get() = t("Next", "下一步")
+    val wizardFinishStartAction: String get() = t("Create & Start", "完成创建并启动")
+    val wizardFinishSaveAction: String get() = t("Save Only", "仅保存")
+    val wizardAutoBindAdminTitle: String get() = t("Auto-bind First DM as Admin", "首次私聊自动认主（推荐）")
+    val wizardAutoBindAdminDesc: String
+        get() = t(
+            "Leave Owner Open ID blank so the first person messaging this bot becomes Owner",
+            "留空 Owner Open ID，首位私聊该机器人的飞书用户自动绑定为管理员",
+        )
+    val wizardExclusiveGatewayTitle: String get() = t("Set as Phone Host Bot (Port 8766)", "设为本机外设主控 Bot（独占 8766）")
+    val wizardExclusiveGatewayDesc: String
+        get() = t(
+            "Exclusive binding for Feishu /phone screen control; automatically transfers from any previous host bot",
+            "把本机控屏权绑定给这只 Bot，保存时自动接管 8766 端口",
+        )
+    val inAppOAuthStartAction: String get() = t("Start OAuth Login", "发起授权登录")
+    val inAppOAuthOpenBrowserAction: String get() = t("Open Browser", "打开浏览器授权")
+    val inAppOAuthCodePlaceholder: String get() = t("Paste callback code or redirect URL", "粘贴浏览器返回的授权码或回调链接")
+    val inAppOAuthSubmitAction: String get() = t("Submit Code", "提交授权码")
+    val inAppOAuthCancelAction: String get() = t("Cancel", "取消")
+    val inAppOAuthWaitingUrl: String get() = t("Starting CLI OAuth session, waiting for login URL…", "正在拉起授权会话，等待生成登录链接…")
+    val inAppOAuthSuccessHint: String get() = t("Authorization complete!", "授权登录成功！")
+    val inAppOAuthFallbackTermux: String get() = t("Termux Terminal", "改用 Termux 终端")
 
     // Agent CLI Auth & API Key
     val agentAuthTitle: String get() = t("Agent CLI & Auth", "Agent CLI 与授权状态")

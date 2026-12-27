@@ -33,6 +33,7 @@ class GravBoxBackdropView(context: Context) : View(context) {
         set(value) {
             if (field != value) {
                 field = value
+                clearCache()
                 (parent as? GlassBackdropLayout)?.markStaticBackgroundDirty()
                 invalidate()
             }
@@ -136,51 +137,48 @@ class GravBoxBackdropView(context: Context) : View(context) {
                 canvas,
                 w * 0.16f,
                 h * 0.17f,
-                maxDim * 0.44f,
+                maxDim * 0.46f,
                 if (isDark) Color.parseColor("#2563EB") else Color.parseColor("#93C5FD"),
-                if (isDark) 0.30f else 0.34f,
+                if (isDark) 0.34f else 0.38f,
             )
             drawOrb(
                 canvas,
                 w * 0.86f,
                 h * 0.25f,
-                maxDim * 0.38f,
+                maxDim * 0.40f,
                 if (isDark) Color.parseColor("#7C3AED") else Color.parseColor("#DDD6FE"),
-                if (isDark) 0.28f else 0.38f,
+                if (isDark) 0.30f else 0.42f,
             )
             drawOrb(
                 canvas,
                 w * 0.20f,
                 h * 0.70f,
-                maxDim * 0.36f,
+                maxDim * 0.38f,
                 if (isDark) Color.parseColor("#0891B2") else Color.parseColor("#99F6E4"),
-                if (isDark) 0.24f else 0.32f,
+                if (isDark) 0.26f else 0.36f,
             )
             drawOrb(
                 canvas,
                 w * 0.82f,
                 h * 0.80f,
-                maxDim * 0.38f,
+                maxDim * 0.40f,
                 if (isDark) Color.parseColor("#EA580C") else Color.parseColor("#FED7AA"),
-                if (isDark) 0.20f else 0.26f,
+                if (isDark) 0.22f else 0.30f,
             )
             orbPaint.shader = null
+            return
         }
 
-        // Signature fine architectural grid (40dp cells, soft radial edge fade)
-        val cell = dp(40f)
+        // Crisp architectural 40dp grid (clearly distinct from Aurora, readable even around full-width cards)
+        val cell = dp(36f)
         val baseLineColor = if (isDark) Color.WHITE else Color.BLACK
-        val maxAlpha = if (curStyle == GravBoxBackdropStyle.GRID) {
-            if (isDark) 0.10f else 0.085f
-        } else {
-            if (isDark) 0.058f else 0.050f
-        }
-        linePaint.strokeWidth = dp(0.75f).coerceAtLeast(1f)
+        val maxAlpha = if (isDark) 0.15f else 0.125f
+        linePaint.strokeWidth = dp(0.9f).coerceAtLeast(1f)
 
         val cx = w * 0.5f
         val cy = h * 0.45f
-        val rx = maxOf(w * 0.55f, 1f)
-        val ry = maxOf(h * 0.55f, 1f)
+        val rx = maxOf(w * 0.65f, 1f)
+        val ry = maxOf(h * 0.65f, 1f)
 
         val cols = (w / cell).toInt() + 1
         val rows = (h / cell).toInt() + 1
@@ -189,8 +187,7 @@ class GravBoxBackdropView(context: Context) : View(context) {
             for (r in 0..rows) {
                 val y = r * cell
                 val dist = hypot((x - cx) / rx, (y - cy) / ry)
-                val fade = ((1f - dist) / 0.55f).coerceIn(0f, 1f)
-                if (fade <= 0.02f) continue
+                val fade = (0.35f + 0.65f * ((1f - dist * 0.72f).coerceIn(0f, 1f)))
                 linePaint.color = withAlpha(baseLineColor, maxAlpha * fade)
                 canvas.drawLine(x, y, (x + cell).coerceAtMost(w), y, linePaint)
                 canvas.drawLine(x, y, x, (y + cell).coerceAtMost(h), linePaint)

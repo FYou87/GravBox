@@ -39,6 +39,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -52,6 +53,9 @@ VALID_BACKENDS: tuple[str, ...] = ("agy", "opencode", "claude", "codex", "zcode"
 DEFAULT_BOT_ID = "default"
 _BOT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _PLUGIN_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+_AUTH_URL_RE = re.compile(r"https://[^\s\"'<>)\]]+")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 
 BACKEND_SPECS: dict[str, dict[str, Any]] = {
     "agy": {
@@ -757,6 +761,7 @@ def _probe_single_backend(
     auth_ready = False
     auth_status = "not_installed" if not installed else "unknown"
     auth_detail = ""
+    logged_in_email = ""
 
     if has_api_key:
         auth_ready = True
@@ -779,20 +784,23 @@ def _probe_single_backend(
         check_env = os.environ.copy()
         check_env.update(env_values)
         rc, out = _run_cmd_no_leak([bin_path, *spec["auth_check_args"]], timeout=1.5, env=check_env)
+        clean_out = _ANSI_ESCAPE_RE.sub("", out or "").strip()
+        email_m = _EMAIL_RE.search(clean_out)
+        if email_m:
+            logged_in_email = email_m.group(0)
         if backend_id == "opencode":
             # OpenCode prints configured providers; even unauthenticated, free models may work
-            clean_out = (out or "").strip()
             if rc == 0 and clean_out and "no credentials" not in clean_out.lower() and "0 credentials" not in clean_out.lower():
                 auth_ready = True
                 auth_status = "ready"
-                auth_detail = "OAuth / Provider ready"
+                auth_detail = logged_in_email or "OAuth / Provider ready"
             else:
                 auth_status = "unauthenticated"
                 auth_detail = "Not logged in (free models may still work)"
         elif rc == 0:
             auth_ready = True
             auth_status = "ready"
-            auth_detail = "Logged in"
+            auth_detail = logged_in_email or "Logged in"
         elif rc == -1:
             auth_status = "unknown"
             auth_detail = "Auth check timed out"
@@ -811,6 +819,7 @@ def _probe_single_backend(
         "auth_ready": auth_ready,
         "auth_status": auth_status,
         "auth_detail": auth_detail,
+        "email": logged_in_email,
         "has_api_key": has_api_key,
         "api_key_env": spec["api_key_env"],
         "oauth_cmd": spec["oauth_cmd"],
@@ -947,6 +956,282 @@ def _merge_plugin_config_preserving_redacted(existing: Any, incoming: dict[str, 
         else:
             out[ks] = v
     return out
+
+
+class _AuthSession:
+    """Managed background CLI OAuth login session (captures auth URL & accepts callback code)."""
+
+    def __init__(self, session_id: str, backend: str, proc: subprocess.Popen[bytes], master_fd: int | None = None) -> None:
+        self.session_id = session_id
+        self.backend = backend
+        self.proc = proc
+        self.master_fd = master_fd
+        self.created_at = time.monotonic()
+        self.lines: collections.deque[str] = collections.deque(maxlen=120)
+        self.auth_url: str = ""
+        self.email: str = ""
+        self.lock = threading.Lock()
+
+
+class LocalAuthSessionManager:
+    """Runs OAuth CLI login sessions cleanly so the native App can open the browser & paste codes."""
+
+    _OAUTH_ARGV: dict[str, tuple[str, ...]] = {
+        "agy": ("login", "--no-browser"),
+        "claude": ("login",),
+        "codex": ("login",),
+        "opencode": ("--standalone", "auth", "login"),
+    }
+
+    def __init__(self, server_mgr: LocalServerManager) -> None:
+        self._server_mgr = server_mgr
+        self._lock = threading.RLock()
+        self._sessions: dict[str, _AuthSession] = {}
+
+    def _cleanup_stale_locked(self) -> None:
+        now = time.monotonic()
+        stale = [sid for sid, s in self._sessions.items() if (now - s.created_at) > 300.0]
+        for sid in stale:
+            sess = self._sessions.pop(sid, None)
+            if sess is not None:
+                self._terminate_session(sess)
+
+    def _terminate_session(self, sess: _AuthSession) -> None:
+        try:
+            if sess.proc.poll() is None:
+                if os.name == "posix" and hasattr(os, "killpg"):
+                    try:
+                        os.killpg(sess.proc.pid, signal.SIGTERM)
+                    except Exception:
+                        sess.proc.terminate()
+                else:
+                    sess.proc.terminate()
+                try:
+                    sess.proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    sess.proc.kill()
+        except Exception:
+            pass
+        if sess.proc.stdin is not None:
+            try:
+                sess.proc.stdin.close()
+            except Exception:
+                pass
+        if sess.master_fd is not None:
+            try:
+                os.close(sess.master_fd)
+            except OSError:
+                pass
+            sess.master_fd = None
+
+    def _ingest_text(self, sess: _AuthSession, text: str) -> None:
+        cleaned = _ANSI_ESCAPE_RE.sub("", text).replace("\r", "\n")
+        for raw_ln in cleaned.splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            with sess.lock:
+                sess.lines.append(ln[:300])
+                if not sess.auth_url:
+                    um = _AUTH_URL_RE.search(ln)
+                    if um:
+                        sess.auth_url = um.group(0).rstrip(".,;:")
+                em = _EMAIL_RE.search(ln)
+                if em and "example.com" not in em.group(0).lower():
+                    sess.email = em.group(0)
+
+    def _read_pty_loop(self, sess: _AuthSession, fd: int) -> None:
+        try:
+            while True:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                self._ingest_text(sess, chunk.decode("utf-8", errors="replace"))
+        finally:
+            self._server_mgr.invalidate_backends_cache()
+
+    def _read_pipe_loop(self, sess: _AuthSession) -> None:
+        stream = sess.proc.stdout
+        if stream is None:
+            return
+        try:
+            for raw in stream:
+                self._ingest_text(sess, raw.decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            self._server_mgr.invalidate_backends_cache()
+
+    def start(self, backend: str, cmd_override: list[str] | None = None) -> dict[str, Any]:
+        be = str(backend or "").strip().lower()
+        if be not in VALID_BACKENDS:
+            raise ValueError(f"invalid_backend:{be}")
+
+        if cmd_override is not None:
+            argv = list(cmd_override)
+        else:
+            args = self._OAUTH_ARGV.get(be)
+            if not args:
+                raise ValueError(f"oauth_not_supported:{be}")
+            bin_path = _resolve_backend_bin(BACKEND_SPECS[be]["bin_name"])
+            if not bin_path:
+                raise FileNotFoundError(f"cli_not_installed:{be}")
+            argv = [bin_path, *args]
+
+        env = os.environ.copy()
+        env["NO_COLOR"] = "1"
+        env["TERM"] = "dumb"
+        env["BROWSER"] = "true"
+
+        master_fd: int | None = None
+        slave_fd: int | None = None
+        use_pty = False
+        if os.name == "posix" and cmd_override is None:
+            try:
+                import pty
+
+                master_fd, slave_fd = pty.openpty()
+                use_pty = True
+            except Exception:
+                master_fd = None
+                slave_fd = None
+
+        try:
+            if use_pty and master_fd is not None and slave_fd is not None:
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    env=env,
+                    start_new_session=True,
+                )
+                os.close(slave_fd)
+                slave_fd = None
+            else:
+                popen_kw: dict[str, Any] = {
+                    "stdin": subprocess.PIPE,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.STDOUT,
+                    "env": env,
+                }
+                if os.name == "posix":
+                    popen_kw["start_new_session"] = True
+                proc = subprocess.Popen(argv, **popen_kw)
+        except Exception as exc:
+            if slave_fd is not None:
+                try:
+                    os.close(slave_fd)
+                except OSError:
+                    pass
+            if master_fd is not None:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+            raise RuntimeError(f"auth_spawn_failed:{exc}") from exc
+
+        sid = f"auth_{uuid.uuid4().hex[:12]}"
+        sess = _AuthSession(sid, be, proc, master_fd=master_fd)
+        with self._lock:
+            self._cleanup_stale_locked()
+            # Cancel any previous session for the same backend
+            for old_sid in [k for k, v in self._sessions.items() if v.backend == be]:
+                old = self._sessions.pop(old_sid, None)
+                if old is not None:
+                    self._terminate_session(old)
+            self._sessions[sid] = sess
+
+        if use_pty and master_fd is not None:
+            threading.Thread(target=self._read_pty_loop, args=(sess, master_fd), daemon=True).start()
+        else:
+            threading.Thread(target=self._read_pipe_loop, args=(sess,), daemon=True).start()
+
+        # Brief settle so fast CLIs emit the OAuth URL on the very first response
+        deadline = time.monotonic() + 0.8
+        while time.monotonic() < deadline:
+            with sess.lock:
+                if sess.auth_url or sess.proc.poll() is not None:
+                    break
+            time.sleep(0.05)
+
+        return self.status(sid)
+
+    def status(self, session_id: str) -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        with self._lock:
+            sess = self._sessions.get(sid)
+        if sess is None:
+            raise FileNotFoundError(f"auth_session_not_found:{sid}")
+        rc = sess.proc.poll()
+        running = rc is None
+        with sess.lock:
+            lines = list(sess.lines)
+            auth_url = sess.auth_url
+            email = sess.email
+        auth_ready = (not running and rc == 0)
+        return {
+            "ok": True,
+            "session_id": sid,
+            "backend": sess.backend,
+            "running": running,
+            "exit_code": rc,
+            "auth_url": auth_url,
+            "email": email,
+            "auth_ready": auth_ready,
+            "lines": lines[-40:],
+        }
+
+    def submit_code(self, session_id: str, code: str) -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        clean_code = str(code or "").strip()
+        if not clean_code or any(ch in clean_code for ch in ("\r", "\n", "\x00")):
+            raise ValueError("invalid_auth_code")
+        with self._lock:
+            sess = self._sessions.get(sid)
+        if sess is None:
+            raise FileNotFoundError(f"auth_session_not_found:{sid}")
+        if sess.proc.poll() is not None:
+            return self.status(sid)
+
+        payload = (clean_code + "\n").encode("utf-8")
+        try:
+            if sess.master_fd is not None:
+                os.write(sess.master_fd, payload)
+            elif sess.proc.stdin is not None:
+                sess.proc.stdin.write(payload)
+                sess.proc.stdin.flush()
+        except Exception as exc:
+            raise RuntimeError(f"auth_submit_failed:{exc}") from exc
+
+        # Wait briefly for completion
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and sess.proc.poll() is None:
+            time.sleep(0.08)
+        self._server_mgr.invalidate_backends_cache()
+        return self.status(sid)
+
+    def cancel(self, session_id: str) -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        with self._lock:
+            sess = self._sessions.pop(sid, None)
+        if sess is not None:
+            self._terminate_session(sess)
+        return {"ok": True, "session_id": sid, "cancelled": True}
+
+    def close_all(self) -> None:
+        with self._lock:
+            items = list(self._sessions.values())
+            self._sessions.clear()
+        for sess in items:
+            self._terminate_session(sess)
 
 
 class _BotRuntime:
@@ -1117,6 +1402,9 @@ class LocalServerManager:
         owner_ids = raw.get("owner_open_ids")
         if not isinstance(owner_ids, list):
             owner_ids = []
+        raw_aliases = raw.get("bot_aliases")
+        if not isinstance(raw_aliases, list):
+            raw_aliases = []
         backend = str(raw.get("backend") or "agy").strip().lower()
         if backend not in VALID_BACKENDS:
             backend = "agy"
@@ -1124,6 +1412,7 @@ class LocalServerManager:
             "bot_id": bid,
             "name": self._bot_display_name(bid, raw, reg),
             "bot_handle": str(gb_raw.get("bot_handle") or "").strip(),
+            "bot_aliases": [str(x).strip() for x in raw_aliases if str(x).strip()],
             "sandbox_mode": str(raw.get("sandbox_mode") or "local"),
             "backend": backend,
             "app_id": str(raw.get("app_id") or ""),
@@ -1207,6 +1496,18 @@ class LocalServerManager:
             gb_merged["bot_handle"] = handle
             cfg["group_bus"] = gb_merged
 
+        if "bot_aliases" in updates:
+            raw_al = updates["bot_aliases"]
+            if isinstance(raw_al, str):
+                aliases = [x.strip() for x in re.split(r"[,;，；\n]+", raw_al) if x.strip()]
+            elif isinstance(raw_al, list):
+                aliases = [str(x).strip() for x in raw_al if str(x).strip()]
+            else:
+                aliases = []
+            cfg["bot_aliases"] = list(dict.fromkeys(aliases))
+        elif "bot_aliases" not in cfg:
+            cfg["bot_aliases"] = []
+
         if "android_gateway" in updates and isinstance(updates["android_gateway"], dict):
             prev_ag = cfg.get("android_gateway") if isinstance(cfg.get("android_gateway"), dict) else {}
             ag_in = updates["android_gateway"]
@@ -1219,6 +1520,31 @@ class LocalServerManager:
                 "data_dir": str(ag_in.get("data_dir", prev_ag.get("data_dir", "")) or "").strip(),
             }
             cfg["android_gateway"] = merged_ag
+            # Exclusive local peripheral host binding: if this bot enables android_gateway on port P,
+            # automatically release port P from any other local bot so two bots never collide on 8766.
+            if merged_ag["enabled"]:
+                target_port = merged_ag["port"]
+                for other_id in self._all_bot_ids():
+                    if other_id == bid:
+                        continue
+                    other_cfg_path = self.bot_config_path(other_id)
+                    if not other_cfg_path.is_file():
+                        continue
+                    other_cfg = self.read_raw_config(other_id)
+                    other_ag = other_cfg.get("android_gateway")
+                    if (
+                        isinstance(other_ag, dict)
+                        and bool(other_ag.get("enabled", False))
+                        and int(other_ag.get("port") or 8766) == target_port
+                    ):
+                        other_ag_copy = dict(other_ag)
+                        other_ag_copy["enabled"] = False
+                        other_cfg["android_gateway"] = other_ag_copy
+                        _atomic_write_json(other_cfg_path, other_cfg, private=True)
+                        with self._lock:
+                            ort = self._get_runtime(other_id)
+                            if ort.proc is not None and ort.proc.poll() is None:
+                                ort.needs_restart = True
         elif "android_gateway" not in cfg:
             cfg["android_gateway"] = {
                 "enabled": False,
@@ -1392,6 +1718,7 @@ class LocalServerManager:
             "is_default": bid == DEFAULT_BOT_ID,
             "name": cfg["name"],
             "bot_handle": cfg["bot_handle"],
+            "bot_aliases": cfg["bot_aliases"],
             "backend": cfg["backend"],
             "app_id": cfg["app_id"],
             "has_app_secret": cfg["has_app_secret"],
@@ -1419,6 +1746,11 @@ class LocalServerManager:
             if self.status(bid)["running"]:
                 count += 1
         return count
+
+    def invalidate_backends_cache(self) -> None:
+        with self._lock:
+            self._backends_cache.clear()
+            self._backends_cache_ts.clear()
 
     def probe_backends(self, bot_id: str | None = DEFAULT_BOT_ID, force: bool = False) -> list[dict[str, Any]]:
         bid = self._normalize_bot_id(bot_id)
@@ -1795,6 +2127,7 @@ class MobileNode:
         self._driver_cached: Any | None = None
         self.audit = AuditLog(self.audit_path, cap=AUDIT_RING_CAP)
         self.server_mgr = LocalServerManager(self.base_dir, log_cap=SERVER_LOG_RING_CAP)
+        self.auth_mgr = LocalAuthSessionManager(self.server_mgr)
 
         self._state: dict[str, Any] = self._load_state()
         self._connection_status: str = "disconnected"
@@ -2575,8 +2908,9 @@ class MobileNode:
             self._connected_at = None
 
     def shutdown(self) -> None:
-        """Gracefully stop WS client and all Mode B server subprocesses."""
+        """Gracefully stop WS client, OAuth sessions, and all Mode B server subprocesses."""
         self.stop_ws_loop()
+        self.auth_mgr.close_all()
         self.server_mgr.stop_all()
 
 
@@ -2790,6 +3124,16 @@ class MobileNodeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(res)
             return
 
+        if path == "/api/auth/status":
+            sid = (query.get("session_id", [""])[0] or "").strip()
+            try:
+                res = node.auth_mgr.status(sid)
+            except FileNotFoundError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_json(res)
+            return
+
         self._send_json({"ok": False, "error": "not_found"}, status=HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
@@ -2976,6 +3320,44 @@ class MobileNodeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
             self._send_json(res)
+            return
+
+        if path == "/api/auth/start":
+            backend = str(payload.get("backend") or "").strip().lower()
+            try:
+                res = node.auth_mgr.start(backend)
+            except FileNotFoundError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                return
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            except RuntimeError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            self._send_json(res)
+            return
+
+        if path == "/api/auth/submit":
+            sid = str(payload.get("session_id") or "").strip()
+            code_val = str(payload.get("code") or "")
+            try:
+                res = node.auth_mgr.submit_code(sid, code_val)
+            except FileNotFoundError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                return
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            except RuntimeError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            self._send_json(res)
+            return
+
+        if path == "/api/auth/cancel":
+            sid = str(payload.get("session_id") or "").strip()
+            self._send_json(node.auth_mgr.cancel(sid))
             return
 
         self._send_json({"ok": False, "error": "not_found"}, status=HTTPStatus.NOT_FOUND)

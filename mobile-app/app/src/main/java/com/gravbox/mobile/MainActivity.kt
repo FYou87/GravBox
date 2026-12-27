@@ -17,6 +17,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -645,7 +646,11 @@ class MainActivity : AppCompatActivity() {
         holder.addView(GravBoxViewKit.buildStatusPill(this, label, color, withDot = true))
     }
 
-    private fun renderPage(force: Boolean, rebuildHeader: Boolean = true) {
+    private fun renderPage(
+        force: Boolean,
+        rebuildHeader: Boolean = true,
+        preserveScroll: Boolean = !force,
+    ) {
         // Avoid tearing down an EditText while the user is actively typing unless forced (tab/theme/language switch)
         if (!force && currentFocus is EditText) {
             updateTopStatusPill()
@@ -686,12 +691,37 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        if (preserveScroll && prevScrollY > 0) {
+            val vto = pageScroll.viewTreeObserver
+            if (vto.isAlive) {
+                vto.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+                    override fun onPreDraw(): Boolean {
+                        if (pageScroll.viewTreeObserver.isAlive) {
+                            pageScroll.viewTreeObserver.removeOnPreDrawListener(this)
+                        }
+                        pageScroll.scrollTo(0, prevScrollY)
+                        backdropLayout.markBackdropDirty()
+                        tabBar.invalidateBackdrop()
+                        return true
+                    }
+                })
+            }
+        }
         backdropLayout.post {
-            if (!force && prevScrollY > 0) {
+            if (preserveScroll && prevScrollY > 0 && pageScroll.scrollY != prevScrollY) {
                 pageScroll.scrollTo(0, prevScrollY)
             }
             backdropLayout.markBackdropDirty()
-            tabBar.invalidate()
+            tabBar.invalidateBackdrop()
+        }
+    }
+
+    private fun invalidateGlassSubtree(view: View) {
+        view.invalidate()
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                invalidateGlassSubtree(view.getChildAt(i))
+            }
         }
     }
 
@@ -782,11 +812,10 @@ class MainActivity : AppCompatActivity() {
 
             controls.addView(
                 GlassButton(this@MainActivity).apply {
-                    text = if (backdropCanvas.style == GravBoxBackdropStyle.AURORA) {
-                        t.backdropAurora
-                    } else {
-                        t.backdropGrid
-                    }
+                    val isAuroraNow = backdropCanvas.style == GravBoxBackdropStyle.AURORA
+                    text = if (isAuroraNow) t.backdropAurora else t.backdropGrid
+                    icon = if (isAuroraNow) GlassIconType.SPARKLE else GlassIconType.LAYERS
+                    iconAtStart = true
                     buttonSize = GlassButtonSize.XS
                     shadowInsetDp = 4f
                     onClick = {
@@ -795,15 +824,25 @@ class MainActivity : AppCompatActivity() {
                         } else {
                             GravBoxBackdropStyle.AURORA
                         }
-                        backdropCanvas.style = next
-                        app.configStore.setAppearance(
-                            backdropStyle = if (next == GravBoxBackdropStyle.GRID) {
-                                NodeConfig.BACKDROP_GRID
-                            } else {
-                                NodeConfig.BACKDROP_AURORA
-                            },
-                        )
-                        renderPage(force = true)
+                        GlassSweep.sweepPage(
+                            activity = this@MainActivity,
+                            direction = GlassSweepDirection.LEFT_TO_RIGHT,
+                        ) {
+                            backdropCanvas.style = next
+                            app.configStore.setAppearance(
+                                backdropStyle = if (next == GravBoxBackdropStyle.GRID) {
+                                    NodeConfig.BACKDROP_GRID
+                                } else {
+                                    NodeConfig.BACKDROP_AURORA
+                                },
+                            )
+                            val nowAurora = next == GravBoxBackdropStyle.AURORA
+                            text = if (nowAurora) t.backdropAurora else t.backdropGrid
+                            icon = if (nowAurora) GlassIconType.SPARKLE else GlassIconType.LAYERS
+                            backdropLayout.markStaticBackgroundDirty()
+                            invalidateGlassSubtree(backdropLayout)
+                            tabBar.invalidateBackdrop()
+                        }
                     }
                 },
                 rowGapParams(6f),
@@ -822,6 +861,7 @@ class MainActivity : AppCompatActivity() {
                         app.configStore.setAppearance(glassSurface = next.name.lowercase(Locale.US))
                         text = next.name.lowercase(Locale.US).replaceFirstChar { it.uppercaseChar() }
                         backdropLayout.markBackdropDirty()
+                        tabBar.invalidateBackdrop()
                     }
                 },
                 rowGapParams(6f),
@@ -829,8 +869,8 @@ class MainActivity : AppCompatActivity() {
 
             controls.addView(
                 GlassButton(this@MainActivity).apply {
-                    text = if (GlassConfig.isDark) t.themeLight else t.themeDark
-                    icon = if (GlassConfig.isDark) GlassIconType.SUN else GlassIconType.MOON
+                    text = if (GlassConfig.isDark) t.themeDark else t.themeLight
+                    icon = if (GlassConfig.isDark) GlassIconType.MOON else GlassIconType.SUN
                     iconAtStart = true
                     buttonSize = GlassButtonSize.XS
                     shadowInsetDp = 4f
@@ -842,7 +882,7 @@ class MainActivity : AppCompatActivity() {
                         ) {
                             GlassConfig.setTheme(nextDark, GlassConfig.defaultSurface)
                             app.configStore.setAppearance(darkMode = nextDark)
-                            renderPage(force = true)
+                            renderPage(force = true, preserveScroll = true)
                         }
                     }
                 },

@@ -1,9 +1,11 @@
 package com.gravbox.mobile.ui
 
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -14,11 +16,13 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.gravbox.mobile.data.AuditStatus
 import com.gravbox.mobile.data.BackendProbeInfo
+import com.gravbox.mobile.data.LocalAuthSessionState
 import com.gravbox.mobile.data.LocalNodeState
 import com.gravbox.mobile.data.LocalPluginInfo
 import com.gravbox.mobile.data.LocalPluginsResult
@@ -36,14 +40,17 @@ import dev.liquidglass.components.GlassSwitch
 import dev.liquidglass.components.GlassToaster
 import dev.liquidglass.core.GlassConfig
 import dev.liquidglass.core.GlassIconType
+import dev.liquidglass.core.GlassPalette
 import dev.liquidglass.core.glassDp
 import dev.liquidglass.core.glassDpPx
 import dev.liquidglass.core.withAlpha
-import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.util.Locale
 
 internal enum class PhoneServerSubTab {
     SETUP,
@@ -53,10 +60,10 @@ internal enum class PhoneServerSubTab {
 
 /**
  * Pure native Android View controller for Mode B ("Phone Server" / local Termux GravBox server):
- * - Multi-bot lifecycle supervision (Add / Edit / Delete / Start / Stop / Restart)
- * - Live Agent CLI & Auth probing + one-tap Termux OAuth login / CLI install / private API Key .env
- * - Per-bot Feishu credentials & Owner Open ID management (with 1-tap owner sync across bots)
- * - Dedicated Plugins tab (built-in templates + custom plugins, per-bot toggles, agent_discovery, JSON config)
+ * - Always-visible Multi-Bot Instances pool (independent start/stop/restart/delete, shared group bus)
+ * - Native 4-Step Add Bot Wizard (1. Agent & CLI check → 2. In-app OAuth / API Key → 3. Feishu & aliases → 4. Admin & exclusive host)
+ * - In-app OAuth session bridge (captures OAuth URL, opens browser, accepts pasted callback code)
+ * - Dedicated per-bot Plugins tab (built-in templates + custom plugins, toggles, agent_discovery, JSON config)
  * - Per-bot live colored dark-terminal Logs tab
  */
 internal class PhoneServerController(
@@ -72,6 +79,9 @@ internal class PhoneServerController(
         private set
 
     var nodeState: LocalNodeState = LocalNodeState()
+        private set
+
+    var engineOutdated: Boolean = false
         private set
 
     var selectedBotId: String = LocalServerClient.DEFAULT_BOT_ID
@@ -107,9 +117,38 @@ internal class PhoneServerController(
     var isActionBusy: Boolean = false
         private set
 
-    // Form draft values for the currently selected bot (secrets stay strictly in memory)
+    // Active in-app OAuth session (shared between Edit form and 4-Step Wizard)
+    var authSession: LocalAuthSessionState? = null
+        private set
+    var authCodeDraft: String = ""
+    var authBusy: Boolean = false
+        private set
+    private var authPollJob: Job? = null
+
+    // 4-Step Add Bot Wizard state
+    var wizardActive: Boolean = false
+        private set
+    var wizardStep: Int = 0
+        private set
+    var wizardNameDraft: String = ""
+    var wizardBackend: String = "agy"
+    var wizardApiKeyDraft: String = ""
+    var wizardApiKeyVisible: Boolean = false
+    var wizardAppIdDraft: String = ""
+    var wizardAppSecretDraft: String = ""
+    var wizardSecretVisible: Boolean = false
+    var wizardHandleDraft: String = ""
+    var wizardAliasesDraft: String = ""
+    var wizardUnifiedBrain: Boolean = false
+    var wizardAutoBindAdmin: Boolean = true
+    var wizardOwnerIdsDraft: String = ""
+    var wizardExclusiveGateway: Boolean = false
+    var wizardError: String? = null
+
+    // Form draft values for the currently selected existing bot (secrets stay strictly in memory)
     var botNameDraft: String = ""
     var botHandleDraft: String = ""
+    var botAliasesDraft: String = ""
     var appIdDraft: String = ""
     var appSecretDraft: String = ""
     var secretVisible: Boolean = false
@@ -161,6 +200,7 @@ internal class PhoneServerController(
             cfg.name.ifBlank { cfg.botId }
         }
         botHandleDraft = cfg.botHandle
+        botAliasesDraft = cfg.botAliases.joinToString(", ")
         appIdDraft = cfg.appId
         ownerIdsDraft = cfg.ownerOpenIds.joinToString(", ")
         selectedBackend = if (cfg.backend in LocalServerClient.VALID_BACKENDS) cfg.backend else "agy"
@@ -218,12 +258,18 @@ internal class PhoneServerController(
         val plugRes = LocalServerClient.fetchPlugins(botId = selectedBotId)
         if (plugRes.ok) {
             pluginsState = plugRes
+            engineOutdated = false
+        } else if (plugRes.error == "http_404") {
+            engineOutdated = true
         }
         isProbingBackends = true
         onStateChanged()
         val beRes = LocalServerClient.fetchBackends(botId = selectedBotId, refresh = refreshBackends)
         if (beRes.ok) {
             backendProbes = beRes.backends
+            engineOutdated = false
+        } else if (beRes.error == "http_404") {
+            engineOutdated = true
         }
         isProbingBackends = false
     }
@@ -276,6 +322,9 @@ internal class PhoneServerController(
             val plugRes = LocalServerClient.fetchPlugins(botId = selectedBotId)
             if (plugRes.ok) {
                 pluginsState = plugRes
+                engineOutdated = false
+            } else if (plugRes.error == "http_404") {
+                engineOutdated = true
             }
             if (backendProbes.isEmpty() || forceEnv) {
                 isProbingBackends = true
@@ -283,6 +332,9 @@ internal class PhoneServerController(
                 val beRes = LocalServerClient.fetchBackends(botId = selectedBotId, refresh = forceEnv)
                 if (beRes.ok) {
                     backendProbes = beRes.backends
+                    engineOutdated = false
+                } else if (beRes.error == "http_404") {
+                    engineOutdated = true
                 }
                 isProbingBackends = false
             }
@@ -291,6 +343,7 @@ internal class PhoneServerController(
             serverLogs = emptyList()
             backendProbes = emptyList()
             pluginsState = LocalPluginsResult(ok = false)
+            engineOutdated = false
         }
 
         isProbing = false
@@ -306,6 +359,9 @@ internal class PhoneServerController(
             val res = LocalServerClient.fetchBackends(botId = selectedBotId, refresh = true)
             if (res.ok) {
                 backendProbes = res.backends
+                engineOutdated = false
+            } else if (res.error == "http_404") {
+                engineOutdated = true
             }
             isProbingBackends = false
             onStateChanged()
@@ -320,8 +376,14 @@ internal class PhoneServerController(
                 val res = LocalServerClient.fetchPlugins(botId = selectedBotId)
                 if (res.ok) {
                     pluginsState = res
+                    engineOutdated = false
                 } else {
-                    pluginsFeedbackMessage = getTr().actionErrorHint(res.error)
+                    if (res.error == "http_404") engineOutdated = true
+                    pluginsFeedbackMessage = if (res.error == "http_404") {
+                        getTr().engineUpgradeHint
+                    } else {
+                        getTr().actionErrorHint(res.error)
+                    }
                     pluginsFeedbackIsError = true
                 }
             } else {
@@ -349,6 +411,254 @@ internal class PhoneServerController(
             onStateChanged()
         }
     }
+
+    // ── In-App OAuth Session Flow ────────────────────────────────────────
+
+    private fun startInAppOAuth(backend: String) {
+        val tr = getTr()
+        if (!nodeState.reachable) {
+            val cmd = defaultOauthCmd(backend)
+            if (cmd.isNotEmpty()) runTermuxShellCommand(cmd, background = false)
+            return
+        }
+        scope.launch {
+            authPollJob?.cancel()
+            authBusy = true
+            authCodeDraft = ""
+            onStateChanged()
+            val res = LocalServerClient.startAuthSession(backend)
+            if (res.ok) {
+                authSession = res
+                authBusy = false
+                onStateChanged()
+                if (res.authUrl.isNotBlank()) {
+                    openUrlInBrowser(res.authUrl)
+                }
+                if (res.running && res.sessionId.isNotBlank()) {
+                    startAuthPolling(res.sessionId)
+                } else if (res.authReady) {
+                    GlassToaster.of(activity).show(tr.agentAuthTitle, tr.inAppOAuthSuccessHint, icon = GlassIconType.CHECK)
+                    refreshBackends()
+                }
+            } else {
+                authBusy = false
+                if (res.error == "http_404" || res.error.contains("not_found")) {
+                    engineOutdated = true
+                    val cmd = defaultOauthCmd(backend)
+                    if (cmd.isNotEmpty()) runTermuxShellCommand(cmd, background = false)
+                } else {
+                    val err = tr.actionErrorHint(res.error)
+                    if (wizardActive) wizardError = err else {
+                        configFeedbackMessage = err
+                        configFeedbackIsError = true
+                    }
+                    GlassToaster.of(activity).show(tr.agentAuthTitle, err, icon = GlassIconType.INFO)
+                }
+                onStateChanged()
+            }
+        }
+    }
+
+    private fun startAuthPolling(sessionId: String) {
+        authPollJob?.cancel()
+        authPollJob = scope.launch {
+            var openedBrowser = authSession?.authUrl?.isNotBlank() == true
+            repeat(60) {
+                if (!isActive) return@launch
+                delay(1200L)
+                val cur = LocalServerClient.pollAuthSession(sessionId)
+                if (!cur.ok) {
+                    if (cur.error.contains("not_found")) {
+                        authSession = null
+                        onStateChanged()
+                        return@launch
+                    }
+                    return@repeat
+                }
+                val prevUrl = authSession?.authUrl.orEmpty()
+                val prevLines = authSession?.lines?.size ?: 0
+                val prevRunning = authSession?.running ?: true
+                authSession = cur
+                if (!openedBrowser && cur.authUrl.isNotBlank()) {
+                    openedBrowser = true
+                    openUrlInBrowser(cur.authUrl)
+                }
+                if (cur.authUrl != prevUrl || cur.lines.size != prevLines || cur.running != prevRunning) {
+                    onStateChanged()
+                }
+                if (!cur.running) {
+                    if (cur.authReady) {
+                        GlassToaster.of(activity).show(
+                            getTr().agentAuthTitle,
+                            if (cur.email.isNotBlank()) "${getTr().inAppOAuthSuccessHint} (${cur.email})" else getTr().inAppOAuthSuccessHint,
+                            icon = GlassIconType.CHECK,
+                        )
+                        refreshBackends()
+                    }
+                    return@launch
+                }
+            }
+        }
+    }
+
+    private fun submitInAppOAuthCode() {
+        val sess = authSession ?: return
+        val code = authCodeDraft.trim()
+        if (code.isEmpty()) return
+        val tr = getTr()
+        scope.launch {
+            authBusy = true
+            onStateChanged()
+            val res = LocalServerClient.submitAuthCode(sess.sessionId, code)
+            authBusy = false
+            if (res.ok) {
+                authSession = res
+                authCodeDraft = ""
+                if (res.authReady) {
+                    authPollJob?.cancel()
+                    GlassToaster.of(activity).show(
+                        tr.agentAuthTitle,
+                        if (res.email.isNotBlank()) "${tr.inAppOAuthSuccessHint} (${res.email})" else tr.inAppOAuthSuccessHint,
+                        icon = GlassIconType.CHECK,
+                    )
+                    refreshBackends()
+                }
+            } else {
+                GlassToaster.of(activity).show(tr.agentAuthTitle, tr.actionErrorHint(res.error), icon = GlassIconType.INFO)
+            }
+            onStateChanged()
+        }
+    }
+
+    private fun cancelInAppOAuth() {
+        val sid = authSession?.sessionId.orEmpty()
+        authPollJob?.cancel()
+        authSession = null
+        authCodeDraft = ""
+        authBusy = false
+        onStateChanged()
+        if (sid.isNotBlank()) {
+            scope.launch { LocalServerClient.cancelAuthSession(sid) }
+        }
+    }
+
+    private fun openUrlInBrowser(url: String) {
+        val clean = url.trim()
+        if (!clean.startsWith("https://")) return
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            activity.startActivity(intent)
+        }
+    }
+
+    // ── 4-Step Native Add Bot Wizard Controls ────────────────────────────
+
+    private fun openAddBotWizard() {
+        cancelInAppOAuth()
+        wizardActive = true
+        wizardStep = 0
+        wizardNameDraft = ""
+        wizardBackend = "agy"
+        wizardApiKeyDraft = ""
+        wizardApiKeyVisible = false
+        wizardAppIdDraft = ""
+        wizardAppSecretDraft = ""
+        wizardSecretVisible = false
+        wizardHandleDraft = ""
+        wizardAliasesDraft = ""
+        wizardUnifiedBrain = false
+        val hasKnownOwners = nodeState.knownOwnerOpenIds.isNotEmpty()
+        wizardAutoBindAdmin = !hasKnownOwners
+        wizardOwnerIdsDraft = nodeState.knownOwnerOpenIds.joinToString(", ")
+        wizardExclusiveGateway = nodeState.bots.none { it.androidGatewayEnabled }
+        wizardError = null
+        if (nodeState.reachable && backendProbes.isEmpty()) {
+            refreshBackends()
+        }
+        onStateChanged()
+    }
+
+    private fun closeAddBotWizard() {
+        cancelInAppOAuth()
+        wizardActive = false
+        wizardStep = 0
+        wizardAppSecretDraft = ""
+        wizardApiKeyDraft = ""
+        wizardError = null
+        onStateChanged()
+    }
+
+    private fun finishAddBotWizard(startImmediately: Boolean) {
+        val tr = getTr()
+        val trimmedAppId = wizardAppIdDraft.trim()
+        val trimmedSecret = wizardAppSecretDraft.trim()
+        if (startImmediately && (trimmedAppId.isEmpty() || trimmedSecret.isEmpty())) {
+            wizardError = tr.missingCredentialsBanner
+            wizardStep = 2
+            onStateChanged()
+            return
+        }
+        val effName = wizardNameDraft.trim().ifBlank { "${wizardBackend.uppercase(Locale.US)} Bot" }
+        val owners = if (wizardAutoBindAdmin) emptyList() else LocalServerClient.parseOwnerOpenIds(wizardOwnerIdsDraft)
+        val aliases = LocalServerClient.parseBotAliases(wizardAliasesDraft)
+        scope.launch {
+            isActionBusy = true
+            wizardError = null
+            onStateChanged()
+            val res = LocalServerClient.createBot(
+                name = effName,
+                backend = wizardBackend,
+                appId = trimmedAppId,
+                appSecret = trimmedSecret.ifEmpty { null },
+                apiKey = wizardApiKeyDraft.trim().ifEmpty { null },
+                botHandle = wizardHandleDraft.trim(),
+                botAliases = aliases,
+                ownerOpenIds = owners,
+                unifiedBrain = wizardUnifiedBrain,
+                androidGatewayEnabled = wizardExclusiveGateway,
+                androidGatewayPort = 8766,
+            )
+            if (!res.ok || res.bot == null) {
+                wizardError = if (res.error == "http_404" || res.error.contains("not_found")) {
+                    engineOutdated = true
+                    tr.engineUpgradeHint
+                } else {
+                    tr.friendlyServerError(res.error)
+                }
+                isActionBusy = false
+                onStateChanged()
+                return@launch
+            }
+            val newBotId = res.bot.botId
+            onAudit("bot_create", "$newBotId:$wizardBackend", AuditStatus.ALLOWED, 200, "")
+            if (startImmediately) {
+                val stRes = LocalServerClient.startServer(botId = newBotId)
+                if (stRes.ok) {
+                    feedbackMessage = tr.configSavedAndStartedHint
+                    feedbackIsError = false
+                    GlassToaster.of(activity).show(effName, tr.configSavedAndStartedHint, icon = GlassIconType.PLAY)
+                } else {
+                    feedbackMessage = tr.friendlyServerError(stRes.message)
+                    feedbackIsError = true
+                }
+            } else {
+                feedbackMessage = tr.botCreatedHint
+                feedbackIsError = false
+                GlassToaster.of(activity).show(effName, tr.configSavedHint, icon = GlassIconType.CHECK)
+            }
+            closeAddBotWizard()
+            selectedBotId = newBotId
+            configLoadedOnce = false
+            configDirty = false
+            refreshAllSuspend(forceEnv = true, forceReloadConfig = true)
+            isActionBusy = false
+            onStateChanged()
+        }
+    }
+
+    // ── Termux Shell Launcher ────────────────────────────────────────────
 
     fun onLaunchEngineClick() {
         runTermuxShellCommand(LocalServerClient.TERMUX_LAUNCH_CMD, background = true, isEngineLaunch = true)
@@ -468,6 +778,8 @@ internal class PhoneServerController(
         }
     }
 
+    // ── Bot Lifecycle & Config Actions ───────────────────────────────────
+
     private fun startBot(botId: String) {
         val tr = getTr()
         scope.launch {
@@ -562,97 +874,6 @@ internal class PhoneServerController(
         }
     }
 
-    private fun showAddBotDialog() {
-        val ctx = activity
-        val tr = getTr()
-        val p = GlassConfig.palette
-        var newName = ""
-        var newBackend = "agy"
-
-        val form = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            addView(GravBoxViewKit.buildFieldLabel(ctx, tr.botNameLabel, topDp = 0f))
-            addView(
-                GlassInput(ctx).apply {
-                    hint = tr.botNamePlaceholder
-                    editText.inputType = InputType.TYPE_CLASS_TEXT
-                    onTextChanged = { newName = it }
-                },
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
-            )
-            val beRow = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(ctx.glassDpPx(4f), ctx.glassDpPx(10f), 0, ctx.glassDpPx(4f))
-                addView(
-                    TextView(ctx).apply {
-                        text = tr.backendEngineLabel
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                        setTextColor(p.text)
-                    },
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-                )
-                addView(
-                    GlassSelect(ctx).apply {
-                        buttonSize = GlassButtonSize.SM
-                        shadowInsetDp = 4f
-                        options = LocalServerClient.VALID_BACKENDS
-                        selectedIndex = 0
-                        onOptionSelected = { _, value -> newBackend = value }
-                    },
-                )
-            }
-            addView(beRow)
-        }
-
-        GlassDialog.show(
-            activity = ctx,
-            title = tr.addBotDialogTitle,
-            description = tr.addBotDialogDesc,
-            confirmText = tr.addBotAction,
-            cancelText = tr.t("Cancel", "取消"),
-            customContent = form,
-            onConfirm = {
-                val effName = newName.trim().ifBlank { "${newBackend.uppercase(Locale.US)} Bot" }
-                createNewBot(effName, newBackend)
-            },
-        )
-    }
-
-    private fun createNewBot(name: String, backend: String) {
-        val tr = getTr()
-        scope.launch {
-            isActionBusy = true
-            onStateChanged()
-            val res = LocalServerClient.createBot(
-                name = name,
-                backend = backend,
-                ownerOpenIds = nodeState.knownOwnerOpenIds,
-            )
-            if (res.ok && res.bot != null) {
-                selectedBotId = res.bot.botId
-                configLoadedOnce = false
-                configDirty = false
-                appSecretDraft = ""
-                apiKeyDraft = ""
-                configFeedbackMessage = tr.botCreatedHint
-                configFeedbackIsError = false
-                GlassToaster.of(activity).show(tr.botsListTitle, tr.botCreatedHint, icon = GlassIconType.PLUS)
-                onAudit("bot_create", "${res.bot.botId}:$backend", AuditStatus.ALLOWED, 200, "")
-                refreshAllSuspend(forceEnv = true, forceReloadConfig = true)
-            } else {
-                feedbackMessage = tr.friendlyServerError(res.error)
-                feedbackIsError = true
-                onAudit("bot_create", "failed", AuditStatus.FAILED, 400, res.error)
-            }
-            isActionBusy = false
-            onStateChanged()
-        }
-    }
-
     private fun confirmDeleteBot(bot: ManagedBotSummary) {
         val tr = getTr()
         GlassDialog.show(
@@ -709,10 +930,12 @@ internal class PhoneServerController(
             isActionBusy = true
             onStateChanged()
             val parsedOwners = LocalServerClient.parseOwnerOpenIds(ownerIdsDraft)
+            val parsedAliases = LocalServerClient.parseBotAliases(botAliasesDraft)
             val saveRes = LocalServerClient.saveConfig(
                 botId = botId,
                 name = botNameDraft.trim().ifBlank { null },
                 botHandle = botHandleDraft.trim(),
+                botAliases = parsedAliases,
                 appId = trimmedAppId,
                 appSecret = trimmedSecret.ifEmpty { null },
                 apiKey = apiKeyDraft.trim().ifEmpty { null },
@@ -922,7 +1145,7 @@ internal class PhoneServerController(
     }
 
     // ═════════════════════════════════════════════════════════════════════
-    // Tab 1: Multi-Bot Instances + Agent Auth + Feishu & Owner Config
+    // Tab 1: Multi-Bot Instances + 4-Step Native Wizard + Bot Editor
     // ═════════════════════════════════════════════════════════════════════
 
     private fun renderBotsTab(parent: LinearLayout) {
@@ -932,6 +1155,12 @@ internal class PhoneServerController(
         val bots = botsList()
         val runningCount = nodeState.runningBotsCount
         val selectedSummary = selectedBotSummary()
+
+        // If the 4-Step Add Bot Wizard is open, show it front-and-center cleanly!
+        if (wizardActive) {
+            renderAddBotWizard(parent)
+            return
+        }
 
         // 1. Engine Status Card
         val statusCard = GravBoxViewKit.buildGlassCard(
@@ -982,6 +1211,34 @@ internal class PhoneServerController(
                 ),
             )
 
+            if (nodeState.reachable && engineOutdated) {
+                addView(
+                    GravBoxViewKit.buildBanner(
+                        ctx,
+                        tr.engineUpgradeHint,
+                        p.warning,
+                        actionButton = GravBoxViewKit.buildClearButton(
+                            context = ctx,
+                            label = tr.copyAction,
+                            size = GlassButtonSize.XS,
+                            icon = GlassIconType.COPY,
+                            onClick = {
+                                GravBoxViewKit.copyToClipboard(
+                                    ctx,
+                                    "GravBox Update Engine",
+                                    "cd ~/GravBox && git pull && ./start_termux.sh --with-pwa",
+                                )
+                                GlassToaster.of(ctx).show(tr.copyAction, tr.copiedToClipboardHint, icon = GlassIconType.COPY)
+                            },
+                        ),
+                    ),
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = ctx.glassDpPx(10f) },
+                )
+            }
+
             if (!nodeState.reachable) {
                 addView(GravBoxViewKit.buildHairline(ctx, 10f, 10f))
                 addView(
@@ -1030,34 +1287,46 @@ internal class PhoneServerController(
         }
         parent.addView(statusCard, GravBoxViewKit.cardParams(ctx, 8f))
 
-        // 2. Multi-Bot Instances List Card
-        if (nodeState.reachable) {
-            val botsCard = GravBoxViewKit.buildGlassCard(context = ctx) {
-                addView(
-                    GravBoxViewKit.buildCardHeader(
+        // 2. Multi-Bot Instances List Card (ALWAYS visible so the 4-Step Add Bot Wizard is always discoverable!)
+        val botsCard = GravBoxViewKit.buildGlassCard(context = ctx) {
+            addView(
+                GravBoxViewKit.buildCardHeader(
+                    context = ctx,
+                    title = tr.botsListTitle,
+                    subtitle = if (nodeState.reachable) {
+                        tr.botsListSubtitle(runningCount, bots.size)
+                    } else {
+                        tr.botsOfflineHint
+                    },
+                    trailing = GravBoxViewKit.buildTintedButton(
                         context = ctx,
-                        title = tr.botsListTitle,
-                        subtitle = tr.botsListSubtitle(runningCount, bots.size),
-                        trailing = GravBoxViewKit.buildTintedButton(
-                            context = ctx,
-                            label = tr.addBotAction,
-                            tintColor = p.accent,
-                            size = GlassButtonSize.XS,
-                            icon = GlassIconType.PLUS,
-                            enabled = !isActionBusy,
-                            onClick = { showAddBotDialog() },
-                        ),
+                        label = tr.addBotAction,
+                        tintColor = p.accent,
+                        size = GlassButtonSize.XS,
+                        icon = GlassIconType.PLUS,
+                        enabled = nodeState.reachable && !isActionBusy,
+                        onClick = { openAddBotWizard() },
                     ),
-                )
+                ),
+            )
+            if (nodeState.reachable) {
                 bots.forEachIndexed { idx, bot ->
                     addView(GravBoxViewKit.buildHairline(ctx, if (idx == 0) 10f else 8f, 8f))
                     addView(buildBotRowItem(ctx, bot))
                 }
+            } else {
+                addView(
+                    GravBoxViewKit.buildBanner(ctx, tr.botsOfflineHint, p.warning),
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = ctx.glassDpPx(10f) },
+                )
             }
-            parent.addView(botsCard, GravBoxViewKit.cardParams(ctx, 12f))
         }
+        parent.addView(botsCard, GravBoxViewKit.cardParams(ctx, 12f))
 
-        // 3. Selected Bot Configuration Card (Agent + Auth + Feishu + Owner)
+        // 3. Selected Bot Configuration Card (Agent + Auth + Feishu + Aliases + Owner + Exclusive Gateway)
         val editingTitle = selectedSummary?.let { "${tr.configFormTitle} · ${displayBotName(it)}" }
             ?: tr.configFormTitle
         val configCard = GravBoxViewKit.buildGlassCard(context = ctx) {
@@ -1108,7 +1377,7 @@ internal class PhoneServerController(
                 )
             }
 
-            // Bot Name & Group Handle
+            // Bot Name, Group Handle, Wake Aliases
             addView(GravBoxViewKit.buildFieldLabel(ctx, tr.botNameLabel, topDp = 12f))
             addView(
                 GlassInput(ctx).apply {
@@ -1143,9 +1412,26 @@ internal class PhoneServerController(
             )
             addView(GravBoxViewKit.buildSupportingText(ctx, tr.botHandleHint))
 
+            addView(GravBoxViewKit.buildFieldLabel(ctx, tr.botAliasesLabel, topDp = 8f))
+            addView(
+                GlassInput(ctx).apply {
+                    hint = tr.botAliasesPlaceholder
+                    editText.inputType = InputType.TYPE_CLASS_TEXT
+                    text = botAliasesDraft
+                    onTextChanged = { txt ->
+                        if (txt != botAliasesDraft) {
+                            botAliasesDraft = txt
+                            configDirty = true
+                        }
+                    }
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
+            addView(GravBoxViewKit.buildSupportingText(ctx, tr.botAliasesHint))
+
             addView(GravBoxViewKit.buildHairline(ctx, 10f, 6f))
 
-            // ① Agent Engine Selector + Live Auth Status Panel
+            // ① Agent Engine Selector + Live Auth Panel (with In-App OAuth!)
             val backendRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1177,77 +1463,33 @@ internal class PhoneServerController(
             }
             addView(backendRow)
 
-            // Live Agent CLI & Auth Panel
             val probe = backendProbes.firstOrNull { it.id == selectedBackend }
-            addView(buildBackendAuthPanel(ctx, probe))
+            addView(buildBackendAuthPanel(ctx, selectedBackend, probe))
 
             // Optional API Key field for backends that support API Key (.env)
             val apiKeyEnvName = probe?.apiKeyEnv?.ifBlank { defaultApiKeyEnv(selectedBackend) }
                 ?: defaultApiKeyEnv(selectedBackend)
             if (apiKeyEnvName.isNotEmpty()) {
-                val keyHeaderRow = LinearLayout(ctx).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(ctx.glassDpPx(6f), ctx.glassDpPx(8f), ctx.glassDpPx(4f), ctx.glassDpPx(2f))
-                    addView(
-                        TextView(ctx).apply {
-                            text = tr.apiKeyLabel(apiKeyEnvName)
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                            setTextColor(p.textMuted)
-                        },
-                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-                    )
-                }
                 val hasSavedKey = (probe?.hasApiKey == true) ||
                     (loadedConfig.backend == selectedBackend && loadedConfig.hasApiKey)
-                val keyInput = GlassInput(ctx).apply {
-                    hint = if (hasSavedKey) tr.apiKeyConfiguredPlaceholder else tr.apiKeyEmptyPlaceholder
-                    editText.typeface = Typeface.MONOSPACE
-                    editText.inputType = if (apiKeyVisible) {
-                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                    } else {
-                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                    }
-                    text = apiKeyDraft
-                    onTextChanged = { txt ->
-                        if (txt != apiKeyDraft) {
-                            apiKeyDraft = txt
-                            configDirty = true
-                        }
-                    }
-                }
-                val toggleKeyBtn = GravBoxViewKit.buildClearButton(
-                    context = ctx,
-                    label = if (apiKeyVisible) tr.hideSecretDesc else tr.showSecretDesc,
-                    size = GlassButtonSize.XS,
-                    onClick = {
-                        apiKeyVisible = !apiKeyVisible
-                        val sel = keyInput.editText.selectionEnd.coerceAtLeast(0)
-                        keyInput.editText.inputType = if (apiKeyVisible) {
-                            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                        } else {
-                            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                        }
-                        keyInput.editText.typeface = Typeface.MONOSPACE
-                        keyInput.editText.setSelection(sel.coerceAtMost(keyInput.text.length))
-                    },
-                ).apply {
-                    val orig = onClick
-                    onClick = {
-                        orig?.invoke()
-                        text = if (apiKeyVisible) tr.hideSecretDesc else tr.showSecretDesc
-                    }
-                }
-                keyHeaderRow.addView(toggleKeyBtn)
-                addView(keyHeaderRow)
                 addView(
-                    keyInput,
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+                    buildSecretInputSection(
+                        ctx = ctx,
+                        label = tr.apiKeyLabel(apiKeyEnvName),
+                        placeholder = if (hasSavedKey) tr.apiKeyConfiguredPlaceholder else tr.apiKeyEmptyPlaceholder,
+                        currentValue = apiKeyDraft,
+                        visible = apiKeyVisible,
+                        onVisibleChange = { apiKeyVisible = it },
+                        onValueChange = { txt ->
+                            if (txt != apiKeyDraft) {
+                                apiKeyDraft = txt
+                                configDirty = true
+                            }
+                        },
+                        supportingHint = if (hasSavedKey) tr.apiKeySavedHint else null,
+                        supportingColor = p.success,
+                    ),
                 )
-                if (hasSavedKey) {
-                    addView(GravBoxViewKit.buildSupportingText(ctx, tr.apiKeySavedHint, p.success))
-                }
             }
 
             addView(GravBoxViewKit.buildHairline(ctx, 10f, 6f))
@@ -1274,75 +1516,29 @@ internal class PhoneServerController(
                 addView(GravBoxViewKit.buildSupportingText(ctx, err, p.danger))
             }
 
-            // Feishu App Secret + show/hide toggle
-            val secretHeaderRow = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(ctx.glassDpPx(6f), ctx.glassDpPx(8f), ctx.glassDpPx(4f), ctx.glassDpPx(2f))
-                addView(
-                    TextView(ctx).apply {
-                        text = tr.feishuAppSecretLabel
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                        setTextColor(p.textMuted)
-                    },
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-                )
-            }
-            val secretInput = GlassInput(ctx).apply {
-                hint = if (loadedConfig.hasAppSecret) {
-                    tr.feishuAppSecretConfiguredPlaceholder
-                } else {
-                    tr.feishuAppSecretEmptyPlaceholder
-                }
-                editText.typeface = Typeface.MONOSPACE
-                editText.inputType = if (secretVisible) {
-                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                } else {
-                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                }
-                text = appSecretDraft
-                onTextChanged = { txt ->
-                    if (txt != appSecretDraft) {
-                        appSecretDraft = txt
-                        appSecretError = null
-                        configDirty = true
-                    }
-                }
-            }
-            val toggleSecretBtn = GravBoxViewKit.buildClearButton(
-                context = ctx,
-                label = if (secretVisible) tr.hideSecretDesc else tr.showSecretDesc,
-                size = GlassButtonSize.XS,
-                onClick = {
-                    secretVisible = !secretVisible
-                    val sel = secretInput.editText.selectionEnd.coerceAtLeast(0)
-                    secretInput.editText.inputType = if (secretVisible) {
-                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                    } else {
-                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                    }
-                    secretInput.editText.typeface = Typeface.MONOSPACE
-                    secretInput.editText.setSelection(sel.coerceAtMost(secretInput.text.length))
-                },
-            ).apply {
-                val origClick = onClick
-                onClick = {
-                    origClick?.invoke()
-                    text = if (secretVisible) tr.hideSecretDesc else tr.showSecretDesc
-                }
-            }
-            secretHeaderRow.addView(toggleSecretBtn)
-            addView(secretHeaderRow)
             addView(
-                secretInput,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+                buildSecretInputSection(
+                    ctx = ctx,
+                    label = tr.feishuAppSecretLabel,
+                    placeholder = if (loadedConfig.hasAppSecret) {
+                        tr.feishuAppSecretConfiguredPlaceholder
+                    } else {
+                        tr.feishuAppSecretEmptyPlaceholder
+                    },
+                    currentValue = appSecretDraft,
+                    visible = secretVisible,
+                    onVisibleChange = { secretVisible = it },
+                    onValueChange = { txt ->
+                        if (txt != appSecretDraft) {
+                            appSecretDraft = txt
+                            appSecretError = null
+                            configDirty = true
+                        }
+                    },
+                    supportingHint = appSecretError ?: if (loadedConfig.hasAppSecret) tr.secretConfiguredHint else null,
+                    supportingColor = if (appSecretError != null) p.danger else p.success,
+                ),
             )
-            if (appSecretError != null) {
-                addView(GravBoxViewKit.buildSupportingText(ctx, appSecretError!!, p.danger))
-            } else if (loadedConfig.hasAppSecret) {
-                addView(GravBoxViewKit.buildSupportingText(ctx, tr.secretConfiguredHint, p.success))
-            }
 
             // ③ Owner Open ID + 1-tap Sync Owners button
             val currentOwnerSet = LocalServerClient.parseOwnerOpenIds(ownerIdsDraft).toSet()
@@ -1398,7 +1594,7 @@ internal class PhoneServerController(
 
             addView(GravBoxViewKit.buildHairline(ctx, 8f, 8f))
 
-            // ④ Unified Brain & Peripheral Gateway toggles
+            // ④ Unified Brain & Exclusive Phone Host Gateway switches (IN-PLACE toggle, NEVER rebuilds page!)
             val brainSwitch = GlassSwitch(ctx).apply {
                 setCheckedImmediate(unifiedBrain)
                 onCheckedChanged = { checked ->
@@ -1419,43 +1615,52 @@ internal class PhoneServerController(
 
             addView(GravBoxViewKit.buildHairline(ctx, 6f, 6f))
 
+            val otherHostBot = bots.firstOrNull {
+                it.botId != selectedBotId && it.androidGatewayEnabled && it.androidGatewayPort == androidGatewayPort
+            }
+            val takeoverBannerHolder = FrameLayout(ctx).apply {
+                visibility = if (androidGatewayEnabled && otherHostBot != null) View.VISIBLE else View.GONE
+                if (otherHostBot != null) {
+                    addView(
+                        GravBoxViewKit.buildBanner(
+                            ctx,
+                            tr.gatewayPortConflictHint(displayBotName(otherHostBot), androidGatewayPort),
+                            p.accent,
+                        ),
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ),
+                    )
+                }
+            }
+
             val gwSwitch = GlassSwitch(ctx).apply {
                 setCheckedImmediate(androidGatewayEnabled)
                 onCheckedChanged = { checked ->
                     if (androidGatewayEnabled != checked) {
                         androidGatewayEnabled = checked
                         configDirty = true
-                        onStateChanged()
+                        // Update banner visibility IN-PLACE so GlassSwitch animates smoothly with ZERO page rebuild or backdrop jump!
+                        takeoverBannerHolder.visibility = if (checked && otherHostBot != null) View.VISIBLE else View.GONE
                     }
                 }
             }
             addView(
                 GravBoxViewKit.buildListRow(
                     context = ctx,
-                    title = tr.androidGatewayTitle,
+                    title = tr.wizardExclusiveGatewayTitle,
                     subtitle = tr.androidGatewayDesc,
                     trailing = gwSwitch,
                 ),
             )
-
-            if (androidGatewayEnabled) {
-                val conflictBot = bots.firstOrNull {
-                    it.botId != selectedBotId && it.androidGatewayEnabled && it.androidGatewayPort == androidGatewayPort
-                }
-                if (conflictBot != null) {
-                    addView(
-                        GravBoxViewKit.buildBanner(
-                            ctx,
-                            tr.gatewayPortConflictHint(displayBotName(conflictBot), androidGatewayPort),
-                            p.warning,
-                        ),
-                        LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ).apply { topMargin = ctx.glassDpPx(8f) },
-                    )
-                }
-            }
+            addView(
+                takeoverBannerHolder,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = ctx.glassDpPx(8f) },
+            )
 
             val cfgMsg = configFeedbackMessage
             if (!cfgMsg.isNullOrBlank()) {
@@ -1518,6 +1723,572 @@ internal class PhoneServerController(
         parent.addView(buildTermuxHelperCard(ctx), GravBoxViewKit.cardParams(ctx, 12f))
     }
 
+    // ═════════════════════════════════════════════════════════════════════
+    // 4-Step Native Add Bot Wizard
+    // ═════════════════════════════════════════════════════════════════════
+
+    private fun renderAddBotWizard(parent: LinearLayout) {
+        val ctx = activity
+        val tr = getTr()
+        val p = GlassConfig.palette
+
+        val wizardCard = GravBoxViewKit.buildGlassCard(context = ctx) {
+            addView(
+                GravBoxViewKit.buildCardHeader(
+                    context = ctx,
+                    title = tr.wizardTitle,
+                    subtitle = tr.wizardStepLabel(wizardStep),
+                    trailing = GravBoxViewKit.buildClearButton(
+                        context = ctx,
+                        label = tr.inAppOAuthCancelAction,
+                        size = GlassButtonSize.XS,
+                        icon = GlassIconType.CLOSE,
+                        enabled = !isActionBusy,
+                        onClick = { closeAddBotWizard() },
+                    ),
+                ),
+            )
+
+            // 4-Step Progress Pills
+            val stepLabels = listOf(
+                tr.wizardStepShort1,
+                tr.wizardStepShort2,
+                tr.wizardStepShort3,
+                tr.wizardStepShort4,
+            )
+            val stepsRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, ctx.glassDpPx(10f), 0, ctx.glassDpPx(4f))
+                stepLabels.forEachIndexed { idx, lbl ->
+                    val col = when {
+                        idx == wizardStep -> p.accent
+                        idx < wizardStep -> p.success
+                        else -> p.textMuted
+                    }
+                    val pill = GravBoxViewKit.buildStatusPill(ctx, lbl, col, withDot = idx == wizardStep).apply {
+                        isClickable = true
+                        setOnClickListener {
+                            if (idx != wizardStep) {
+                                wizardStep = idx
+                                wizardError = null
+                                onStateChanged()
+                            }
+                        }
+                    }
+                    addView(
+                        pill,
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { if (idx < stepLabels.lastIndex) marginEnd = ctx.glassDpPx(5f) },
+                    )
+                }
+            }
+            addView(stepsRow)
+            addView(GravBoxViewKit.buildHairline(ctx, 8f, 10f))
+
+            when (wizardStep) {
+                0 -> renderWizardStep1Agent(ctx, this)
+                1 -> renderWizardStep2Auth(ctx, this)
+                2 -> renderWizardStep3Feishu(ctx, this)
+                else -> renderWizardStep4Admin(ctx, this)
+            }
+
+            wizardError?.let { err ->
+                addView(
+                    GravBoxViewKit.buildBanner(ctx, err, p.danger),
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = ctx.glassDpPx(10f) },
+                )
+            }
+
+            // Navigation Footer
+            addView(GravBoxViewKit.buildHairline(ctx, 12f, 10f))
+            val navRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                clipChildren = false
+                clipToPadding = false
+                if (wizardStep > 0) {
+                    addView(
+                        GravBoxViewKit.buildClearButton(
+                            context = ctx,
+                            label = tr.wizardPrevAction,
+                            size = GlassButtonSize.MD,
+                            enabled = !isActionBusy,
+                            onClick = {
+                                wizardStep = (wizardStep - 1).coerceAtLeast(0)
+                                wizardError = null
+                                onStateChanged()
+                            },
+                        ),
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply {
+                            marginEnd = ctx.glassDpPx(6f)
+                        },
+                    )
+                }
+                if (wizardStep < 3) {
+                    addView(
+                        GravBoxViewKit.buildTintedButton(
+                            context = ctx,
+                            label = tr.wizardNextAction,
+                            tintColor = p.accent,
+                            size = GlassButtonSize.MD,
+                            icon = GlassIconType.ARROW_RIGHT,
+                            enabled = !isActionBusy,
+                            onClick = {
+                                if (wizardStep == 2 && (wizardAppIdDraft.trim().isEmpty() || wizardAppSecretDraft.trim().isEmpty())) {
+                                    wizardError = tr.missingCredentialsBanner
+                                    onStateChanged()
+                                } else {
+                                    wizardStep = (wizardStep + 1).coerceAtMost(3)
+                                    wizardError = null
+                                    onStateChanged()
+                                }
+                            },
+                        ),
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f),
+                    )
+                } else {
+                    addView(
+                        GravBoxViewKit.buildClearButton(
+                            context = ctx,
+                            label = tr.wizardFinishSaveAction,
+                            size = GlassButtonSize.MD,
+                            enabled = !isActionBusy,
+                            onClick = { finishAddBotWizard(startImmediately = false) },
+                        ),
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f).apply {
+                            marginEnd = ctx.glassDpPx(6f)
+                        },
+                    )
+                    addView(
+                        GravBoxViewKit.buildTintedButton(
+                            context = ctx,
+                            label = tr.wizardFinishStartAction,
+                            tintColor = p.success,
+                            size = GlassButtonSize.MD,
+                            icon = GlassIconType.PLAY,
+                            enabled = !isActionBusy,
+                            onClick = { finishAddBotWizard(startImmediately = true) },
+                        ),
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.35f),
+                    )
+                }
+            }
+            addView(navRow)
+        }
+        parent.addView(wizardCard, GravBoxViewKit.cardParams(ctx, 8f))
+    }
+
+    private fun renderWizardStep1Agent(ctx: Activity, container: LinearLayout) {
+        val tr = getTr()
+        val p = GlassConfig.palette
+
+        container.addView(GravBoxViewKit.buildFieldLabel(ctx, tr.botNameLabel, topDp = 0f))
+        container.addView(
+            GlassInput(ctx).apply {
+                hint = tr.botNamePlaceholder
+                editText.inputType = InputType.TYPE_CLASS_TEXT
+                text = wizardNameDraft
+                onTextChanged = { wizardNameDraft = it }
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+
+        val beRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(ctx.glassDpPx(4f), ctx.glassDpPx(12f), 0, ctx.glassDpPx(6f))
+            addView(
+                TextView(ctx).apply {
+                    text = tr.backendEngineLabel
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    setTextColor(p.text)
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            addView(
+                GlassSelect(ctx).apply {
+                    buttonSize = GlassButtonSize.SM
+                    shadowInsetDp = 4f
+                    options = LocalServerClient.VALID_BACKENDS
+                    selectedIndex = LocalServerClient.VALID_BACKENDS.indexOf(wizardBackend).coerceAtLeast(0)
+                    onOptionSelected = { _, value ->
+                        if (wizardBackend != value) {
+                            wizardBackend = value
+                            cancelInAppOAuth()
+                            onStateChanged()
+                        }
+                    }
+                },
+            )
+        }
+        container.addView(beRow)
+
+        val probe = backendProbes.firstOrNull { it.id == wizardBackend }
+        val (stLabel, stCol) = when {
+            probe == null -> tr.badgeCliChecking to p.textMuted
+            probe.installed -> tr.badgeInstalled to p.success
+            else -> tr.badgeCliMissing to p.danger
+        }
+        val installCmd = probe?.installCmd?.ifBlank { defaultInstallCmd(wizardBackend) } ?: defaultInstallCmd(wizardBackend)
+        val statusBox = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ctx.glassDpPx(12f), ctx.glassDpPx(10f), ctx.glassDpPx(12f), ctx.glassDpPx(10f))
+            background = GradientDrawable().apply {
+                cornerRadius = ctx.glassDp(16f)
+                setColor(withAlpha(stCol, if (p.isDark) 0.14f else 0.08f))
+                setStroke(ctx.glassDpPx(1f), withAlpha(stCol, if (p.isDark) 0.36f else 0.24f))
+            }
+            addView(
+                GravBoxViewKit.buildListRow(
+                    context = ctx,
+                    title = probe?.displayName ?: wizardBackend,
+                    subtitle = if (probe?.installed == true) probe.binPath else tr.t("CLI not installed yet in Termux", "Termux 尚未安装该 CLI"),
+                    trailing = GravBoxViewKit.buildStatusPill(ctx, stLabel, stCol),
+                ),
+            )
+            val actRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, ctx.glassDpPx(8f), 0, 0)
+                if (probe != null && !probe.installed && installCmd.isNotEmpty()) {
+                    addView(
+                        GravBoxViewKit.buildTintedButton(
+                            context = ctx,
+                            label = tr.installCliAction,
+                            tintColor = p.accent,
+                            size = GlassButtonSize.XS,
+                            icon = GlassIconType.DOWNLOAD,
+                            onClick = { runTermuxShellCommand(installCmd, background = false) },
+                        ),
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { marginEnd = ctx.glassDpPx(6f) },
+                    )
+                }
+                addView(
+                    GravBoxViewKit.buildClearButton(
+                        context = ctx,
+                        label = tr.recheckAuthAction,
+                        size = GlassButtonSize.XS,
+                        icon = GlassIconType.REFRESH,
+                        enabled = !isProbingBackends,
+                        onClick = { refreshBackends() },
+                    ),
+                )
+            }
+            addView(actRow)
+        }
+        container.addView(
+            statusBox,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = ctx.glassDpPx(6f)
+            },
+        )
+    }
+
+    private fun renderWizardStep2Auth(ctx: Activity, container: LinearLayout) {
+        val tr = getTr()
+        val p = GlassConfig.palette
+        val probe = backendProbes.firstOrNull { it.id == wizardBackend }
+        container.addView(buildBackendAuthPanel(ctx, wizardBackend, probe))
+
+        val apiKeyEnvName = probe?.apiKeyEnv?.ifBlank { defaultApiKeyEnv(wizardBackend) } ?: defaultApiKeyEnv(wizardBackend)
+        if (apiKeyEnvName.isNotEmpty()) {
+            container.addView(
+                buildSecretInputSection(
+                    ctx = ctx,
+                    label = tr.apiKeyLabel(apiKeyEnvName),
+                    placeholder = tr.apiKeyEmptyPlaceholder,
+                    currentValue = wizardApiKeyDraft,
+                    visible = wizardApiKeyVisible,
+                    onVisibleChange = { wizardApiKeyVisible = it },
+                    onValueChange = { wizardApiKeyDraft = it },
+                    supportingHint = if (probe?.hasApiKey == true) tr.apiKeySavedHint else null,
+                    supportingColor = p.success,
+                ),
+            )
+        }
+    }
+
+    private fun renderWizardStep3Feishu(ctx: Activity, container: LinearLayout) {
+        val tr = getTr()
+        container.addView(GravBoxViewKit.buildFieldLabel(ctx, tr.feishuAppIdLabel, topDp = 0f))
+        container.addView(
+            GlassInput(ctx).apply {
+                hint = tr.feishuAppIdPlaceholder
+                editText.typeface = Typeface.MONOSPACE
+                editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                text = wizardAppIdDraft
+                onTextChanged = {
+                    wizardAppIdDraft = it
+                    wizardError = null
+                }
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+
+        container.addView(
+            buildSecretInputSection(
+                ctx = ctx,
+                label = tr.feishuAppSecretLabel,
+                placeholder = tr.feishuAppSecretEmptyPlaceholder,
+                currentValue = wizardAppSecretDraft,
+                visible = wizardSecretVisible,
+                onVisibleChange = { wizardSecretVisible = it },
+                onValueChange = {
+                    wizardAppSecretDraft = it
+                    wizardError = null
+                },
+                supportingHint = null,
+                supportingColor = GlassConfig.palette.textMuted,
+            ),
+        )
+
+        container.addView(GravBoxViewKit.buildFieldLabel(ctx, tr.botHandleLabel, topDp = 8f))
+        container.addView(
+            GlassInput(ctx).apply {
+                hint = tr.botHandlePlaceholder
+                editText.typeface = Typeface.MONOSPACE
+                editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                text = wizardHandleDraft
+                onTextChanged = { wizardHandleDraft = it }
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+        container.addView(GravBoxViewKit.buildSupportingText(ctx, tr.botHandleHint))
+
+        container.addView(GravBoxViewKit.buildFieldLabel(ctx, tr.botAliasesLabel, topDp = 8f))
+        container.addView(
+            GlassInput(ctx).apply {
+                hint = tr.botAliasesPlaceholder
+                editText.inputType = InputType.TYPE_CLASS_TEXT
+                text = wizardAliasesDraft
+                onTextChanged = { wizardAliasesDraft = it }
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+        container.addView(GravBoxViewKit.buildSupportingText(ctx, tr.botAliasesHint))
+
+        container.addView(GravBoxViewKit.buildHairline(ctx, 8f, 8f))
+        val brainSw = GlassSwitch(ctx).apply {
+            setCheckedImmediate(wizardUnifiedBrain)
+            onCheckedChanged = { wizardUnifiedBrain = it }
+        }
+        container.addView(
+            GravBoxViewKit.buildListRow(
+                context = ctx,
+                title = tr.unifiedBrainTitle,
+                subtitle = tr.unifiedBrainDesc,
+                trailing = brainSw,
+            ),
+        )
+    }
+
+    private fun renderWizardStep4Admin(ctx: Activity, container: LinearLayout) {
+        val tr = getTr()
+        val p = GlassConfig.palette
+
+        val manualOwnersContainer = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (wizardAutoBindAdmin) View.GONE else View.VISIBLE
+
+            val headerRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(ctx.glassDpPx(6f), ctx.glassDpPx(8f), ctx.glassDpPx(4f), ctx.glassDpPx(2f))
+                addView(
+                    TextView(ctx).apply {
+                        text = tr.ownerOpenIdsLabel
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                        setTextColor(p.textMuted)
+                    },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                if (nodeState.knownOwnerOpenIds.isNotEmpty()) {
+                    addView(
+                        GravBoxViewKit.buildClearButton(
+                            context = ctx,
+                            label = tr.syncOwnersAction,
+                            size = GlassButtonSize.XS,
+                            icon = GlassIconType.USER,
+                            onClick = {
+                                wizardOwnerIdsDraft = nodeState.knownOwnerOpenIds.joinToString(", ")
+                                GlassToaster.of(ctx).show(tr.syncOwnersAction, tr.syncOwnersAppliedHint, icon = GlassIconType.CHECK)
+                                onStateChanged()
+                            },
+                        ),
+                    )
+                }
+            }
+            addView(headerRow)
+            addView(
+                GlassInput(ctx).apply {
+                    hint = tr.ownerOpenIdsPlaceholder
+                    editText.typeface = Typeface.MONOSPACE
+                    editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                    text = wizardOwnerIdsDraft
+                    onTextChanged = { wizardOwnerIdsDraft = it }
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
+        }
+
+        val autoBindSw = GlassSwitch(ctx).apply {
+            setCheckedImmediate(wizardAutoBindAdmin)
+            onCheckedChanged = { checked ->
+                wizardAutoBindAdmin = checked
+                manualOwnersContainer.visibility = if (checked) View.GONE else View.VISIBLE
+            }
+        }
+        container.addView(
+            GravBoxViewKit.buildListRow(
+                context = ctx,
+                title = tr.wizardAutoBindAdminTitle,
+                subtitle = tr.wizardAutoBindAdminDesc,
+                trailing = autoBindSw,
+            ),
+        )
+        container.addView(manualOwnersContainer)
+
+        container.addView(GravBoxViewKit.buildHairline(ctx, 10f, 10f))
+
+        val curHostBot = nodeState.bots.firstOrNull { it.androidGatewayEnabled && it.androidGatewayPort == 8766 }
+        val takeoverNotice = FrameLayout(ctx).apply {
+            visibility = if (wizardExclusiveGateway && curHostBot != null) View.VISIBLE else View.GONE
+            if (curHostBot != null) {
+                addView(
+                    GravBoxViewKit.buildBanner(
+                        ctx,
+                        tr.gatewayPortConflictHint(displayBotName(curHostBot), 8766),
+                        p.accent,
+                    ),
+                )
+            }
+        }
+        val hostSw = GlassSwitch(ctx).apply {
+            setCheckedImmediate(wizardExclusiveGateway)
+            onCheckedChanged = { checked ->
+                wizardExclusiveGateway = checked
+                takeoverNotice.visibility = if (checked && curHostBot != null) View.VISIBLE else View.GONE
+            }
+        }
+        container.addView(
+            GravBoxViewKit.buildListRow(
+                context = ctx,
+                title = tr.wizardExclusiveGatewayTitle,
+                subtitle = tr.wizardExclusiveGatewayDesc,
+                trailing = hostSw,
+            ),
+        )
+        container.addView(
+            takeoverNotice,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = ctx.glassDpPx(8f)
+            },
+        )
+
+        // Compact summary of all 4 steps
+        container.addView(GravBoxViewKit.buildHairline(ctx, 10f, 8f))
+        val nameDisplay = wizardNameDraft.trim().ifBlank { "${wizardBackend.uppercase(Locale.US)} Bot" }
+        container.addView(GravBoxViewKit.buildKeyValueRow(ctx, tr.botNameLabel, nameDisplay))
+        container.addView(GravBoxViewKit.buildKeyValueRow(ctx, tr.backendEngineLabel, wizardBackend, monospace = true))
+        container.addView(
+            GravBoxViewKit.buildKeyValueRow(
+                ctx,
+                tr.feishuAppIdLabel,
+                wizardAppIdDraft.trim().ifBlank { tr.badgeConfigNeeded },
+                monospace = true,
+            ),
+        )
+    }
+
+    // ── Shared UI Builders ───────────────────────────────────────────────
+
+    private fun buildSecretInputSection(
+        ctx: Activity,
+        label: String,
+        placeholder: String,
+        currentValue: String,
+        visible: Boolean,
+        onVisibleChange: (Boolean) -> Unit,
+        onValueChange: (String) -> Unit,
+        supportingHint: String?,
+        supportingColor: Int,
+    ): LinearLayout {
+        val tr = getTr()
+        val p = GlassConfig.palette
+        var visState = visible
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            val headerRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(ctx.glassDpPx(6f), ctx.glassDpPx(8f), ctx.glassDpPx(4f), ctx.glassDpPx(2f))
+                addView(
+                    TextView(ctx).apply {
+                        text = label
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                        setTextColor(p.textMuted)
+                    },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+            }
+            val input = GlassInput(ctx).apply {
+                hint = placeholder
+                editText.typeface = Typeface.MONOSPACE
+                editText.inputType = if (visState) {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                } else {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+                text = currentValue
+                onTextChanged = onValueChange
+            }
+            val toggleBtn = GravBoxViewKit.buildClearButton(
+                context = ctx,
+                label = if (visState) tr.hideSecretDesc else tr.showSecretDesc,
+                size = GlassButtonSize.XS,
+                onClick = {
+                    visState = !visState
+                    onVisibleChange(visState)
+                    val sel = input.editText.selectionEnd.coerceAtLeast(0)
+                    input.editText.inputType = if (visState) {
+                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    } else {
+                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    }
+                    input.editText.typeface = Typeface.MONOSPACE
+                    input.editText.setSelection(sel.coerceAtMost(input.text.length))
+                },
+            ).apply {
+                val orig = onClick
+                onClick = {
+                    orig?.invoke()
+                    text = if (visState) tr.hideSecretDesc else tr.showSecretDesc
+                }
+            }
+            headerRow.addView(toggleBtn)
+            addView(headerRow)
+            addView(
+                input,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
+            if (!supportingHint.isNullOrBlank()) {
+                addView(GravBoxViewKit.buildSupportingText(ctx, supportingHint, supportingColor))
+            }
+        }
+    }
+
     private fun buildBotRowItem(ctx: Activity, bot: ManagedBotSummary): LinearLayout {
         val tr = getTr()
         val p = GlassConfig.palette
@@ -1534,7 +2305,6 @@ internal class PhoneServerController(
                 }
             }
 
-            // Top line: Bot Name + Badges + Status Pill
             val topRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1562,13 +2332,22 @@ internal class PhoneServerController(
                                 ).apply { marginStart = ctx.glassDpPx(6f) },
                             )
                         }
+                        if (bot.androidGatewayEnabled) {
+                            addView(
+                                GravBoxViewKit.buildStatusPill(ctx, tr.t("Host", "主控"), p.success, withDot = false),
+                                LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ).apply { marginStart = ctx.glassDpPx(5f) },
+                            )
+                        }
                         if (bot.needsRestart && bot.running) {
                             addView(
                                 GravBoxViewKit.buildStatusPill(ctx, tr.badgeNeedsRestart, p.warning, withDot = false),
                                 LinearLayout.LayoutParams(
                                     ViewGroup.LayoutParams.WRAP_CONTENT,
                                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                                ).apply { marginStart = ctx.glassDpPx(6f) },
+                                ).apply { marginStart = ctx.glassDpPx(5f) },
                             )
                         }
                     }
@@ -1614,7 +2393,6 @@ internal class PhoneServerController(
             }
             addView(topRow)
 
-            // Action row: Edit/Selected | Start or Restart+Stop | Delete (non-default)
             val btnRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1705,7 +2483,11 @@ internal class PhoneServerController(
         }
     }
 
-    private fun buildBackendAuthPanel(ctx: Activity, probe: BackendProbeInfo?): LinearLayout {
+    private fun buildBackendAuthPanel(
+        ctx: Activity,
+        backendId: String,
+        probe: BackendProbeInfo?,
+    ): LinearLayout {
         val tr = getTr()
         val p = GlassConfig.palette
         val (statusLabel, statusColor) = when {
@@ -1718,14 +2500,18 @@ internal class PhoneServerController(
             else -> tr.badgeCliUnauth to p.warning
         }
 
-        val oauthCmd = probe?.oauthCmd?.ifBlank { defaultOauthCmd(selectedBackend) } ?: defaultOauthCmd(selectedBackend)
-        val installCmd = probe?.installCmd?.ifBlank { defaultInstallCmd(selectedBackend) } ?: defaultInstallCmd(selectedBackend)
+        val oauthCmd = probe?.oauthCmd?.ifBlank { defaultOauthCmd(backendId) } ?: defaultOauthCmd(backendId)
+        val installCmd = probe?.installCmd?.ifBlank { defaultInstallCmd(backendId) } ?: defaultInstallCmd(backendId)
+        val supportsInAppOAuth = backendId in setOf("agy", "claude", "codex", "opencode")
         val detailLine = when {
-            probe == null -> selectedBackend
+            probe == null -> backendId
             !probe.installed -> tr.t("CLI binary not found in Termux PATH", "未在 Termux 中检测到该 CLI")
+            probe.email.isNotBlank() -> "${probe.email} · ${probe.binPath}"
             probe.authDetail.isNotBlank() -> "${probe.authDetail}${if (probe.binPath.isNotBlank()) " · ${probe.binPath}" else ""}"
             else -> probe.binPath
         }
+
+        val activeSess = authSession?.takeIf { it.backend == backendId }
 
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
@@ -1773,12 +2559,29 @@ internal class PhoneServerController(
                     )
                 }
 
-                if (oauthCmd.isNotEmpty()) {
+                if (supportsInAppOAuth && nodeState.reachable && (probe == null || probe.installed)) {
                     addView(
                         GravBoxViewKit.buildTintedButton(
                             context = ctx,
-                            label = tr.authLoginAction,
+                            label = tr.inAppOAuthStartAction,
                             tintColor = if (probe?.authReady == true) p.success else p.accent,
+                            size = GlassButtonSize.XS,
+                            icon = GlassIconType.LINK,
+                            enabled = !authBusy,
+                            onClick = { startInAppOAuth(backendId) },
+                        ),
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { marginEnd = ctx.glassDpPx(6f) },
+                    )
+                }
+
+                if (oauthCmd.isNotEmpty()) {
+                    addView(
+                        GravBoxViewKit.buildClearButton(
+                            context = ctx,
+                            label = tr.inAppOAuthFallbackTermux,
                             size = GlassButtonSize.XS,
                             icon = GlassIconType.TERMINAL,
                             onClick = { runTermuxShellCommand(oauthCmd, background = false) },
@@ -1804,6 +2607,129 @@ internal class PhoneServerController(
                 }
             }
             addView(actionsRow)
+
+            // Active In-App OAuth Interactive Panel
+            if (activeSess != null) {
+                addView(GravBoxViewKit.buildHairline(ctx, 10f, 8f))
+                if (activeSess.authUrl.isNotBlank()) {
+                    val urlRow = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(
+                            GravBoxViewKit.buildTintedButton(
+                                context = ctx,
+                                label = tr.inAppOAuthOpenBrowserAction,
+                                tintColor = p.accent,
+                                size = GlassButtonSize.XS,
+                                icon = GlassIconType.LINK,
+                                onClick = { openUrlInBrowser(activeSess.authUrl) },
+                            ),
+                            LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ).apply { marginEnd = ctx.glassDpPx(6f) },
+                        )
+                        addView(
+                            GravBoxViewKit.buildClearButton(
+                                context = ctx,
+                                label = tr.copyAction,
+                                size = GlassButtonSize.XS,
+                                icon = GlassIconType.COPY,
+                                onClick = {
+                                    GravBoxViewKit.copyToClipboard(ctx, "OAuth URL", activeSess.authUrl)
+                                    GlassToaster.of(ctx).show(tr.copyAction, tr.copiedToClipboardHint, icon = GlassIconType.COPY)
+                                },
+                            ),
+                            LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ).apply { marginEnd = ctx.glassDpPx(6f) },
+                        )
+                        addView(
+                            GravBoxViewKit.buildClearButton(
+                                context = ctx,
+                                label = tr.inAppOAuthCancelAction,
+                                size = GlassButtonSize.XS,
+                                textColor = p.danger,
+                                onClick = { cancelInAppOAuth() },
+                            ),
+                        )
+                    }
+                    addView(urlRow)
+                } else if (activeSess.running) {
+                    addView(
+                        TextView(ctx).apply {
+                            text = tr.inAppOAuthWaitingUrl
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                            setTextColor(p.textMuted)
+                        },
+                    )
+                }
+
+                if (activeSess.lines.isNotEmpty()) {
+                    addView(
+                        TextView(ctx).apply {
+                            text = activeSess.lines.takeLast(4).joinToString("\n")
+                            typeface = Typeface.MONOSPACE
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                            setTextColor(GravBoxViewKit.TerminalText)
+                            setPadding(ctx.glassDpPx(10f), ctx.glassDpPx(8f), ctx.glassDpPx(10f), ctx.glassDpPx(8f))
+                            background = GradientDrawable().apply {
+                                cornerRadius = ctx.glassDp(12f)
+                                setColor(GravBoxViewKit.TerminalBg)
+                            }
+                        },
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = ctx.glassDpPx(6f) },
+                    )
+                }
+
+                if (activeSess.running) {
+                    addView(
+                        GlassInput(ctx).apply {
+                            hint = tr.inAppOAuthCodePlaceholder
+                            editText.typeface = Typeface.MONOSPACE
+                            editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                            text = authCodeDraft
+                            onTextChanged = { authCodeDraft = it }
+                        },
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = ctx.glassDpPx(8f) },
+                    )
+                    addView(
+                        GravBoxViewKit.buildTintedButton(
+                            context = ctx,
+                            label = tr.inAppOAuthSubmitAction,
+                            tintColor = p.success,
+                            size = GlassButtonSize.SM,
+                            icon = GlassIconType.CHECK,
+                            enabled = !authBusy,
+                            onClick = { submitInAppOAuthCode() },
+                        ),
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = ctx.glassDpPx(6f) },
+                    )
+                } else if (activeSess.authReady) {
+                    val okTxt = if (activeSess.email.isNotBlank()) {
+                        "${tr.inAppOAuthSuccessHint} (${activeSess.email})"
+                    } else {
+                        tr.inAppOAuthSuccessHint
+                    }
+                    addView(
+                        GravBoxViewKit.buildSupportingText(ctx, okTxt, p.success),
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = ctx.glassDpPx(6f) },
+                    )
+                }
+            }
         }
     }
 
@@ -1962,7 +2888,6 @@ internal class PhoneServerController(
         val plugins = pluginsState.plugins
         val enabledCount = plugins.count { it.enabled }
 
-        // 1. Overview + Bot selector + Agent Auto-Discovery card
         val headerCard = GravBoxViewKit.buildGlassCard(context = ctx) {
             addView(
                 GravBoxViewKit.buildCardHeader(
@@ -2073,7 +2998,7 @@ internal class PhoneServerController(
             val emptyCard = GravBoxViewKit.buildGlassCard(context = ctx) {
                 addView(
                     TextView(ctx).apply {
-                        text = tr.pluginsEmptyNotice
+                        text = if (engineOutdated) tr.engineUpgradeHint else tr.pluginsEmptyNotice
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                         setTextColor(p.textMuted)
                     },
@@ -2114,7 +3039,7 @@ internal class PhoneServerController(
         ctx: Activity,
         plugin: LocalPluginInfo,
         tr: Tr,
-        p: dev.liquidglass.core.GlassPalette,
+        p: GlassPalette,
     ): LinearLayout {
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
@@ -2251,7 +3176,6 @@ internal class PhoneServerController(
             else -> tr.badgeStopped to p.warning
         }
 
-        // Top Logs header + optional Bot selector
         val headerRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2358,7 +3282,6 @@ internal class PhoneServerController(
             ),
         )
 
-        // Dark Terminal inset inside a crisp GlassCard
         val logsCard = GravBoxViewKit.buildGlassCard(context = ctx, padHDp = 12f, padVDp = 12f) {
             val terminalScroll = ScrollView(ctx).apply {
                 background = GradientDrawable().apply {
