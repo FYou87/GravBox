@@ -427,8 +427,13 @@ class AutonomyPluginTests(unittest.TestCase):
         self.assertIn("支付宝", apps_reply)
 
         # 3. Attempting to message an unregistered stranger via peer_bot_message is BLOCKED
-        t0 = datetime.datetime(2026, 12, 27, 18, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8))).timestamp()
+        tz8 = datetime.timezone(datetime.timedelta(hours=8))
+        t0 = datetime.datetime.now(tz8).replace(hour=18, minute=0, second=0, microsecond=0).timestamp()
         plugin_manager.dispatch_command(owner_ctx, "/life", ["/life", "on"], "/life on", api)
+        # Anchor initial wake timestamp to deterministic t0 so the test never drifts with wall-clock dates
+        st_tmp = plg._load_state(api, plg._cfg(api))
+        st_tmp["next_wake_ts"] = t0 + 5 * 60
+        plg._save_state(api, st_tmp)
         plg._llm_runner_override = lambda prompt: (
             True,
             '[[LIFE_PLAN:{"summary":"刷到了有趣新闻","mood":"好奇","energy_delta":-2,'

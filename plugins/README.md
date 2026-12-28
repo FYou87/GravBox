@@ -22,6 +22,7 @@ Then send `/plugins` in your Owner private chat to verify it loaded, and try `/p
 | `x_browse.example.py` | `owner` | `/x` | Dedicated dual-channel X/Twitter browsing (headful Chrome + paired Android phone) with bot self-channel choice, dedicated bot account login/verify, multi-bot peripheral trust & lease arbitration, likes/bookmarks allowed, strict no-stranger-interaction guard |
 | `android.example.py` | `owner` | `/phone` | Remote/local Android peripheral control & pairing |
 | `desktop.example.py` | `owner` | `/desktop`, `/open`, `/shot`, ... | Graphical Chrome & virtual desktop control |
+| `tieba.example.py` | `all` | `/tieba` | Pure-Python read-only Baidu Tieba reader (forums, threads, sub-floor comments; works on all backends & internal bots, zero Node deps) |
 | `evolve.example.py` | `all` | `/evolve` | Cross-bot objective knowledge distillation & lesson memory |
 | `daily_life.example.py` | `all` | `/daily` | Randomized group-chat ambient banter |
 | `autochat.example.py` | `all` | `/meeting`, `/autochat` | Multi-bot group discussion orchestration |

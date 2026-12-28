@@ -1937,6 +1937,8 @@ class AutonomyPlugin(GravBoxPlugin):
 
         android_tool = self._resolve_tool_path(api, "android_ctl.py")
         desktop_tool = self._resolve_tool_path(api, "desktop_ctl.py")
+        tieba_tool = self._resolve_tool_path(api, "tieba_ctl.py")
+        tieba_enabled = (api.base_dir / "plugins" / "tieba.py").is_file() and tieba_tool is not None
         py_exe = sys.executable or "python3"
 
         tool_lines: list[str] = []
@@ -1959,6 +1961,11 @@ class AutonomyPlugin(GravBoxPlugin):
                 )
             else:
                 tool_lines.append(f"- Android 手机不可用（{peripherals.get('phone_reason')}）")
+
+        if tieba_enabled and tieba_tool is not None:
+            tool_lines.append(
+                f"- 百度贴吧只读浏览可用（纯内部 HTTP GET，不占手机/浏览器外设）：`{py_exe} \"{tieba_tool}\" forum <吧名>` / `thread <tid或链接>` / `comments <tid> <postId>`（严禁发帖/回帖/私信，遇百度验证即停）"
+            )
 
         # Dual-channel X browsing guidance section
         x_section_lines: list[str] = []
