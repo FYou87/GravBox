@@ -86,6 +86,7 @@ Optional `config.json` -> `plugins.config.autonomy`:
       "rest_sleep": 0,
       "journal_reflect": 1,
       "peer_bot_chat": 1,
+      "browse_tieba": 1,
       "web_study": 2,
       "browse_x": 2,
       "play_phone": 3
@@ -326,6 +327,7 @@ _DEFAULT_ACTIVITY_COSTS: dict[str, int] = {
     "rest_sleep": 0,
     "journal_reflect": 1,
     "peer_bot_chat": 1,
+    "browse_tieba": 1,
     "web_study": 2,
     "browse_x": 2,
     "play_phone": 3,
@@ -335,6 +337,7 @@ _ACTIVITY_LABELS: dict[str, str] = {
     "rest_sleep": "休眠小憩",
     "journal_reflect": "整理思考与日记",
     "peer_bot_chat": "同机伙伴交流",
+    "browse_tieba": "逛百度贴吧",
     "web_study": "网上冲浪/学习",
     "browse_x": "刷推/逛动态",
     "play_phone": "玩手机逛内容",
@@ -346,6 +349,11 @@ _ACTIVITY_ALIASES: dict[str, str] = {
     "twitter": "browse_x",
     "browse_x": "browse_x",
     "刷推": "browse_x",
+    "tieba": "browse_tieba",
+    "browse_tieba": "browse_tieba",
+    "贴吧": "browse_tieba",
+    "刷贴吧": "browse_tieba",
+    "逛贴吧": "browse_tieba",
     "phone": "play_phone",
     "play_phone": "play_phone",
     "玩手机": "play_phone",
@@ -461,7 +469,7 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 _AUTONOMY_AGENT_INSTRUCTIONS = (
     "仅管理员私聊可用：通过 `/life` 管理机器人的自主闲暇生活与作息状态（`/life` 查看状态、昼夜节律与剩余额度、"
     "`/life rhythm` 查看完整 9 态作息流转与今日状态时间线、`/life on|off` 启停、"
-    "`/life now [auto|x|phone|study|peer|reflect|rest]` 立即执行一次、"
+    "`/life now [auto|x|tieba|phone|study|peer|reflect|rest]` 立即执行一次、"
     "`/life diary [YYYY-MM-DD]` 查看每日生活日志与点赞收藏、`/life summary [YYYY-MM-DD]` 查看/生成今日小结、"
     "`/life budget <每日点数> [最大次数] [Bot交流上限]` 调整额度、`/life apps [list|set ...]` 管理手机浏览白名单、"
     "`/life peer [list|<bot> <消息>]` 查看或联系同机协作 Bot、"
@@ -928,6 +936,8 @@ class AutonomyPlugin(GravBoxPlugin):
             "recent_highlights": [],
             "today_liked": [],
             "today_bookmarked": [],
+            "tieba_forums": [],
+            "seen_tieba_tids": [],
         }
         p = self._state_path(api)
         if p.is_file():
@@ -1552,6 +1562,74 @@ class AutonomyPlugin(GravBoxPlugin):
         out["last_channel"] = last_ch if last_ch in ("browser", "phone") else ""
         return out
 
+    def _tieba_ready(self, api: PluginAPI) -> bool:
+        return (api.base_dir / "plugins" / "tieba.py").is_file() and (self._resolve_tool_path(api, "tieba_ctl.py") is not None)
+
+    def _load_tieba_state(self, api: PluginAPI, st: dict[str, Any] | None = None) -> dict[str, Any]:
+        ready = self._tieba_ready(api)
+        cfg_t = api.get_plugin_config("tieba") or {}
+        raw_cfg_favs = cfg_t.get("favorite_forums") if isinstance(cfg_t.get("favorite_forums"), list) else []
+        file_favs: list[str] = []
+        file_seen: list[str] = []
+        p = api.base_dir / "tieba" / "state.json"
+        if p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    if isinstance(loaded.get("favorite_forums"), list):
+                        file_favs = [str(x).strip() for x in loaded["favorite_forums"] if str(x).strip()]
+                    if isinstance(loaded.get("seen_tids"), list):
+                        file_seen = [str(x).strip() for x in loaded["seen_tids"] if str(x).strip().isdigit()]
+            except Exception:
+                pass
+        st_favs = [str(x).strip() for x in ((st or {}).get("tieba_forums") or []) if str(x).strip()]
+        st_seen = [str(x).strip() for x in ((st or {}).get("seen_tieba_tids") or []) if str(x).strip().isdigit()]
+
+        def _norm_f(s: str) -> str:
+            c = re.sub(r"\s+", "", s.strip())
+            return (c[:-1] if (len(c) > 1 and c.endswith("吧")) else c)[:32]
+
+        merged_favs = list(dict.fromkeys([_norm_f(x) for x in [*raw_cfg_favs, *file_favs, *st_favs] if _norm_f(x)]))[:30]
+        merged_seen = list(dict.fromkeys([*file_seen, *st_seen]))[-80:]
+        return {
+            "ready": ready,
+            "favorite_forums": merged_favs,
+            "seen_tids": merged_seen,
+        }
+
+    def _sync_tieba_state_file(self, api: PluginAPI, *, add_forums: list[str], add_tids: list[str], now: float) -> None:
+        if not add_forums and not add_tids:
+            return
+        p = api.base_dir / "tieba" / "state.json"
+        cur: dict[str, Any] = {"favorite_forums": [], "seen_tids": [], "last_browse_ts": 0.0}
+        if p.is_file():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    cur.update(raw)
+            except Exception:
+                pass
+        cur_f = [str(x).strip() for x in (cur.get("favorite_forums") or []) if str(x).strip()]
+        cur_t = [str(x).strip() for x in (cur.get("seen_tids") or []) if str(x).strip().isdigit()]
+        cur["favorite_forums"] = list(dict.fromkeys([*cur_f, *add_forums]))[:30]
+        cur["seen_tids"] = list(dict.fromkeys([*cur_t, *add_tids]))[-80:]
+        cur["last_browse_ts"] = float(now)
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except Exception:
+                pass
+            os.replace(tmp, p)
+            try:
+                os.chmod(p, 0o600)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------
     # Peripheral readiness probes & idle gating
     # ------------------------------------------------------------------
@@ -1574,9 +1652,11 @@ class AutonomyPlugin(GravBoxPlugin):
 
     def _probe_peripherals(self, api: PluginAPI, cfg: dict[str, Any]) -> dict[str, Any]:
         trusted, trust_reason = self._check_peripheral_trust(api)
+        tieba_ready = self._tieba_ready(api)
 
         if self._probe_peripherals_override is not None:
             info = dict(self._probe_peripherals_override(api, cfg))
+            info.setdefault("tieba_ready", tieba_ready)
             if "peripheral_trusted" not in info:
                 info["peripheral_trusted"] = trusted
                 info.setdefault("trust_reason", trust_reason)
@@ -1608,6 +1688,7 @@ class AutonomyPlugin(GravBoxPlugin):
                 "phone_paused": False,
                 "desktop_lease": None,
                 "phone_lease": None,
+                "tieba_ready": tieba_ready,
             }
 
         info = {
@@ -1621,6 +1702,7 @@ class AutonomyPlugin(GravBoxPlugin):
             "phone_paused": False,
             "desktop_lease": None,
             "phone_lease": None,
+            "tieba_ready": tieba_ready,
         }
 
         # 1. Check graphical desktop Chrome CDP port
@@ -1739,6 +1821,9 @@ class AutonomyPlugin(GravBoxPlugin):
         low_budget = rem_points <= max(1, int(limits["daily_budget_points"] * cfg["low_budget_ratio"]))
         energy = int(st.get("energy", 80))
         trusted = bool(peripherals.get("peripheral_trusted", True))
+        tieba_ready = bool(peripherals.get("tieba_ready", False))
+        tieba_cost = int(costs.get("browse_tieba", 1))
+        prev_act = str(st.get("current_activity") or "")
 
         act = _ACTIVITY_ALIASES.get((requested or "auto").strip().lower(), "auto")
         note = ""
@@ -1756,17 +1841,27 @@ class AutonomyPlugin(GravBoxPlugin):
             if inbox and int(st.get("daily_peer_chats_used", 0)) < limits["max_daily_peer_chats"]:
                 act = "peer_bot_chat"
             elif low_budget:
-                act = "journal_reflect"
+                if tieba_ready and prev_act != "browse_tieba" and rem_points >= tieba_cost and 7 <= dt.hour < 23:
+                    act = "browse_tieba"
+                else:
+                    act = "journal_reflect"
             elif dt.hour < 7 or dt.hour >= 23:
                 act = "journal_reflect"
             elif trusted and peripherals.get("desktop_ready") and rem_points >= costs["browse_x"]:
                 act = "browse_x"
             elif trusted and peripherals.get("phone_ready") and rem_points >= costs["play_phone"]:
                 act = "play_phone"
+            elif tieba_ready and prev_act != "browse_tieba" and rem_points >= tieba_cost:
+                act = "browse_tieba"
             elif rem_points >= costs["web_study"]:
                 act = "web_study"
             else:
                 act = "journal_reflect"
+
+        # Tieba readiness check (pure internal HTTP GET — works even for internal_only bots!)
+        if act == "browse_tieba" and not tieba_ready:
+            note = "贴吧插件未启用（未检测到 plugins/tieba.py），改为内部冲浪/思考"
+            act = "web_study" if rem_points >= costs["web_study"] else "journal_reflect"
 
         # Peripheral trust gate: untrusted (internal_only) bots auto-downgrade cleanly to internal activities
         if not trusted and act in ("browse_x", "play_phone"):
@@ -1777,6 +1872,9 @@ class AutonomyPlugin(GravBoxPlugin):
             ):
                 note = f"{_INTERNAL_ONLY_LOCK_REASON}，自动转为同机伙伴交流"
                 act = "peer_bot_chat"
+            elif tieba_ready and prev_act != "browse_tieba" and rem_points >= tieba_cost:
+                note = f"{_INTERNAL_ONLY_LOCK_REASON}，自动转为内部逛贴吧"
+                act = "browse_tieba"
             elif rem_points >= costs["web_study"]:
                 note = f"{_INTERNAL_ONLY_LOCK_REASON}，自动降级为内部冲浪学习"
                 act = "web_study"
@@ -1789,12 +1887,19 @@ class AutonomyPlugin(GravBoxPlugin):
             if peripherals.get("desktop_ready") and rem_points >= costs["browse_x"]:
                 note = f"手机暂不可用（{peripherals.get('phone_reason')}），改用图形浏览器刷推"
                 act = "browse_x"
+            elif tieba_ready and rem_points >= tieba_cost:
+                note = f"手机暂不可用（{peripherals.get('phone_reason')}），改为轻量逛贴吧"
+                act = "browse_tieba"
             else:
                 note = f"手机暂不可用（{peripherals.get('phone_reason')}），改为轻量整理思考"
                 act = "journal_reflect"
         elif act == "browse_x" and not peripherals.get("desktop_ready") and not peripherals.get("phone_ready"):
-            note = f"桌面浏览器与手机均不可用（{peripherals.get('desktop_reason')}），改为轻量网络/思考活动"
-            act = "web_study" if rem_points >= costs["web_study"] else "journal_reflect"
+            if tieba_ready and rem_points >= tieba_cost:
+                note = f"桌面浏览器与手机均不可用（{peripherals.get('desktop_reason')}），改为轻量逛贴吧"
+                act = "browse_tieba"
+            else:
+                note = f"桌面浏览器与手机均不可用（{peripherals.get('desktop_reason')}），改为轻量网络/思考活动"
+                act = "web_study" if rem_points >= costs["web_study"] else "journal_reflect"
 
         # Peer chat quota / peer availability downgrade
         if act == "peer_bot_chat":
@@ -1805,9 +1910,11 @@ class AutonomyPlugin(GravBoxPlugin):
         # Hard budget check + graceful downgrade to cheaper activity
         cost = int(costs.get(act, 1))
         if cost > rem_points:
-            for cheaper in ("journal_reflect", "peer_bot_chat", "web_study", "browse_x"):
+            for cheaper in ("journal_reflect", "browse_tieba", "peer_bot_chat", "web_study", "browse_x"):
                 c = int(costs.get(cheaper, 1))
                 if c <= rem_points:
+                    if cheaper == "browse_tieba" and not tieba_ready:
+                        continue
                     if cheaper == "peer_bot_chat" and int(st.get("daily_peer_chats_used", 0)) >= limits["max_daily_peer_chats"]:
                         continue
                     if cheaper == "browse_x" and (
@@ -1875,7 +1982,7 @@ class AutonomyPlugin(GravBoxPlugin):
             if activity == "rest_sleep":
                 desired = "sleeping" if circadian_phase in ("deep_night", "late_night") else "napping"
                 reason = reason or ("夜深进入熟睡充能" if desired == "sleeping" else "空闲小憩恢复精力")
-            elif activity in ("browse_x", "play_phone", "web_study"):
+            elif activity in ("browse_x", "browse_tieba", "play_phone", "web_study"):
                 if circadian_phase in ("deep_night", "late_night"):
                     desired = "winding_down"
                     reason = reason or "夜深放空收尾"
@@ -1983,6 +2090,21 @@ class AutonomyPlugin(GravBoxPlugin):
                 "- 双通道自主选择：执行 `browse_x` 时，若浏览器和手机都可用，**由你自己决定**用浏览器还是用手机刷 X，并在下方 JSON 的 `x_channel` 填 `browser` 或 `phone`（未刷 X 填 `none`）。",
                 "- 专用账号与风控核验：刷 X 前先确认已登录的是机器人自己的专用 X 账号；如果发现掉登录、跳到登录页，或弹出 CAPTCHA/验证码/2FA，**立刻停止**（手机端 `key home`），把情况记进日记并温和提醒管理员运行 `/x login`（绝不尝试绕过验证）。",
             ]
+        tieba_section = ""
+        if tieba_enabled and tieba_tool is not None:
+            tb_st = self._load_tieba_state(api, st)
+            favs = tb_st["favorite_forums"]
+            seen_tids = tb_st["seen_tids"]
+            fav_str = "、".join(f"`{x}吧`" for x in favs[:15]) if favs else "未指定（可按自己兴趣自由挑吧，如 图拉丁/数码/steam/python/搞笑 等，并顺手填进 `tieba_forums` 记住）"
+            seen_str = "、".join(seen_tids[-15:]) if seen_tids else "暂无"
+            tieba_section = (
+                "\n【百度贴吧空闲浏览状态（纯内部只读，不占外设）】\n"
+                f"- 常逛贴吧：{fav_str}\n"
+                f"- 近期已看贴去重表（尽量跳过这些 tid）：{seen_str}\n"
+                f"- 执行 `browse_tieba` 玩法：先用 `{py_exe} \"{tieba_tool}\" forum <吧名> --pages 1` 挑 1~2 个没看过的新鲜帖子，再用 `thread <tid>` 读正文和楼中楼（想看某楼热评可补 `comments <tid> <postId>`）。\n"
+                "- 看完后把本次看过的帖子 tid 填进下方 JSON 的 `tieba_tids`（防止下次重复看同一贴），如果发现了喜欢常逛的新吧也可以填进 `tieba_forums`；遇到百度安全验证 (`VERIFICATION`) 立刻停止并记进日记，绝不尝试绕过！\n"
+            )
+
         x_section = ("\n" + "\n".join(x_section_lines) + "\n") if x_section_lines else ""
 
         peer_lines = (
@@ -2035,7 +2157,7 @@ class AutonomyPlugin(GravBoxPlugin):
             f"各项活动点数参考：{costs_desc}\n"
             f"{low_hint}\n\n"
             f"【可用外设】\n" + "\n".join(tool_lines) + "\n"
-            f"{x_section}\n"
+            f"{x_section}{tieba_section}\n"
             f"【同机已注册伙伴 Bot】\n" + "\n".join(peer_lines) + "\n"
             f"{inbox_section}\n"
             f"【今日近期足迹】\n{recent_str}\n\n"
@@ -2057,7 +2179,9 @@ class AutonomyPlugin(GravBoxPlugin):
             "\"next_state\":\"sleeping|waking_up|active_browsing|socializing|napping|reflecting|winding_down|low_power\","
             "\"liked\":[\"点赞的内容标题或简介（没有则空数组）\"],"
             "\"bookmarked\":[\"收藏的内容标题或简介（没有则空数组）\"],"
-            "\"next_activity\":\"browse_x|play_phone|web_study|peer_bot_chat|journal_reflect|rest_sleep\","
+            "\"next_activity\":\"browse_x|browse_tieba|play_phone|web_study|peer_bot_chat|journal_reflect|rest_sleep\","
+            "\"tieba_tids\":[\"本次看过的贴吧tid，未逛贴吧留空数组\"],"
+            "\"tieba_forums\":[\"想加入常逛列表的贴吧名，可选\"],"
             "\"next_wake_mins\":45,"
             "\"next_reason\":\"决定这个时间、状态与活动的简短理由\","
             "\"peer_bot_message\":null,"
@@ -2464,6 +2588,23 @@ class AutonomyPlugin(GravBoxPlugin):
                 liked = [_scrub_secrets(str(x)).strip()[:140] for x in raw_liked if str(x).strip()][:8]
                 bookmarked = [_scrub_secrets(str(x)).strip()[:140] for x in raw_bookmarked if str(x).strip()][:8]
 
+                raw_tb_tids = plan.get("tieba_tids") if isinstance(plan.get("tieba_tids"), list) else []
+                raw_tb_forums = plan.get("tieba_forums") if isinstance(plan.get("tieba_forums"), list) else []
+                new_tb_tids = [str(x).strip() for x in raw_tb_tids if str(x).strip().isdigit()][:10]
+                new_tb_forums: list[str] = []
+                for rf in raw_tb_forums[:5]:
+                    cf = re.sub(r"\s+", "", _scrub_secrets(str(rf)).strip())
+                    if len(cf) > 1 and cf.endswith("吧"):
+                        cf = cf[:-1]
+                    if cf:
+                        new_tb_forums.append(cf[:32])
+                if new_tb_tids:
+                    st["seen_tieba_tids"] = list(dict.fromkeys([*(st.get("seen_tieba_tids") or []), *new_tb_tids]))[-80:]
+                if new_tb_forums:
+                    st["tieba_forums"] = list(dict.fromkeys([*(st.get("tieba_forums") or []), *new_tb_forums]))[:30]
+                if new_tb_tids or new_tb_forums:
+                    self._sync_tieba_state_file(eff_api, add_forums=new_tb_forums, add_tids=new_tb_tids, now=now)
+
                 next_act_raw = str(plan.get("next_activity") or "auto").strip().lower()
                 next_act = _ACTIVITY_ALIASES.get(next_act_raw, "auto")
                 try:
@@ -2801,6 +2942,12 @@ class AutonomyPlugin(GravBoxPlugin):
             lines.append(
                 f"- X 双通道：专用号 {xh} · 浏览器登录={'✅' if x_state['browser_logged_in'] else '⚪'} · 手机登录={'✅' if x_state['phone_logged_in'] else '⚪'} · 偏好=`{x_state['preferred_channel']}`"
             )
+        if periph.get("tieba_ready"):
+            tb_st = self._load_tieba_state(api, st)
+            tb_favs = "、".join(f"`{x}吧`" for x in tb_st["favorite_forums"][:6]) if tb_st["favorite_forums"] else "自由选吧"
+            lines.append(
+                f"- 贴吧空闲浏览：✅ 已就绪（`1 pt` · 不占外设）· 常逛：{tb_favs} · 已看去重 `{len(tb_st['seen_tids'])}` 贴"
+            )
         if cfg["preferred_backend"] or cfg["preferred_model"]:
             lines.append(
                 f"- 专用路由：backend=`{cfg['preferred_backend'] or '默认'}` · model=`{cfg['preferred_model'] or '默认'}`"
@@ -3028,7 +3175,7 @@ class AutonomyPlugin(GravBoxPlugin):
         if sub == "now":
             req_act = parts[2].strip().lower() if len(parts) >= 3 else "auto"
             if req_act not in _ACTIVITY_ALIASES:
-                opts = "auto | x | phone | study | peer | reflect | rest"
+                opts = "auto | x | tieba | phone | study | peer | reflect | rest"
                 return True, f"未知活动类型：`{req_act}`\n支持：`{opts}`", "参数提示"
             res = self.run_cycle(api=api, requested_activity=req_act, manual=True, now_override=now)
             act_lbl = _ACTIVITY_LABELS.get(str(res.get("activity") or req_act), req_act)

@@ -540,6 +540,99 @@ class TiebaPluginIntegrationTests(unittest.TestCase):
         )
         self.assertNotIn("tieba_ctl.py", prompt_without)
 
+    def test_tieba_fav_commands_and_first_class_idle_browse_tieba(self) -> None:
+        # 1. `/tieba fav` management (Owner allowed, group blocked from mutating)
+        ok, out, _ = self.plugin.handle_command(
+            self._ctx(is_owner_p2p=False),
+            "/tieba",
+            ["/tieba", "fav", "add", "图拉丁"],
+            "/tieba fav add 图拉丁",
+            self.api,
+        )
+        self.assertTrue(ok)
+        self.assertIn("仅限管理员私聊", out)
+
+        ok, out, _ = self.plugin.handle_command(
+            self._ctx(is_owner_p2p=True),
+            "/tieba",
+            ["/tieba", "fav", "add", "图拉丁吧", "数码"],
+            "/tieba fav add 图拉丁吧 数码",
+            self.api,
+        )
+        self.assertTrue(ok)
+        self.assertIn("图拉丁吧", out)
+        self.assertIn("数码吧", out)
+
+        # 2. First-class `browse_tieba` in autonomy works even for internal_only bots (1 pt, dedup + forum sync)
+        shutil.copy2(REPO_ROOT / "plugins" / "autonomy.example.py", self.base_dir / "plugins" / "autonomy.py")
+        plugin_manager.reset()
+        auto_api = self._make_api()
+        plugin_manager.load_all(api=auto_api, force=True)
+        auto_plugin = next(p for p in plugin_manager._plugins if p.name == "autonomy")
+        auto_plugin._probe_peripherals_override = lambda _api, _cfg: {
+            "peripheral_trusted": False,
+            "trust_reason": "仅内部模式",
+            "desktop_ready": False,
+            "phone_ready": False,
+        }
+        seen_prompts: list[str] = []
+
+        def fake_llm(prompt: str):
+            seen_prompts.append(prompt)
+            return (
+                True,
+                '[[LIFE_PLAN:{"summary":"逛了图拉丁吧看到一个离谱装机贴","mood":"乐子人","energy_delta":-3,'
+                '"x_channel":"none","next_state":"active_browsing","liked":[],"bookmarked":["图拉丁神贴"],'
+                '"next_activity":"browse_tieba","next_wake_mins":60,"next_reason":"待会再逛逛",'
+                '"tieba_tids":["88881111","88882222"],"tieba_forums":["显卡吧"],'
+                '"peer_bot_message":null,"share_with_owner":""}]]',
+            )
+
+        auto_plugin._llm_runner_override = fake_llm
+        tz8 = datetime.timezone(datetime.timedelta(hours=8))
+        t0 = datetime.datetime.now(tz8).replace(hour=15, minute=0, second=0, microsecond=0).timestamp()
+        res = auto_plugin.run_cycle(api=auto_api, requested_activity="tieba", manual=True, now_override=t0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["activity"], "browse_tieba")
+        self.assertEqual(res["cost"], 1)
+        self.assertEqual(res["life_state"], "active_browsing")
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertIn("百度贴吧空闲浏览状态", seen_prompts[0])
+        self.assertIn("图拉丁吧", seen_prompts[0])
+
+        # Verify dedup tid & bot-discovered forum synced to tieba/state.json and next prompt!
+        tb_state = json.loads((self.base_dir / "tieba" / "state.json").read_text(encoding="utf-8"))
+        self.assertIn("88881111", tb_state["seen_tids"])
+        self.assertIn("显卡", tb_state["favorite_forums"])
+
+        # `/life` status displays Tieba readiness & count
+        ok_s, status_text, _ = auto_plugin.handle_command(
+            self._ctx(is_owner_p2p=True), "/life", ["/life"], "/life", auto_api
+        )
+        self.assertTrue(ok_s)
+        self.assertIn("贴吧空闲浏览：✅ 已就绪", status_text)
+        self.assertIn("已看去重 `2` 贴", status_text)
+
+        # Next cycle with bot-planned `next_activity="browse_tieba"` honors self-plan AND receives seen_tids dedup list
+        res2 = auto_plugin.run_cycle(api=auto_api, requested_activity="auto", manual=True, now_override=t0 + 3600)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["activity"], "browse_tieba")
+        self.assertIn("88881111", seen_prompts[1])
+
+        # When planned_next_activity is "auto", after `browse_tieba` it naturally alternates to `web_study`
+        st_cur = auto_plugin._load_state(auto_api, auto_plugin._cfg(auto_api), now=t0 + 5400)
+        st_cur["planned_next_activity"] = "auto"
+        auto_plugin._save_state(auto_api, st_cur)
+        res2b = auto_plugin.run_cycle(api=auto_api, requested_activity="auto", manual=True, now_override=t0 + 5400)
+        self.assertTrue(res2b["ok"])
+        self.assertEqual(res2b["activity"], "web_study")
+
+        # 3. When plugins/tieba.py is removed, requesting `browse_tieba` downgrades cleanly
+        (self.base_dir / "plugins" / "tieba.py").unlink()
+        res3 = auto_plugin.run_cycle(api=auto_api, requested_activity="tieba", manual=True, now_override=t0 + 7200)
+        self.assertTrue(res3["ok"])
+        self.assertEqual(res3["activity"], "web_study")
+
 
 if __name__ == "__main__":
     unittest.main()

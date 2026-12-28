@@ -21,6 +21,7 @@ Optional `config.json` -> `plugins.config.tieba`:
     "cookie": "",
     "allow_cookie_in_groups": false,
     "owner_only": false,
+    "favorite_forums": [],
     "request_delay_ms": 800,
     "max_pages_per_call": 5,
     "timeout_ms": 15000,
@@ -31,11 +32,13 @@ Optional `config.json` -> `plugins.config.tieba`:
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
 import sys
 import threading
+import time
 from typing import Any
 
 from gravbox import state
@@ -60,8 +63,57 @@ _TIEBA_USAGE = (
     "- `/tieba <吧名>` 或 `/tieba forum <吧名或吧链接> [page=1] [pages=1]`：查看某个吧的主题列表\n"
     "- `/tieba <帖子tid或链接>` 或 `/tieba thread <tid或链接> [page=1] [pages=1] [lz] [nocomment]`：读取帖子楼层与楼中楼\n"
     "- `/tieba comments <tid> <postId> [page=1] [pages=1]`：翻页查看指定楼层的楼中楼\n"
+    "- `/tieba fav [list|add <吧名...>|rm <吧名>|clear]`：管理空闲自动刷贴吧时的常逛吧列表\n"
     "- 仅只读浏览（不发帖/不回帖/不绕过百度安全验证）；如遇风控可在 `plugins.config.tieba.cookie` 配置有效 Cookie。"
 )
+
+
+def _normalize_forum_name(raw: str) -> str:
+    s = re.sub(r"\s+", "", str(raw or "").strip())
+    if len(s) > 1 and s.endswith("吧"):
+        s = s[:-1]
+    return s[:32]
+
+
+def _tieba_state_path(base_dir: Path) -> Path:
+    return base_dir / "tieba" / "state.json"
+
+
+def _load_tieba_state(base_dir: Path) -> dict[str, Any]:
+    default: dict[str, Any] = {
+        "favorite_forums": [],
+        "seen_tids": [],
+        "last_browse_ts": 0.0,
+    }
+    p = _tieba_state_path(base_dir)
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                default.update(raw)
+        except Exception:
+            pass
+    default["favorite_forums"] = [
+        _normalize_forum_name(x) for x in (default.get("favorite_forums") or []) if _normalize_forum_name(x)
+    ][:30]
+    default["seen_tids"] = [str(x).strip() for x in (default.get("seen_tids") or []) if str(x).strip().isdigit()][-80:]
+    return default
+
+
+def _save_tieba_state(base_dir: Path, st: dict[str, Any]) -> None:
+    p = _tieba_state_path(base_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except Exception:
+        pass
+    os.replace(tmp, p)
+    try:
+        os.chmod(p, 0o600)
+    except Exception:
+        pass
 
 
 def _import_tieba_ctl(api: PluginAPI | None = None) -> Any:
@@ -122,10 +174,17 @@ class TiebaReaderPlugin(GravBoxPlugin):
     def _cfg(api: PluginAPI) -> dict[str, Any]:
         raw = api.get_plugin_config("tieba") or {}
         cookie = str(raw.get("cookie") or "").strip() or (os.environ.get("TIEBA_COOKIE") or "").strip()
+        raw_favs = raw.get("favorite_forums")
+        cfg_favs = (
+            [_normalize_forum_name(x) for x in raw_favs if _normalize_forum_name(x)][:30]
+            if isinstance(raw_favs, list)
+            else []
+        )
         return {
             "cookie": cookie,
             "allow_cookie_in_groups": bool(raw.get("allow_cookie_in_groups", False)),
             "owner_only": bool(raw.get("owner_only", False)),
+            "favorite_forums": cfg_favs,
             "request_delay_ms": max(200, min(10000, int(raw.get("request_delay_ms", 800)))),
             "max_pages_per_call": max(1, min(20, int(raw.get("max_pages_per_call", 5)))),
             "timeout_ms": max(3000, min(60000, int(raw.get("timeout_ms", 15000)))),
@@ -178,12 +237,60 @@ class TiebaReaderPlugin(GravBoxPlugin):
         if len(parts) < 2 or parts[1].strip().lower() in ("help", "-h", "--help"):
             return True, _TIEBA_USAGE, "百度贴吧浏览帮助"
 
+        sub = parts[1].strip()
+        sub_low = sub.lower()
+
+        if sub_low in ("fav", "favs", "favorites", "常逛"):
+            action = parts[2].strip().lower() if len(parts) >= 3 else "list"
+            with self._lock:
+                st = _load_tieba_state(api.base_dir)
+                merged = list(dict.fromkeys([*cfg["favorite_forums"], *st["favorite_forums"]]))
+                if action in ("list", "ls", "show"):
+                    fav_text = "、".join(f"`{x}吧`" for x in merged) if merged else "（未指定，空闲刷贴吧时由 Bot 自由选吧）"
+                    seen_cnt = len(st.get("seen_tids") or [])
+                    return (
+                        True,
+                        f"**常逛贴吧列表**：{fav_text}\n"
+                        f"- 已记录去重帖子：`{seen_cnt}` 贴（空闲自动刷贴吧时会优先跳过已看贴）\n"
+                        "- 管理用法：`/tieba fav add <吧名1> [吧名2...]` · `/tieba fav rm <吧名>` · `/tieba fav clear`",
+                        "常逛贴吧列表",
+                    )
+                if not ctx.is_owner_p2p:
+                    return True, "🔒 修改常逛贴吧列表仅限管理员私聊操作。", "权限提示"
+                if action in ("add", "set", "+"):
+                    raw_names = [tok for tok in parts[3:] for tok in re.split(r"[,，、\s]+", tok) if tok.strip()]
+                    added = [_normalize_forum_name(x) for x in raw_names if _normalize_forum_name(x)]
+                    if not added:
+                        return True, "用法：`/tieba fav add <吧名1> [吧名2...]`（如 `/tieba fav add 图拉丁 显卡`）", "参数提示"
+                    new_list = list(dict.fromkeys([*st["favorite_forums"], *added]))[:30]
+                    st["favorite_forums"] = new_list
+                    st["last_browse_ts"] = float(st.get("last_browse_ts") or time.time())
+                    _save_tieba_state(api.base_dir, st)
+                    all_now = list(dict.fromkeys([*cfg["favorite_forums"], *new_list]))
+                    return (
+                        True,
+                        "✅ 已更新常逛贴吧：" + "、".join(f"`{x}吧`" for x in all_now),
+                        "常逛贴吧已更新",
+                    )
+                if action in ("rm", "del", "remove", "-"):
+                    raw_names = [tok for tok in parts[3:] for tok in re.split(r"[,，、\s]+", tok) if tok.strip()]
+                    targets = {_normalize_forum_name(x) for x in raw_names if _normalize_forum_name(x)}
+                    if not targets:
+                        return True, "用法：`/tieba fav rm <吧名>`", "参数提示"
+                    st["favorite_forums"] = [x for x in st["favorite_forums"] if x not in targets]
+                    _save_tieba_state(api.base_dir, st)
+                    all_now = list(dict.fromkeys([*cfg["favorite_forums"], *st["favorite_forums"]]))
+                    rem_str = "、".join(f"`{x}吧`" for x in all_now) if all_now else "（已清空，由 Bot 自由选吧）"
+                    return True, f"✅ 已移除指定贴吧。当前列表：{rem_str}", "常逛贴吧已更新"
+                if action == "clear":
+                    st["favorite_forums"] = []
+                    _save_tieba_state(api.base_dir, st)
+                    return True, "✅ 已清空动态常逛贴吧列表（`config.json` 中静态配置不受影响）。", "常逛贴吧已清空"
+                return True, "用法：`/tieba fav [list|add <吧名...>|rm <吧名>|clear]`", "参数提示"
+
         ctl = _import_tieba_ctl(api)
         use_cookie = ctx.is_owner_p2p or cfg["allow_cookie_in_groups"]
         client = self._get_client(api, cfg, use_cookie=use_cookie)
-
-        sub = parts[1].strip()
-        sub_low = sub.lower()
 
         try:
             if sub_low in ("forum", "f", "吧"):
