@@ -1424,9 +1424,11 @@ def _load_cookie_from_config() -> str:
     env_c = (os.environ.get("TIEBA_COOKIE") or "").strip()
     if env_c:
         return env_c
+    base = Path(os.environ.get("GRAVBOX_BASE_DIR") or ".")
     for cand in (
         Path(os.environ.get("GRAVBOX_CONFIG") or ""),
-        Path(os.environ.get("GRAVBOX_BASE_DIR") or ".") / "config.json",
+        base / "config.json",
+        base / "feishu_bot.json",
     ):
         try:
             if cand.is_file():
