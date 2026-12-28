@@ -75,9 +75,9 @@ python3 -m gravbox.mobile_node --host 127.0.0.1 --port 8765
 
 ## Mode B：手机作为 Termux 本地 GravBox 服务端（Local Server）
 
-### 1. 安装 Termux 与 Termux:API
+### 1. 安装 Termux（仅需 1 个应用，无需 Termux:API）
 
-> **重要**：请务必从 **F-Droid** 或 **GitHub Releases** 安装 **Termux** 和 **Termux:API**，切勿使用 Google Play 上的过旧版本。
+> **重要**：Mode B 仅需从 **GitHub Releases** 或 **F-Droid** 安装 **Termux**，切勿使用 Google Play 上的过旧版本。**无需安装 `Termux:API`**——GravBox Android 原生 App（`mobile-app/`）已内置全部设备外设能力（电量 `BatteryManager`、剪贴板与中文输入 `ACTION_SET_TEXT`/`ClipboardManager`、通知监听 `NotificationListenerService`、截屏 `MediaProjection`、无障碍 UI 自动化 `AccessibilityService` 以及可选短信/相机/定位）。
 
 ### 2. 一键安装 GravBox 与本地 CLI Agent
 
@@ -91,8 +91,8 @@ bash scripts/install_termux.sh
 ```
 
 安装脚本会自动完成以下工作：
-- 非交互式安装 `python`、`git`、`curl`、`openssl`、`clang`（用于构建 `lark-oapi` 依赖的 `pycryptodome` ARM64 扩展）、`android-tools`（ADB）、`termux-api`。
-- 自动在 `~/.termux/termux.properties` 写入 `allow-external-apps = true`，支持原生 **GravBox Mobile APK**「服务端 / Server」页一键拉起本地节点。
+- 非交互式安装 `python`、`git`、`curl`、`openssl`、`clang`（用于构建 `lark-oapi` 依赖的 `pycryptodome` ARM64 扩展）、`android-tools`（ADB）。
+- 自动在 `~/.termux/termux.properties` 写入 `allow-external-apps=true` 并执行 `termux-reload-settings`，支持原生 **GravBox Mobile APK**「服务端 / Server」页一键拉起本地节点。
 - 引导安装 CLI Agent 引擎：
   - **推荐 `agy`（Google Antigravity CLI）**：Google 官方提供原生 Android ARM64 Bionic 可执行文件，直接执行 `curl -fsSL https://antigravity.google/cli/install.sh | bash` 即可零容器、零 proot 原生运行。
   - 也支持 `claude`、`codex`、`opencode`、`zcode`、`dsh`。
@@ -121,7 +121,7 @@ bash start_termux.sh --with-pwa
 
 Android 12 及以上系统默认启用 **虚幻进程杀手（Phantom Process Killer）**，当 Termux 及其拉起的 CLI Agent 子进程总数超过阈值（通常 32 个）时会被系统以 `signal 9` 强制杀掉。请按以下清单配置：
 
-1. **电池优化**：在系统设置中将 **Termux** 与 **Termux:API** 的电池策略均设为 **「无限制（Unrestricted）」**，并在多任务卡片中下拉锁定 Termux。
+1. **电池优化**：在系统设置中将 **Termux**（以及 GravBox Mobile App）的电池策略设为 **「无限制（Unrestricted）」**，并在多任务卡片中下拉锁定 Termux。
 2. **Wake Lock**：使用 `bash start_termux.sh` 会自动调用 `termux-wake-lock`（也可在 Termux 通知栏点击 **Acquire wakelock**）。
 3. **关闭子进程限制（二选一）**：
    - **方法一（Android 12L / 13 / 14 / 15 推荐）**：进入手机 **设置 → 开发者选项**，打开 **「停用子进程限制（Disable child process restrictions）」**。
@@ -156,6 +156,6 @@ Android 12 及以上系统默认启用 **虚幻进程杀手（Phantom Process Ki
 ## 常见问题排查
 
 - **找不到 `agy` / `claude` / `opencode` 命令**：确认 `echo "$PATH"` 包含 `$HOME/.local/bin` 与 `$PREFIX/bin`，或执行 `source ~/.bashrc`；GravBox 的 `state.resolve_cli_bin()` 也会自动按配置路径 → `~/.local/bin` → `$PREFIX/bin` → `PATH` 顺序定位二进制。
-- **中文输入乱码或无效 / `termux-battery-status` 无响应**：请安装 GitHub Releases / F-Droid 版 **Termux:API** 应用并授予必要权限；在小米 MIUI / HyperOS、OPPO ColorOS、vivo OriginOS 上，还需在系统应用设置中为 **Termux:API** 开启 **「自启动」** 与 **「无限制电池策略」**，否则后台广播可能被拦截。`android_driver.py` 会自动对非 ASCII 文本走 `termux-clipboard-set` + `KEYCODE_PASTE (279)` 通道。
+- **中文输入或电量/通知等设备外设能力**：推荐直接使用 **GravBox Mobile App**（原生实现电量 `BatteryManager`、中文输入 `ACTION_SET_TEXT`/`ClipboardManager`、通知监听、截屏、无障碍及可选短信/相机/定位，无需安装 `Termux:API`）。在无 App 的纯 Termux ADB 模式下，`android_driver.py` 会优先读取系统电量节点与 Android 12+ `adb shell cmd clipboard set` + `KEYCODE_PASTE (279)` 通道。
 - **MIUI / HyperOS 下 `pip install` 构建 `pycryptodome` 慢或超时**：`lark-oapi` 依赖的 `pycryptodome` 会在 ARM64 上通过 `clang` 编译原生 wheel；如直连 `pypi.org` 超时，可运行 `PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple bash scripts/install_termux.sh --skip-pkg --backend skip`。
 - **Linux 生产服务器升级后是否受影响**：完全不受影响。在 Linux root 且存在 `/usr/bin/systemd-run` 的宿主机上，`sandbox_mode: "auto"` 会自动选择 `"systemd"` 内核沙箱，100% 兼容原有部署。

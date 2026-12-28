@@ -5,7 +5,7 @@
 #   bash scripts/install_termux.sh [--backend agy|claude|codex|opencode|zcode|dsh|skip] [--pip-index-url URL] [--skip-pkg] [--force]
 #
 # Notes:
-#   - Install Termux & Termux:API from F-Droid or official GitHub releases (NOT Google Play).
+#   - Install Termux from F-Droid or official GitHub releases (NOT Google Play). No Termux:API needed.
 #   - Google officially ships Antigravity CLI (`agy`) as a native Bionic `android_arm64` binary.
 
 set -euo pipefail
@@ -77,7 +77,7 @@ elif command -v pkg >/dev/null 2>&1; then
   pkg update -y
   pkg upgrade -y "${DPKG_OPTS[@]}"
   # `clang` is included so `pycryptodome` (required by `lark-oapi`) compiles cleanly on android_arm64.
-  pkg install -y "${DPKG_OPTS[@]}" python git curl openssl clang android-tools termux-api
+  pkg install -y "${DPKG_OPTS[@]}" python git curl openssl clang android-tools
 else
   echo "  -> 'pkg' command not found; ensure python, git, curl, openssl, clang, adb are installed."
 fi
@@ -104,15 +104,15 @@ if [[ "${IS_TERMUX}" -eq 1 ]]; then
   mkdir -p "${HOME}/.termux"
   TERMUX_PROPS="${HOME}/.termux/termux.properties"
   touch "${TERMUX_PROPS}"
-  if grep -qE '^[# ]*allow-external-apps' "${TERMUX_PROPS}" 2>/dev/null; then
-    sed -i 's/^[# ]*allow-external-apps.*/allow-external-apps = true/' "${TERMUX_PROPS}"
+  if grep -qE '^[[:space:]#]*allow-external-apps[[:space:]]*=' "${TERMUX_PROPS}" 2>/dev/null; then
+    sed -i 's/^[[:space:]#]*allow-external-apps[[:space:]]*=.*/allow-external-apps=true/' "${TERMUX_PROPS}"
   else
-    printf '\nallow-external-apps = true\n' >> "${TERMUX_PROPS}"
+    printf '\nallow-external-apps=true\n' >> "${TERMUX_PROPS}"
   fi
   if command -v termux-reload-settings >/dev/null 2>&1; then
     termux-reload-settings || true
   fi
-  echo "  -> Enabled allow-external-apps = true in ${TERMUX_PROPS} (for GravBox APK one-tap launch)"
+  echo "  -> Enabled allow-external-apps=true in ${TERMUX_PROPS} (for GravBox APK one-tap launch)"
 fi
 
 echo ""
@@ -313,7 +313,7 @@ echo "1. Sign in to your CLI agent (e.g. 'agy login --no-browser' or set API key
 echo "2. Start GravBox server:"
 echo "     bash start_termux.sh              # Mode B (Feishu Bot Server)"
 echo "     bash start_termux.sh --with-pwa   # Mode B + Mobile PWA (http://127.0.0.1:8765)"
-echo "3. Disable Battery Optimization for BOTH 'Termux' and 'Termux:API' (Unrestricted)."
+echo "3. Disable Battery Optimization for 'Termux' (Unrestricted)."
 echo "4. Android 12+ Phantom Process Killer (prevents signal 9 kills on child CLI processes):"
 echo "   - Recommended: Enable Developer Options -> 'Disable child process restrictions', OR"
 echo "   - Run once via ADB:"

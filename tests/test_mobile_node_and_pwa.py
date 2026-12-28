@@ -965,6 +965,36 @@ class MobileNodeAndPWATests(unittest.TestCase):
         self.assertFalse(sub_res["running"])
         self.assertEqual(sub_res["email"], "tester@example.org")
 
+    def test_no_termux_api_required_in_pwa_and_sysfs_battery_preferred(self) -> None:
+        from unittest import mock
+
+        # 1. PWA HTML no longer renders Termux:API as a required/warning status badge
+        code, _, body = self._http_get("/")
+        self.assertEqual(code, 200)
+        html = body.decode("utf-8")
+        self.assertNotIn('label: "Termux:API"', html)
+        self.assertIn("原生 App 接管", html)
+
+        # 2. probe_environment keeps backwards-compatible termux_api_ready key
+        env = mobile_node.probe_environment()
+        self.assertIn("termux_api_ready", env)
+
+        # 3. Native sysfs battery fallback is preferred before optional termux-battery-status
+        fake_sysfs = Path(self.tmp.name) / "power_supply_battery"
+        fake_sysfs.mkdir()
+        (fake_sysfs / "capacity").write_text("73\n", encoding="utf-8")
+        (fake_sysfs / "status").write_text("Charging\n", encoding="utf-8")
+        bat, chg = mobile_node._read_sysfs_battery(fake_sysfs)
+        self.assertEqual(bat, 73)
+        self.assertTrue(chg)
+
+        with mock.patch.object(mobile_node, "_read_sysfs_battery", return_value=(73, True)), mock.patch(
+            "shutil.which", side_effect=AssertionError("should not invoke termux-battery-status when sysfs succeeded")
+        ):
+            telem = mobile_node.collect_device_telemetry()
+        self.assertEqual(telem["battery"], 73)
+        self.assertTrue(telem["charging"])
+
 
 if __name__ == "__main__":
     unittest.main()

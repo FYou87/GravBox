@@ -376,7 +376,7 @@ def is_termux_env() -> bool:
 
 
 def probe_environment() -> dict[str, Any]:
-    """Check Termux, Termux:API, ADB, websockets, and LocalAndroidDriver readiness."""
+    """Check Termux, ADB, websockets, LocalAndroidDriver, and optional legacy CLI readiness."""
     termux_flag = is_termux_env()
     termux_api_cmds = (
         "termux-battery-status",
@@ -483,29 +483,56 @@ def _run_cmd_no_leak(
         return rc or 0, raw.decode("utf-8", errors="replace")
 
 
-def collect_device_telemetry() -> dict[str, Any]:
-    """Best-effort, non-fatal telemetry collection for status_update payloads."""
+def _read_sysfs_battery(
+    base_path: Path = Path("/sys/class/power_supply/battery"),
+) -> tuple[int | None, bool | None]:
+    """Read battery percentage and charging flag natively from Linux/Android sysfs."""
     battery: int | None = None
     charging: bool | None = None
+    try:
+        cap_file = base_path / "capacity"
+        if cap_file.is_file():
+            raw_cap = cap_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw_cap:
+                battery = max(0, min(100, int(float(raw_cap))))
+    except Exception:
+        battery = None
+    try:
+        status_file = base_path / "status"
+        if status_file.is_file():
+            status_val = status_file.read_text(encoding="utf-8", errors="ignore").strip().upper()
+            if status_val in ("CHARGING", "FULL"):
+                charging = True
+            elif status_val in ("DISCHARGING", "NOT CHARGING"):
+                charging = False
+    except Exception:
+        charging = None
+    return battery, charging
+
+
+def collect_device_telemetry() -> dict[str, Any]:
+    """Best-effort, non-fatal telemetry collection for status_update payloads."""
+    battery, charging = _read_sysfs_battery()
     screen_size: list[int] = []
     foreground_app = ""
 
-    battery_cmd = shutil.which("termux-battery-status")
-    if battery_cmd:
-        try:
-            rc, out = _run_cmd_no_leak([battery_cmd], timeout=2.0)
-            if rc == 0 and out.strip():
-                info = json.loads(out)
-                if isinstance(info, dict):
-                    pct = info.get("percentage")
-                    if isinstance(pct, (int, float)):
-                        battery = max(0, min(100, int(pct)))
-                    status_val = str(info.get("status", "")).upper()
-                    plugged = str(info.get("plugged", "")).upper()
-                    if status_val:
-                        charging = status_val == "CHARGING" or (plugged not in ("", "UNPLUGGED"))
-        except Exception:
-            pass
+    if battery is None:
+        battery_cmd = shutil.which("termux-battery-status")
+        if battery_cmd:
+            try:
+                rc, out = _run_cmd_no_leak([battery_cmd], timeout=2.0)
+                if rc == 0 and out.strip():
+                    info = json.loads(out)
+                    if isinstance(info, dict):
+                        pct = info.get("percentage")
+                        if isinstance(pct, (int, float)):
+                            battery = max(0, min(100, int(pct)))
+                        status_val = str(info.get("status", "")).upper()
+                        plugged = str(info.get("plugged", "")).upper()
+                        if status_val:
+                            charging = status_val == "CHARGING" or (plugged not in ("", "UNPLUGGED"))
+            except Exception:
+                pass
 
     return {
         "battery": battery,

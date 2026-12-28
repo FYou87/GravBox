@@ -1273,7 +1273,7 @@
         const env = st.environment || {};
         const badges = [
           { label: "Termux 环境", ok: Boolean(env.is_termux), val: env.is_termux ? "就绪" : "非 Termux" },
-          { label: "Termux:API", ok: Boolean(env.termux_api_ready), val: env.termux_api_ready ? "可用" : "未安装" },
+          { label: "外设能力", ok: true, val: env.termux_api_ready ? "原生 App / CLI" : "原生 App 接管" },
           { label: "ADB 工具", ok: Boolean(env.adb_installed), val: env.adb_installed ? "已安装" : "未安装" },
           {
             label: "ADB 设备",

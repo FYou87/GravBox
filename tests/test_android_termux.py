@@ -631,6 +631,10 @@ class AndroidTermuxTests(unittest.TestCase):
         sh_text = raw_sh.decode("utf-8")
         self.assertIn("https://antigravity.google/cli/install.sh", sh_text)
         self.assertIn("termux-wake-lock", sh_text)
+        self.assertIn("termux-wake-unlock", sh_text)
+        self.assertIn("allow-external-apps=true", sh_text)
+        self.assertIn("termux-reload-settings", sh_text)
+        self.assertNotIn("termux-api", sh_text)
         self.assertIn("max_phantom_processes", sh_text)
         self.assertIn("start_termux.sh", sh_text)
         doc_text = doc.read_text(encoding="utf-8")
@@ -638,6 +642,8 @@ class AndroidTermuxTests(unittest.TestCase):
         self.assertIn("Mode B", doc_text)
         self.assertIn("/phone pair", doc_text)
         self.assertIn("adb pair", doc_text)
+        self.assertNotIn("`termux-api`", doc_text)
+        self.assertIn("allow-external-apps=true", doc_text)
 
 
 if __name__ == "__main__":

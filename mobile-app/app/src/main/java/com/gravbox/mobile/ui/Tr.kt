@@ -244,10 +244,36 @@ class Tr(val zh: Boolean) {
     val copiedToClipboardHint: String get() = t("Copied to clipboard.", "已复制到剪贴板。")
     val copyAction: String get() = t("Copy", "复制")
 
-    // Termux Helper
+    // Termux Helper & Mode B 3-Step First-Time Onboarding
     val termuxHelperTitle: String get() = t("Termux Helper", "Termux 助手")
-    val termuxHelperSubtitleInstalled: String get() = t("OAuth login & shell commands", "授权登录与终端命令")
+    val termuxOnboardingTitle: String get() = t("First-Time Termux Setup", "首次配置 Termux 向导")
+    val termuxOnboardingSubtitle: String
+        get() = t(
+            "3 quick steps · Termux only, no Termux:API",
+            "3 步快速就绪 · 仅需 Termux，无需 Termux:API",
+        )
+    val termuxHelperSubtitleInstalled: String get() = t("Engine online · shell tools", "引擎已在线 · 终端工具")
     val termuxHelperSubtitleMissing: String get() = t("One-line Termux setup command", "一键安装命令")
+    val termuxStep1Title: String get() = t("1. Install Termux (1 app only)", "1. 安装 Termux（仅需 1 个 App）")
+    val termuxStep1Desc: String
+        get() = t(
+            "Only Termux is needed — no Termux:API required. GravBox handles battery, clipboard, notifications, screenshots & accessibility natively.",
+            "仅需安装 Termux，无需安装 Termux:API。电量、剪贴板、通知、截屏与无障碍均由 GravBox 原生提供。",
+        )
+    val termuxDownloadAction: String get() = t("Download Termux (GitHub)", "下载 Termux（GitHub 官方）")
+    val termuxStep2Title: String get() = t("2. One-Time Init", "2. 首次初始化")
+    val termuxStep2Badge: String get() = t("Once", "仅首次")
+    val termuxStep2Desc: String
+        get() = t(
+            "Copy and paste once inside Termux. Installs GravBox and automatically enables allow-external-apps=true.",
+            "复制命令并在 Termux 中粘贴执行一次即可，自动安装并开启 allow-external-apps=true。",
+        )
+    val termuxStep3Title: String get() = t("3. One-Tap Launch", "3. 一键拉起引擎")
+    val termuxStep3Desc: String
+        get() = t(
+            "Once initialized, tap below to start. Manage all bots, plugins & logs inside GravBox without opening Termux again.",
+            "初始化完成后点下方一键拉起，后续机器人、插件与日志均在 GravBox 内管理，无需再切回 Termux。",
+        )
     val termuxHelperDescInstalled: String
         get() = t(
             "Open Termux for first-time OAuth login (e.g. agy login) or shell diagnostics.",

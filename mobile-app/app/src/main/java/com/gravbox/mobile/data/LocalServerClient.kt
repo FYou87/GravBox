@@ -103,6 +103,7 @@ data class LocalPluginInfo(
 
 data class LocalEnvStatus(
     val isTermux: Boolean = false,
+    // Kept optional for backwards compatibility with older servers; GravBox APK does not require Termux:API.
     val termuxApiReady: Boolean = false,
     val adbInstalled: Boolean = false,
     val adbConnected: Boolean = false,
@@ -213,7 +214,7 @@ object LocalServerClient {
     const val DEFAULT_BOT_ID = "default"
 
     const val TERMUX_PACKAGE = "com.termux"
-    const val TERMUX_API_PACKAGE = "com.termux.api"
+    const val TERMUX_GITHUB_RELEASES_URL = "https://github.com/termux/termux-app/releases/latest"
     const val TERMUX_RUN_COMMAND_ACTION = "com.termux.RUN_COMMAND"
     const val TERMUX_RUN_COMMAND_SERVICE = "com.termux.app.RunCommandService"
     const val TERMUX_RUN_COMMAND_PERMISSION = "com.termux.permission.RUN_COMMAND"
@@ -221,7 +222,7 @@ object LocalServerClient {
     const val TERMUX_LAUNCH_CMD = "cd ~/GravBox && ./start_termux.sh --with-pwa"
 
     const val SETUP_INSTALL_CMD =
-        "git clone https://github.com/FYou87/GravBox.git ~/GravBox && cd ~/GravBox && bash scripts/install_termux.sh"
+        "pkg update -y && pkg install -y git && git clone https://github.com/FYou87/GravBox.git ~/GravBox && cd ~/GravBox && bash scripts/install_termux.sh"
     const val SETUP_EXTERNAL_APPS_CMD =
         "mkdir -p ~/.termux && grep -q '^allow-external-apps' ~/.termux/termux.properties 2>/dev/null || echo 'allow-external-apps = true' >> ~/.termux/termux.properties && termux-reload-settings"
 

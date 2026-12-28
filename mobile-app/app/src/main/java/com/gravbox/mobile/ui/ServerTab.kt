@@ -173,7 +173,9 @@ internal class PhoneServerController(
     var serverLogs: List<String> = emptyList()
         private set
 
-    var termuxHelperExpanded: Boolean = !termuxInstalled
+    var termuxHelperExpanded: Boolean = true
+    private var termuxHelperUserToggled: Boolean = false
+    private var lastReachableForHelper: Boolean? = null
 
     private var pendingTermuxCmd: Pair<String, Boolean>? = null
 
@@ -290,6 +292,17 @@ internal class PhoneServerController(
 
         val state = LocalServerClient.fetchState(refreshEnv = forceEnv)
         nodeState = state
+
+        val wasReachable = lastReachableForHelper
+        lastReachableForHelper = state.reachable
+        if (state.reachable) {
+            if (wasReachable != true) {
+                termuxHelperExpanded = false
+                termuxHelperUserToggled = false
+            }
+        } else if (!termuxHelperUserToggled) {
+            termuxHelperExpanded = true
+        }
 
         if (state.reachable) {
             if (state.bots.isNotEmpty() && state.bots.none { it.botId == selectedBotId }) {
@@ -1354,6 +1367,11 @@ internal class PhoneServerController(
         }
         parent.addView(statusCard, GravBoxViewKit.cardParams(ctx, 8f))
 
+        // When offline, show the 3-step first-time Termux onboarding card prominently right below Engine Status
+        if (!nodeState.reachable) {
+            parent.addView(buildTermuxHelperCard(ctx), GravBoxViewKit.cardParams(ctx, 12f))
+        }
+
         // 2. Multi-Bot Instances List Card (ALWAYS visible so the 4-Step Add Bot Wizard is always discoverable!)
         val botsCard = GravBoxViewKit.buildGlassCard(context = ctx) {
             addView(
@@ -1786,8 +1804,10 @@ internal class PhoneServerController(
         }
         parent.addView(configCard, GravBoxViewKit.cardParams(ctx, 12f))
 
-        // 4. Termux Helper Card
-        parent.addView(buildTermuxHelperCard(ctx), GravBoxViewKit.cardParams(ctx, 12f))
+        // 4. Termux Helper Card (when online, auto-collapsed at bottom)
+        if (nodeState.reachable) {
+            parent.addView(buildTermuxHelperCard(ctx), GravBoxViewKit.cardParams(ctx, 12f))
+        }
     }
 
     // ═════════════════════════════════════════════════════════════════════
@@ -2803,7 +2823,12 @@ internal class PhoneServerController(
     private fun buildTermuxHelperCard(ctx: Activity): View {
         val tr = getTr()
         val p = GlassConfig.palette
-        return GravBoxViewKit.buildGlassCard(context = ctx) {
+        val online = nodeState.reachable
+        return GravBoxViewKit.buildGlassCard(
+            context = ctx,
+            tintColor = if (!online) p.accent else Color.TRANSPARENT,
+            tintMix = if (!online) 0.04f else 0f,
+        ) {
             val toggleBtn = GravBoxViewKit.buildClearButton(
                 context = ctx,
                 label = if (termuxHelperExpanded) tr.t("Hide", "收起") else tr.t("Expand", "展开"),
@@ -2811,32 +2836,98 @@ internal class PhoneServerController(
                 size = GlassButtonSize.XS,
                 onClick = {
                     termuxHelperExpanded = !termuxHelperExpanded
+                    termuxHelperUserToggled = true
                     onStateChanged()
                 },
             )
             addView(
                 GravBoxViewKit.buildCardHeader(
                     context = ctx,
-                    title = tr.termuxHelperTitle,
-                    subtitle = if (termuxInstalled) {
-                        tr.termuxHelperSubtitleInstalled
-                    } else {
-                        tr.termuxHelperSubtitleMissing
-                    },
+                    title = if (online) tr.termuxHelperTitle else tr.termuxOnboardingTitle,
+                    subtitle = if (online) tr.termuxHelperSubtitleInstalled else tr.termuxOnboardingSubtitle,
                     trailing = toggleBtn,
                 ),
             )
             if (termuxHelperExpanded) {
                 addView(GravBoxViewKit.buildHairline(ctx, 10f, 10f))
-                if (termuxInstalled) {
+
+                // Step 1 — Install Termux (only 1 app needed; no Termux:API required)
+                addView(
+                    GravBoxViewKit.buildListRow(
+                        context = ctx,
+                        title = tr.termuxStep1Title,
+                        subtitle = tr.termuxStep1Desc,
+                        trailing = GravBoxViewKit.buildStatusPill(
+                            ctx,
+                            if (termuxInstalled) tr.badgeInstalled else tr.badgeNotInstalled,
+                            if (termuxInstalled) p.success else p.warning,
+                        ),
+                    ),
+                )
+                if (!termuxInstalled) {
                     addView(
-                        TextView(ctx).apply {
-                            text = tr.termuxHelperDescInstalled
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                            setLineSpacing(ctx.glassDp(2f), 1f)
-                            setTextColor(p.textMuted)
-                        },
+                        GravBoxViewKit.buildTintedButton(
+                            context = ctx,
+                            label = tr.termuxDownloadAction,
+                            tintColor = p.accent,
+                            size = GlassButtonSize.SM,
+                            icon = GlassIconType.DOWNLOAD,
+                            onClick = {
+                                openUrlInBrowser(LocalServerClient.TERMUX_GITHUB_RELEASES_URL)
+                                GlassToaster.of(ctx).show(
+                                    tr.termuxLabel,
+                                    tr.updateBrowserOpened,
+                                    icon = GlassIconType.DOWNLOAD,
+                                )
+                            },
+                        ),
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = ctx.glassDpPx(8f) },
                     )
+                }
+
+                addView(GravBoxViewKit.buildHairline(ctx, 10f, 10f))
+
+                // Step 2 — One-time Init (fetches & runs scripts/install_termux.sh which sets allow-external-apps=true)
+                addView(
+                    GravBoxViewKit.buildListRow(
+                        context = ctx,
+                        title = tr.termuxStep2Title,
+                        subtitle = tr.termuxStep2Desc,
+                        trailing = GravBoxViewKit.buildStatusPill(
+                            ctx,
+                            if (online) tr.badgeConfigReady else tr.termuxStep2Badge,
+                            if (online) p.success else p.accent,
+                            withDot = online,
+                        ),
+                    ),
+                )
+                addView(
+                    GravBoxViewKit.buildCopyableCommandBox(
+                        context = ctx,
+                        command = LocalServerClient.SETUP_INSTALL_CMD,
+                        copyLabel = tr.copyAction,
+                        onCopy = {
+                            GravBoxViewKit.copyToClipboard(
+                                ctx,
+                                "GravBox Termux Init",
+                                LocalServerClient.SETUP_INSTALL_CMD,
+                            )
+                            GlassToaster.of(ctx).show(
+                                tr.copyAction,
+                                tr.copiedToClipboardHint,
+                                icon = GlassIconType.COPY,
+                            )
+                        },
+                    ),
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = ctx.glassDpPx(8f) },
+                )
+                if (termuxInstalled) {
                     addView(
                         GravBoxViewKit.buildClearButton(
                             context = ctx,
@@ -2850,63 +2941,38 @@ internal class PhoneServerController(
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                         ).apply { topMargin = ctx.glassDpPx(8f) },
                     )
-                    if (!nodeState.reachable) {
-                        addView(
-                            TextView(ctx).apply {
-                                text = tr.termuxExternalAppsHint
-                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                                setTextColor(p.textMuted)
-                                setPadding(0, ctx.glassDpPx(10f), 0, ctx.glassDpPx(6f))
-                            },
-                        )
-                        addView(
-                            GravBoxViewKit.buildCopyableCommandBox(
-                                context = ctx,
-                                command = LocalServerClient.SETUP_EXTERNAL_APPS_CMD,
-                                copyLabel = tr.copyAction,
-                                onCopy = {
-                                    GravBoxViewKit.copyToClipboard(
-                                        ctx,
-                                        "GravBox Termux External Apps",
-                                        LocalServerClient.SETUP_EXTERNAL_APPS_CMD,
-                                    )
-                                    GlassToaster.of(ctx).show(
-                                        tr.copyAction,
-                                        tr.copiedToClipboardHint,
-                                        icon = GlassIconType.COPY,
-                                    )
-                                },
-                            ),
-                        )
-                    }
-                } else {
-                    addView(
-                        TextView(ctx).apply {
-                            text = tr.termuxHelperDescNotInstalled
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                            setLineSpacing(ctx.glassDp(2f), 1f)
-                            setTextColor(p.textMuted)
-                            setPadding(0, 0, 0, ctx.glassDpPx(8f))
-                        },
-                    )
-                    addView(
-                        GravBoxViewKit.buildCopyableCommandBox(
-                            context = ctx,
-                            command = LocalServerClient.SETUP_INSTALL_CMD,
-                            copyLabel = tr.copyAction,
-                            onCopy = {
-                                GravBoxViewKit.copyToClipboard(
-                                    ctx,
-                                    "GravBox Termux Install",
-                                    LocalServerClient.SETUP_INSTALL_CMD,
-                                )
-                                GlassToaster.of(ctx).show(
-                                    tr.copyAction,
-                                    tr.copiedToClipboardHint,
-                                    icon = GlassIconType.COPY,
-                                )
-                            },
+                }
+
+                addView(GravBoxViewKit.buildHairline(ctx, 10f, 10f))
+
+                // Step 3 — One-tap Launch via RUN_COMMAND
+                addView(
+                    GravBoxViewKit.buildListRow(
+                        context = ctx,
+                        title = tr.termuxStep3Title,
+                        subtitle = tr.termuxStep3Desc,
+                        trailing = GravBoxViewKit.buildStatusPill(
+                            ctx,
+                            if (online) tr.badgeOnline else tr.badgeOffline,
+                            if (online) p.success else p.warning,
                         ),
+                    ),
+                )
+                if (!online) {
+                    addView(
+                        GravBoxViewKit.buildTintedButton(
+                            context = ctx,
+                            label = tr.launchTermuxEngine,
+                            tintColor = p.accent,
+                            size = GlassButtonSize.SM,
+                            icon = GlassIconType.PLAY,
+                            enabled = !isActionBusy,
+                            onClick = { onLaunchEngineClick() },
+                        ),
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = ctx.glassDpPx(8f) },
                     )
                 }
             }

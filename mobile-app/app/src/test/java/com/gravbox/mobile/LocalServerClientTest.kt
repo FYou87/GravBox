@@ -204,4 +204,42 @@ class LocalServerClientTest {
 
         assertEquals(listOf("小助手", "反重力"), LocalServerClient.parseBotAliases("小助手，反重力, 小助手"))
     }
+
+    @Test
+    fun termuxOnboardingConstantsAreValidAndDoNotRequireTermuxApi() {
+        assertEquals("com.termux", LocalServerClient.TERMUX_PACKAGE)
+        assertEquals(
+            "https://github.com/termux/termux-app/releases/latest",
+            LocalServerClient.TERMUX_GITHUB_RELEASES_URL,
+        )
+        assertTrue(LocalServerClient.TERMUX_GITHUB_RELEASES_URL.startsWith("https://"))
+        assertTrue(LocalServerClient.SETUP_INSTALL_CMD.contains("install_termux.sh"))
+        assertFalse(LocalServerClient.SETUP_INSTALL_CMD.contains("termux-api", ignoreCase = true))
+        assertTrue(LocalServerClient.TERMUX_LAUNCH_CMD.contains("start_termux.sh"))
+    }
+
+    @Test
+    fun parseStateJsonHandlesMissingTermuxApiReadyForNewerServers() {
+        val raw = """
+            {
+              "ok": true,
+              "mode": "server",
+              "environment": {
+                "is_termux": true,
+                "python_version": "3.12.8"
+              },
+              "server": {
+                "running": true,
+                "config_exists": true,
+                "has_app_secret": true
+              }
+            }
+        """.trimIndent()
+
+        val state = LocalServerClient.parseStateJson(raw)
+        assertTrue(state.reachable)
+        assertTrue(state.environment.isTermux)
+        assertFalse(state.environment.termuxApiReady)
+        assertEquals("3.12.8", state.environment.pythonVersion)
+    }
 }

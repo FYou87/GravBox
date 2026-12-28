@@ -28,7 +28,6 @@
     <!-- Android 11+ package visibility: allow resolving launchable apps, browsers, and Termux -->
     <queries>
         <package android:name="com.termux" />
-        <package android:name="com.termux.api" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />

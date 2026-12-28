@@ -1,4 +1,4 @@
-"""Local Android execution driver via ADB & Termux:API.
+"""Local Android execution driver via ADB (with optional headless CLI fallbacks).
 
 Used by both Mode B (GravBox running natively inside Android Termux) and Mode A
 (`gravbox/mobile_node.py` running as a Termux peripheral node).
@@ -163,7 +163,7 @@ def _is_simple_adb_ascii(text: str) -> bool:
 
 
 class LocalAndroidDriver:
-    """Local Android device controller backed by `adb` and `termux-*` CLI tools."""
+    """Local Android device controller backed by `adb` and optional headless CLI fallbacks."""
 
     def __init__(self, adb_serial: str | None = None, adb_bin: str | None = None) -> None:
         self._adb_serial = (adb_serial or "").strip() or None
@@ -219,7 +219,7 @@ class LocalAndroidDriver:
         return subprocess.run(cmd, capture_output=True, timeout=timeout)
 
     def probe_environment(self) -> dict[str, Any]:
-        """Inspect local ADB and Termux:API binary readiness."""
+        """Inspect local ADB and optional legacy Termux CLI binary readiness."""
         adb_path = self._find_adb()
         serial = self._resolve_adb_serial() if adb_path else None
         termux_avail = {name: bool(shutil.which(name)) for name in TERMUX_TOOLS}
@@ -526,7 +526,7 @@ class LocalAndroidDriver:
                 return {
                     "ok": False,
                     "code": 501,
-                    "error": "clipboard_paste_unavailable:install_termux_api_for_chinese_input",
+                    "error": "clipboard_paste_unavailable:use_gravbox_app_or_android12_adb_clipboard",
                 }
             p_paste = self._run_adb_text("shell", "input", "keyevent", "279", timeout=10.0)
             if p_paste.returncode != 0:

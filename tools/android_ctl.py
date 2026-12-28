@@ -6,7 +6,7 @@ Supports two execution modes seamlessly (`--mode auto|remote|local`):
   - `remote`: dispatches commands via the running `gravbox.android_gateway` loopback RPC
               (`127.0.0.1:8767`, authenticated with `<data_dir>/.rpc_secret`) to a paired
               Android APK or Termux peripheral node.
-  - `local`:  runs directly on an Android Termux host via `LocalAndroidDriver` (ADB + Termux:API).
+  - `local`:  runs directly on an Android Termux host via `LocalAndroidDriver` (ADB / optional local CLI).
 
 Usable both by `plugins/android.py` (`/phone ...`) AND directly by the Owner's CLI agent.
 """
@@ -192,7 +192,7 @@ def cmd_status(args: argparse.Namespace) -> str:
     lines = [
         "**Android 本机状态（Termux Local 模式）**",
         f"- ADB：`{'✅ 已连接 (' + data.get('adb_serial', '') + ')' if data.get('adb_connected') else ('⚠️ 未连接设备' if data.get('adb_available') else '❌ 未安装 adb')}`",
-        f"- Termux:API：`{'✅ 可用' if data.get('termux_api_ready') else '❌ 未检测到 termux-* 命令'}`",
+        f"- 设备外设：`{'✅ GravBox App 原生支持（本地 CLI 亦可用）' if data.get('termux_api_ready') else '✅ 由 GravBox App 原生提供'}`",
     ]
     if data.get("battery") is not None:
         lines.append(f"- 电量：{data['battery']}%{' ⚡充电中' if data.get('charging') else ''}")
