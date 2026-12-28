@@ -21,7 +21,130 @@ from .group_bus import extract_handoff_requests, group_bus, is_placeholder_direc
 from .plugins import plugin_manager
 
 _bus_stop_ev = threading.Event()
+_plugin_reload_stop_ev = threading.Event()
+_plugin_reload_ev = threading.Event()
 _android_gateway: Any = None
+
+reload_plugins_live = commands.reload_plugins_live
+
+
+def _handle_plugin_reload_signal(_signum: int, _frame: Any) -> None:
+    _plugin_reload_ev.set()
+
+
+def _read_reload_trigger(trigger_path: Path) -> tuple[str, tuple[int, int] | None]:
+    """Read `<BASE_DIR>/.plugins_reload` returning `(nonce, (mtime_ns, size))`."""
+    try:
+        st = trigger_path.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+        raw = trigger_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return "", None
+    if not raw:
+        return "", sig
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return str(obj.get("nonce") or "").strip(), sig
+    except Exception:
+        pass
+    return raw, sig
+
+
+def _atomic_write_json_private(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write JSON to `path` with `0o600` permissions on POSIX."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    if os.name == "posix":
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    else:
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(content)
+                fh.flush()
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    os.replace(tmp, path)
+    if os.name == "posix":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _plugin_reload_loop(
+    poll_interval: float = 0.5,
+    ready_ev: threading.Event | None = None,
+) -> None:
+    """Daemon watcher listening for SIGUSR1 or `<BASE_DIR>/.plugins_reload` changes."""
+    interval = max(0.05, float(poll_interval))
+    last_nonce, last_sig = _read_reload_trigger(state.BASE_DIR / ".plugins_reload")
+    if ready_ev is not None:
+        ready_ev.set()
+
+    while not _plugin_reload_stop_ev.is_set():
+        _plugin_reload_ev.wait(timeout=interval)
+        if _plugin_reload_stop_ev.is_set():
+            break
+
+        signaled = _plugin_reload_ev.is_set()
+        _plugin_reload_ev.clear()
+
+        base = state.BASE_DIR
+        trigger_path = base / ".plugins_reload"
+        ack_path = base / ".plugins_reload_ack.json"
+        cur_nonce, cur_sig = _read_reload_trigger(trigger_path)
+        file_changed = (cur_sig is not None) and ((cur_nonce != last_nonce) or (cur_sig != last_sig))
+
+        if not (signaled or file_changed):
+            continue
+
+        last_nonce = cur_nonce
+        last_sig = cur_sig
+        try:
+            res = reload_plugins_live()
+            ack_payload: dict[str, Any] = {
+                "nonce": cur_nonce,
+                "ok": bool(res.get("ok", False)),
+                "loaded": list(res.get("loaded") or []),
+                "errors": dict(res.get("errors") or {}),
+                "ts": float(res.get("ts") or time.time()),
+            }
+            if res.get("error"):
+                ack_payload["error"] = str(res["error"])
+            _atomic_write_json_private(ack_path, ack_payload)
+        except Exception as exc:
+            state.log.exception("Plugin hot-reload watcher failed: %s", exc)
+            try:
+                _atomic_write_json_private(
+                    ack_path,
+                    {
+                        "nonce": cur_nonce,
+                        "ok": False,
+                        "error": str(exc),
+                        "loaded": [item["name"] for item in plugin_manager.list_plugins()],
+                        "errors": plugin_manager.get_load_errors(),
+                        "ts": time.time(),
+                    },
+                )
+            except Exception:
+                pass
 
 
 def _should_chown_guest(is_unsandboxed: bool) -> bool:
@@ -1546,6 +1669,8 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
 def _handle_shutdown(signum, _frame) -> None:
     global _android_gateway
     state.log.info("Received signal %s, stopping active guest sandbox units...", signum)
+    _plugin_reload_stop_ev.set()
+    _plugin_reload_ev.set()
     _bus_stop_ev.set()
     _clear_reactions_quiet(message_coalescer.stop())
     if _android_gateway is not None:
@@ -1565,6 +1690,11 @@ def main() -> None:
     global _android_gateway
     signal.signal(signal.SIGTERM, _handle_shutdown)
     signal.signal(signal.SIGINT, _handle_shutdown)
+    if hasattr(signal, "SIGUSR1"):
+        try:
+            signal.signal(signal.SIGUSR1, _handle_plugin_reload_signal)
+        except (ValueError, OSError):
+            pass
     state.cfg = state.load_config()
     app_id = state.cfg["app_id"]
     app_secret = state.cfg["app_secret"]
@@ -1581,6 +1711,15 @@ def main() -> None:
     owner_backend = backends.get_owner_backend()
     guest_backend = backends.get_guest_backend()
     plugin_manager.load_all(api=commands.build_plugin_api(), force=True)
+
+    _plugin_reload_stop_ev.clear()
+    _plugin_reload_ev.clear()
+    reload_t = threading.Thread(
+        target=_plugin_reload_loop,
+        name="gravbox-plugin-reload",
+        daemon=True,
+    )
+    reload_t.start()
 
     agw_cfg = state.cfg.get("android_gateway")
     if isinstance(agw_cfg, dict) and agw_cfg.get("enabled"):

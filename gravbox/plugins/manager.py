@@ -37,6 +37,7 @@ CORE_RESERVED_COMMANDS: frozenset[str] = frozenset(
         "/resetuser",
         "/setmodel",
         "/plugins",
+        "/plugin",
         "/groups",
         "/members",
         "/invite",
@@ -106,11 +107,11 @@ class PluginManager:
 
     def reset(self) -> None:
         with self._lock:
-            for p in self._plugins:
+            for p in list(self._plugins):
                 try:
                     p.on_unload()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    state.log.warning("Plugin %s on_unload error: %s", getattr(p, "name", "?"), exc)
             self._loaded_base_dir = None
             self._plugins.clear()
             self._sources.clear()
@@ -268,6 +269,10 @@ class PluginManager:
                     if stem in seen_stems:
                         continue
                     seen_stems.add(stem)
+                    _, disabled_set = self._get_plugin_filter()
+                    if stem.lower() in disabled_set:
+                        state.log.info("Skipped disabled plugin file %s (source=%s)", fname, src_prefix)
+                        continue
                     mod_name = f"gravbox_user_plugin_{stem}"
                     try:
                         spec = importlib.util.spec_from_file_location(mod_name, str(py_file))

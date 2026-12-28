@@ -182,6 +182,7 @@ data class LocalPluginsResult(
     val botId: String = "default",
     val botRunning: Boolean = false,
     val needsRestart: Boolean = false,
+    val hotReloaded: Boolean = false,
     val agentDiscovery: Boolean = true,
     val plugins: List<LocalPluginInfo> = emptyList(),
     val error: String = "",
@@ -586,6 +587,7 @@ object LocalServerClient {
             botId = optCleanString(obj, "bot_id", DEFAULT_BOT_ID),
             botRunning = obj.optBoolean("bot_running", false),
             needsRestart = obj.optBoolean("needs_restart", false),
+            hotReloaded = obj.optBoolean("hot_reloaded", false),
             agentDiscovery = obj.optBoolean("agent_discovery", true),
             plugins = list,
         )

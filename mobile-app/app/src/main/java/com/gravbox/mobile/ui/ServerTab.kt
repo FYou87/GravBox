@@ -1039,6 +1039,32 @@ internal class PhoneServerController(
             if (pluginsState.botRunning && pluginsState.needsRestart) View.VISIBLE else View.GONE
     }
 
+    private suspend fun syncNodeStateAfterPluginMutation(res: LocalPluginsResult) {
+        val enabledCount = res.plugins.count { it.enabled }
+        val totalCount = res.plugins.size
+        val targetBotId = res.botId.ifBlank { selectedBotId }
+        val fresh = LocalServerClient.fetchState(refreshEnv = false)
+        val base = if (fresh.reachable) fresh else nodeState
+        nodeState = base.copy(
+            server = if (base.server.botId == targetBotId) {
+                base.server.copy(needsRestart = res.needsRestart)
+            } else {
+                base.server
+            },
+            bots = base.bots.map { bot ->
+                if (bot.botId == targetBotId) {
+                    bot.copy(
+                        needsRestart = res.needsRestart,
+                        pluginsEnabledCount = enabledCount,
+                        pluginsTotalCount = totalCount,
+                    )
+                } else {
+                    bot
+                }
+            },
+        )
+    }
+
     private fun togglePlugin(
         pluginId: String,
         fallbackName: String,
@@ -1058,10 +1084,11 @@ internal class PhoneServerController(
             enabled = enabled,
             installed = (prevPlugin?.installed == true) || enabled,
         )
-        // Optimistic in-place update: never destroy the page mid-spring-animation!
+        // Optimistic in-place update: never destroy the page mid-spring-animation,
+        // and keep prevState.needsRestart until the authoritative API response arrives!
         pluginsState = prevState.copy(
             plugins = prevState.plugins.map { if (it.id == pluginId) optimisticPlugin else it },
-            needsRestart = prevState.needsRestart || prevState.botRunning,
+            needsRestart = prevState.needsRestart,
         )
         onVisualSync(optimisticPlugin)
         updatePluginsHeaderInPlace()
@@ -1082,13 +1109,20 @@ internal class PhoneServerController(
                     }
                     onVisualSync(updated)
                     updatePluginsHeaderInPlace()
+                    val toastBody = if (res.hotReloaded) {
+                        tr.pluginHotReloadedHint
+                    } else if (updated.enabled) {
+                        tr.badgePluginEnabled
+                    } else {
+                        tr.badgePluginDisabled
+                    }
                     GlassToaster.of(activity).show(
                         tr.pluginFriendlyName(pluginId, updated.name.ifBlank { fallbackName }),
-                        if (updated.enabled) tr.badgePluginEnabled else tr.badgePluginDisabled,
+                        toastBody,
                         icon = GlassIconType.CHECK,
                     )
                     onAudit("plugin_toggle", "$selectedBotId:$pluginId=${updated.enabled}", AuditStatus.ALLOWED, 200, "")
-                    nodeState = LocalServerClient.fetchState(refreshEnv = false)
+                    syncNodeStateAfterPluginMutation(res)
                 } else {
                     pluginsState = prevState
                     val reverted = prevPlugin ?: optimisticPlugin.copy(enabled = !enabled)
@@ -1115,7 +1149,7 @@ internal class PhoneServerController(
         val prevState = pluginsState
         pluginsState = prevState.copy(
             agentDiscovery = enabled,
-            needsRestart = prevState.needsRestart || prevState.botRunning,
+            needsRestart = prevState.needsRestart,
         )
         updatePluginsHeaderInPlace()
         scope.launch {
@@ -1130,11 +1164,20 @@ internal class PhoneServerController(
                     switchView.setCheckedSilent(res.agentDiscovery, animate = true)
                 }
                 updatePluginsHeaderInPlace()
-                GlassToaster.of(activity).show(
-                    tr.pluginsAgentDiscoveryTitle,
-                    if (res.agentDiscovery) tr.badgePluginEnabled else tr.badgePluginDisabled,
-                    icon = GlassIconType.SPARKLE,
-                )
+                if (res.hotReloaded) {
+                    GlassToaster.of(activity).show(
+                        tr.pluginsAgentDiscoveryTitle,
+                        tr.pluginSettingsHotReloadedHint,
+                        icon = GlassIconType.CHECK,
+                    )
+                } else {
+                    GlassToaster.of(activity).show(
+                        tr.pluginsAgentDiscoveryTitle,
+                        if (res.agentDiscovery) tr.badgePluginEnabled else tr.badgePluginDisabled,
+                        icon = GlassIconType.SPARKLE,
+                    )
+                }
+                syncNodeStateAfterPluginMutation(res)
             } else {
                 pluginsState = prevState
                 switchView.setCheckedSilent(prevState.agentDiscovery, animate = true)
@@ -1200,10 +1243,16 @@ internal class PhoneServerController(
                             configObj = parsed,
                         )
                         if (res.ok) {
+                            val savedMsg = if (res.hotReloaded) {
+                                tr.pluginSettingsHotReloadedHint
+                            } else {
+                                tr.pluginConfigSavedHint
+                            }
                             pluginsState = res
-                            pluginsFeedbackMessage = tr.pluginConfigSavedHint
+                            pluginsFeedbackMessage = savedMsg
                             pluginsFeedbackIsError = false
-                            GlassToaster.of(ctx).show(plugin.name, tr.pluginConfigSavedHint, icon = GlassIconType.CHECK)
+                            GlassToaster.of(ctx).show(plugin.name, savedMsg, icon = GlassIconType.CHECK)
+                            syncNodeStateAfterPluginMutation(res)
                         } else {
                             pluginsFeedbackMessage = tr.actionErrorHint(res.error)
                             pluginsFeedbackIsError = true

@@ -2040,9 +2040,64 @@ class LocalServerManager:
             "bot_id": bid,
             "bot_running": bool(st["running"]),
             "needs_restart": bool(st["needs_restart"]),
+            "hot_reloaded": False,
             "agent_discovery": agent_discovery,
             "plugins": items,
         }
+
+    def _trigger_bot_plugin_reload(self, bid: str, timeout: float = 2.0) -> tuple[bool, str]:
+        """Signal a live `bot.py` process to hot-reload plugins and wait for its ack."""
+        bid = self._normalize_bot_id(bid)
+        with self._lock:
+            rt = self._get_runtime(bid)
+            proc = rt.proc
+        if proc is None or proc.poll() is not None:
+            return False, "bot_not_running"
+
+        bdir = self.bot_dir(bid)
+        bdir.mkdir(parents=True, exist_ok=True)
+        nonce = uuid.uuid4().hex
+        trigger_path = bdir / ".plugins_reload"
+        ack_path = bdir / ".plugins_reload_ack.json"
+
+        try:
+            _atomic_write_json(trigger_path, {"nonce": nonce, "ts": time.time()}, private=True)
+        except Exception as exc:
+            log.warning("Failed to write plugin reload trigger for %s: %s", bid, exc)
+            return False, "reload_timeout_or_error"
+
+        if hasattr(signal, "SIGUSR1"):
+            try:
+                pid = getattr(proc, "pid", None)
+                if isinstance(pid, int) and pid > 0:
+                    os.kill(pid, signal.SIGUSR1)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+        def _check_ack() -> tuple[bool, bool]:
+            if not ack_path.is_file():
+                return False, False
+            try:
+                ack = json.loads(ack_path.read_text(encoding="utf-8"))
+                if isinstance(ack, dict) and str(ack.get("nonce") or "") == nonce:
+                    return True, bool(ack.get("ok"))
+            except Exception:
+                pass
+            return False, False
+
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return False, "reload_timeout_or_error"
+            matched, ack_ok = _check_ack()
+            if matched:
+                return (True, "hot_reloaded") if ack_ok else (False, "reload_timeout_or_error")
+            time.sleep(0.05)
+
+        matched, ack_ok = _check_ack()
+        if matched and ack_ok:
+            return True, "hot_reloaded"
+        return False, "reload_timeout_or_error"
 
     def toggle_plugin(
         self,
@@ -2125,12 +2180,24 @@ class LocalServerManager:
         cfg["plugins"] = p_cfg
         _atomic_write_json(self.bot_config_path(bid), cfg, private=True)
 
+        hot_reloaded = False
         with self._lock:
             rt = self._get_runtime(bid)
-            if rt.proc is not None and rt.proc.poll() is None:
-                rt.needs_restart = True
+            is_alive = rt.proc is not None and rt.proc.poll() is None
+        if is_alive:
+            ok_reload, _ = self._trigger_bot_plugin_reload(bid)
+            if ok_reload:
+                hot_reloaded = True
+                self._append_log(f"[mobile_node:{bid}] hot-reloaded plugins (no restart)", bot_id=bid)
+            else:
+                with self._lock:
+                    rt = self._get_runtime(bid)
+                    if rt.proc is not None and rt.proc.poll() is None:
+                        rt.needs_restart = True
 
-        return self.list_plugins(bid)
+        res = self.list_plugins(bid)
+        res["hot_reloaded"] = bool(hot_reloaded)
+        return res
 
     def update_plugin_settings(
         self,
@@ -2167,12 +2234,24 @@ class LocalServerManager:
         cfg["plugins"] = p_cfg
         _atomic_write_json(self.bot_config_path(bid), cfg, private=True)
 
+        hot_reloaded = False
         with self._lock:
             rt = self._get_runtime(bid)
-            if rt.proc is not None and rt.proc.poll() is None:
-                rt.needs_restart = True
+            is_alive = rt.proc is not None and rt.proc.poll() is None
+        if is_alive:
+            ok_reload, _ = self._trigger_bot_plugin_reload(bid)
+            if ok_reload:
+                hot_reloaded = True
+                self._append_log(f"[mobile_node:{bid}] hot-reloaded plugins (no restart)", bot_id=bid)
+            else:
+                with self._lock:
+                    rt = self._get_runtime(bid)
+                    if rt.proc is not None and rt.proc.poll() is None:
+                        rt.needs_restart = True
 
-        return self.list_plugins(bid)
+        res = self.list_plugins(bid)
+        res["hot_reloaded"] = bool(hot_reloaded)
+        return res
 
 
 class MobileNode:

@@ -474,6 +474,16 @@ class Tr(val zh: Boolean) {
     val pluginConfigInvalidJson: String get() = t("Invalid JSON object.", "JSON 格式不正确，需要是合法的 {} 对象。")
     val pluginToggledHint: String get() = t("Plugin updated.", "插件状态已更新。")
     val pluginConfigSavedHint: String get() = t("Plugin config saved.", "插件参数已保存。")
+    val pluginHotReloadedHint: String
+        get() = t(
+            "Plugin hot-reloaded (no restart needed).",
+            "插件已热重载生效（无需重启）。",
+        )
+    val pluginSettingsHotReloadedHint: String
+        get() = t(
+            "Plugin settings hot-reloaded.",
+            "插件配置已热重载生效。",
+        )
 
     fun pluginFriendlyName(id: String, fallback: String): String = when (id.lowercase()) {
         "android" -> t("Android Control", "手机操控 (android)")

@@ -117,6 +117,63 @@ class LocalServerClientTest {
         assertTrue(res.plugins[0].configJson.contains("timeout_secs"))
         assertFalse(res.plugins[1].installed)
         assertEquals("{}", res.plugins[1].configJson)
+        assertFalse(res.hotReloaded)
+    }
+
+    @Test
+    fun parsePluginsJsonParsesHotReloadedTrueAndNeedsRestartFalse() {
+        val raw = """
+            {
+              "ok": true,
+              "bot_id": "default",
+              "bot_running": true,
+              "needs_restart": false,
+              "hot_reloaded": true,
+              "agent_discovery": true,
+              "plugins": [
+                {
+                  "id": "sysinfo",
+                  "name": "sysinfo",
+                  "version": "1.0.0",
+                  "scope": "owner",
+                  "commands": ["/sysinfo"],
+                  "installed": true,
+                  "enabled": true,
+                  "source": "builtin",
+                  "config": {}
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val res = LocalServerClient.parsePluginsJson(raw)
+        assertTrue(res.ok)
+        assertTrue(res.botRunning)
+        assertTrue(res.hotReloaded)
+        assertFalse(res.needsRestart)
+        assertTrue(res.agentDiscovery)
+        assertEquals(1, res.plugins.size)
+        assertTrue(res.plugins[0].enabled)
+    }
+
+    @Test
+    fun parsePluginsJsonDefaultsHotReloadedFalseForLegacyServerPayloads() {
+        val raw = """
+            {
+              "ok": true,
+              "bot_id": "default",
+              "bot_running": true,
+              "needs_restart": true,
+              "agent_discovery": true,
+              "plugins": []
+            }
+        """.trimIndent()
+
+        val res = LocalServerClient.parsePluginsJson(raw)
+        assertTrue(res.ok)
+        assertTrue(res.botRunning)
+        assertFalse(res.hotReloaded)
+        assertTrue(res.needsRestart)
     }
 
     @Test

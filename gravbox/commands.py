@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import subprocess
+import threading
 import time
 from typing import Any
 
 from . import backends, feishu_ctl, feishu_io, memory_bridge, models, state, subagents
 from .group_bus import group_bus
 from .plugins import PluginAPI, plugin_manager
+
+_plugin_reload_lock = threading.Lock()
 
 
 def _get_plugin_config(plugin_name: str) -> dict[str, Any]:
@@ -35,6 +39,46 @@ def build_plugin_api() -> PluginAPI:
         get_plugin_config=_get_plugin_config,
         group_bus=group_bus,
     )
+
+
+def reload_plugins_live(api: PluginAPI | None = None) -> dict[str, Any]:
+    """Thread-safely reload `plugins` config from disk and hot-reload plugins without restarting."""
+    with _plugin_reload_lock:
+        try:
+            fresh_cfg = state.load_config()
+        except Exception as exc:
+            state.log.warning("Live plugin reload failed to read config: %s", exc)
+            return {
+                "ok": False,
+                "error": str(exc),
+                "loaded": [item["name"] for item in plugin_manager.list_plugins()],
+                "errors": plugin_manager.get_load_errors(),
+                "ts": time.time(),
+            }
+
+        with state.cfg_lock:
+            if "plugins" in fresh_cfg:
+                raw_p = fresh_cfg.get("plugins")
+                state.cfg["plugins"] = copy.deepcopy(raw_p) if isinstance(raw_p, dict) else {}
+            else:
+                state.cfg.pop("plugins", None)
+
+        eff_api = api or build_plugin_api()
+        plugin_manager.load_all(api=eff_api, force=True)
+        loaded_names = [item["name"] for item in plugin_manager.list_plugins()]
+        errors = plugin_manager.get_load_errors()
+        ts = time.time()
+        state.log.info(
+            "Live plugin reload completed: loaded=%s errors=%d",
+            loaded_names,
+            len(errors),
+        )
+        return {
+            "ok": True,
+            "loaded": loaded_names,
+            "errors": errors,
+            "ts": ts,
+        }
 
 
 def hid_fallback(ctx: state.RequestContext) -> str:
@@ -111,7 +155,36 @@ def handle_admin_command(
         _, reply_txt, title_txt = feishu_ctl.format_botnames_command(body)
         return True, reply_txt, title_txt
 
-    if cmd == "/plugins":
+    if cmd in ("/plugins", "/plugin"):
+        sub = parts[1].strip().lower() if len(parts) >= 2 else ""
+        if sub in ("reload", "refresh", "重载", "刷新"):
+            res = reload_plugins_live()
+            if not res.get("ok"):
+                return (
+                    True,
+                    f"⚠️ 插件热重载失败：`{res.get('error', 'unknown')}`（当前已加载插件保持不变）。",
+                    "插件热重载失败",
+                )
+            loaded = plugin_manager.list_plugins()
+            errors = res.get("errors") or {}
+            lines = [f"🔄 **插件已热重载生效（无需重启，已加载 {len(loaded)} 个）**"]
+            if not loaded:
+                lines.append("- （暂无已加载插件）")
+            else:
+                for item in loaded:
+                    cmds_txt = ", ".join(f"`{c}`" for c in item["commands"]) or "（仅 Hook）"
+                    scope_badge = "🔒Owner" if item["scope"] == "owner" else "🌐All"
+                    agent_badge = " | 🤖Agent指南" if item.get("has_agent_instructions") else ""
+                    desc = f" — {item['description']}" if item["description"] else ""
+                    lines.append(
+                        f"- **{item['name']}** `v{item['version']}` | {scope_badge}{agent_badge} | 指令：{cmds_txt}{desc} (`{item['source']}`)"
+                    )
+            if errors:
+                lines.append("\n**加载失败**")
+                for name, err in errors.items():
+                    lines.append(f"- `{name}`：{err}")
+            return True, "\n".join(lines), "插件已热重载"
+
         loaded = plugin_manager.list_plugins()
         errors = plugin_manager.get_load_errors()
         lines = [f"**已加载插件（{len(loaded)} 个）**"]
@@ -130,7 +203,7 @@ def handle_admin_command(
             lines.append("\n**加载失败**")
             for name, err in errors.items():
                 lines.append(f"- `{name}`：{err}")
-        lines.append("\n配置提示：在 `config.json` 中设置 `plugins.disabled` 可按名称禁用指定插件。")
+        lines.append("\n配置提示：修改 `config.json` 中 `plugins` 后发送 `/plugins reload` 即可零重启热重载生效。")
         return True, "\n".join(lines), "插件列表"
 
     if cmd == "/users":
@@ -749,7 +822,7 @@ def handle_builtin_command(
             "- **`/model [编号|模型|default]`**：查看或自由切换当前模型（`/setmodel` 可给他人设置）\n"
             "- **`/task <长任务>`**（`/bg`）· **`/tasks [all]`** · **`/cancel <ID>`**：派发/管理后台异步子 Agent\n"
             f"{plugin_help}"
-            "- **`/plugins`**：查看已加载插件及作用域\n"
+            "- **`/plugins [reload]`**：查看已加载插件及作用域，或零重启热重载插件\n"
             "- **`/users` · `/alias` · `/block` · `/unblock` · `/blockgroup` · `/resetuser`**：多用户与群聊管理\n"
             "- **`/new`**：清空当前上下文，开启全新对话\n"
             "- **`/status`**：查看机器人、后端引擎、多用户隔离与宿主机运行状态"

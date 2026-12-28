@@ -1082,6 +1082,33 @@
 
       <div class="card">
         <div class="card-header">
+          <div>
+            <h2 class="card-title">插件管理（支持零重启热重载）</h2>
+            <p class="card-sub">开关插件与 Agent 自动发现将直接热重载生效</p>
+          </div>
+          <button id="refreshPluginsBtn" class="btn btn-sm" type="button">刷新</button>
+        </div>
+        <div id="pluginsRestartBanner" class="paused-banner" style="margin-bottom:12px;">
+          <span>部分配置变更需要重启本机服务端才能生效</span>
+          <button id="pluginsRestartBtn" class="btn btn-sm btn-primary" type="button" style="margin-left:10px;">立即重启</button>
+        </div>
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-row-label">Agent 自动发现插件 (agent_discovery)</div>
+            <div class="toggle-row-sub">允许 AI 按当前权限自动发现并调用已启用的插件指令</div>
+          </div>
+          <label class="switch">
+            <input id="cfgPluginAgentDiscovery" type="checkbox">
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div id="pluginList" class="perm-list">
+          <div class="empty-state">加载插件列表中...</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
           <h2 class="card-title">实时运行日志</h2>
           <button id="refreshLogsBtn" class="btn btn-sm" type="button">刷新</button>
         </div>
@@ -1135,6 +1162,7 @@
       let activeTab = "tab-dashboard";
       let toastTimer = null;
       let serverConfigLoaded = false;
+      let pluginsLoaded = false;
 
       const $ = (id) => document.getElementById(id);
 
@@ -1458,6 +1486,95 @@
         } catch (_) {}
       }
 
+      function renderPlugins(data) {
+        const res = data || {};
+        $("cfgPluginAgentDiscovery").checked = Boolean(res.agent_discovery !== false);
+        const banner = $("pluginsRestartBanner");
+        if (res.bot_running && res.needs_restart) {
+          banner.classList.add("visible");
+        } else {
+          banner.classList.remove("visible");
+        }
+
+        const list = $("pluginList");
+        list.textContent = "";
+        const items = res.plugins || [];
+        if (items.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.textContent = "暂无可用插件";
+          list.appendChild(empty);
+          return;
+        }
+        items.forEach((p) => {
+          const row = document.createElement("div");
+          row.className = "perm-item";
+
+          const info = document.createElement("div");
+          info.className = "perm-info";
+
+          const nameRow = document.createElement("div");
+          nameRow.className = "perm-name-row";
+          nameRow.textContent = (p.name || p.id) + (p.version ? (" v" + p.version) : "");
+
+          const scopeTag = document.createElement("span");
+          scopeTag.className = "risk-tag" + (p.scope === "owner" ? " high" : "");
+          scopeTag.textContent = p.scope === "owner" ? "Owner" : "All";
+          nameRow.appendChild(scopeTag);
+
+          const desc = document.createElement("div");
+          desc.className = "perm-desc";
+          const cmds = (p.commands || []).join(" ");
+          desc.textContent = (p.description || "GravBox 插件") + (cmds ? (" · " + cmds) : "");
+
+          info.appendChild(nameRow);
+          info.appendChild(desc);
+
+          const swLabel = document.createElement("label");
+          swLabel.className = "switch";
+          const swInput = document.createElement("input");
+          swInput.type = "checkbox";
+          swInput.checked = Boolean(p.enabled);
+          swInput.addEventListener("change", async () => {
+            const nextEnabled = Boolean(swInput.checked);
+            try {
+              const toggleRes = await apiFetch("/api/plugins/toggle", {
+                method: "POST",
+                body: JSON.stringify({ plugin_id: p.id, enabled: nextEnabled }),
+              });
+              renderPlugins(toggleRes);
+              if (toggleRes.hot_reloaded) {
+                showToast("插件已热重载生效（无需重启）", "ok");
+              } else if (toggleRes.needs_restart) {
+                showToast("插件状态已保存，请重启服务端生效", "ok");
+              } else {
+                showToast(nextEnabled ? "插件已启用" : "插件已停用", "ok");
+              }
+              loadState(false);
+            } catch (err) {
+              swInput.checked = !nextEnabled;
+              showToast("切换插件失败：" + err.message, "err");
+            }
+          });
+          const slider = document.createElement("span");
+          slider.className = "slider";
+          swLabel.appendChild(swInput);
+          swLabel.appendChild(slider);
+
+          row.appendChild(info);
+          row.appendChild(swLabel);
+          list.appendChild(row);
+        });
+      }
+
+      async function loadPlugins() {
+        try {
+          const data = await apiFetch("/api/plugins");
+          renderPlugins(data);
+          pluginsLoaded = true;
+        } catch (_) {}
+      }
+
       // Navigation tabs
       document.querySelectorAll(".nav-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -1468,6 +1585,7 @@
           if (target === "tab-audit") loadAudit();
           if (target === "tab-server") {
             if (!serverConfigLoaded) loadServerConfig();
+            if (!pluginsLoaded) loadPlugins();
             loadServerLogs();
           }
         });
@@ -1660,6 +1778,46 @@
 
       $("refreshLogsBtn").addEventListener("click", () => {
         loadServerLogs();
+      });
+
+      $("refreshPluginsBtn").addEventListener("click", async () => {
+        await loadPlugins();
+        showToast("插件列表已刷新", "ok");
+      });
+
+      $("cfgPluginAgentDiscovery").addEventListener("change", async () => {
+        const input = $("cfgPluginAgentDiscovery");
+        const nextVal = Boolean(input.checked);
+        try {
+          const res = await apiFetch("/api/plugins/settings", {
+            method: "POST",
+            body: JSON.stringify({ agent_discovery: nextVal }),
+          });
+          renderPlugins(res);
+          if (res.hot_reloaded) {
+            showToast("插件已热重载生效（无需重启）", "ok");
+          } else if (res.needs_restart) {
+            showToast("插件设置已保存，请重启服务端生效", "ok");
+          } else {
+            showToast("插件设置已保存", "ok");
+          }
+          loadState(false);
+        } catch (err) {
+          input.checked = !nextVal;
+          showToast("保存插件设置失败：" + err.message, "err");
+        }
+      });
+
+      $("pluginsRestartBtn").addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/server/restart", { method: "POST", body: "{}" });
+          await loadState(false);
+          await loadPlugins();
+          await loadServerLogs();
+          showToast("本机服务端已重启", "ok");
+        } catch (err) {
+          showToast("重启失败：" + err.message, "err");
+        }
       });
 
       // Register offline Service Worker
