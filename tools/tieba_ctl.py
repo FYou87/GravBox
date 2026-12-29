@@ -1455,6 +1455,499 @@ def _load_cookie_from_config() -> str:
     return ""
 
 
+# ---------------------------------------------------------------------------
+# Authenticated Personal Read-Only Parsers & Runners (Owner-Only in Plugin)
+# ---------------------------------------------------------------------------
+_AUTH_REQUIRED_MSG = (
+    "需要已登录的百度贴吧 Cookie 才能查看个人收藏、关注与消息。"
+    "请通过 plugins.config.tieba.cookie 或环境变量 TIEBA_COOKIE 配置有效登录态。"
+)
+
+
+def get_userinfo(client: TiebaClient, *, require_login: bool = False) -> dict[str, Any]:
+    """Fetch current Baidu Tieba login identity via `/f/user/json_userinfo`."""
+    payload = client.get_json(f"{TIEBA_BASE}/f/user/json_userinfo", referer=TIEBA_HOME)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    is_login = bool(isinstance(data, dict) and data.get("is_login"))
+    if require_login and not is_login:
+        raise TiebaError(_AUTH_REQUIRED_MSG, "AUTH_REQUIRED")
+    if not isinstance(data, dict):
+        data = {}
+    return {
+        "isLogin": is_login,
+        "userName": str(data.get("user_name_weak") or "").strip(),
+        "displayName": str(data.get("show_nickname") or data.get("user_name_show") or data.get("user_name_weak") or "").strip(),
+        "itiebaId": str(data.get("user_itieba_id") or "").strip(),
+        "portrait": str(data.get("user_portrait") or "").strip(),
+    }
+
+
+def parse_mylike_page(html: str) -> dict[str, Any]:
+    """Parse `/f/like/mylike?pn=<page>` table of followed Tieba forums."""
+    root = _parse_dom(unwrap_pagelets(html))
+    forums: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for tr in root.find_all(tag="tr"):
+        tds = tr.find_all(tag="td")
+        if len(tds) < 3:
+            continue
+        link = tds[0].find_first(tag="a")
+        if link is None:
+            continue
+        href = link.attr("href")
+        if "/f?" not in href and "kw=" not in href:
+            continue
+        name = re.sub(r"\s+", " ", (link.attr("title") or link.get_text())).strip()
+        if not name:
+            continue
+        norm_name = name[:-1] if (len(name) > 1 and name.endswith("吧")) else name
+        if norm_name in seen:
+            continue
+        seen.add(norm_name)
+
+        exp_el = tds[1].find_first(cls="cur_exp") or tds[1]
+        exp_val = _to_int(exp_el.get_text())
+        lv_el = tds[2].find_first(cls="like_badge_lv")
+        title_el = tds[2].find_first(cls="like_badge_title")
+        level = _to_int(lv_el.get_text()) if lv_el else 0
+        badge_title = re.sub(r"\s+", " ", title_el.get_text()).strip() if title_el else ""
+        forums.append(
+            {
+                "forum": norm_name,
+                "forumDisplayName": f"{norm_name}吧",
+                "level": level,
+                "exp": exp_val,
+                "badgeTitle": badge_title,
+                "url": f"{TIEBA_BASE}/f?kw={quote(norm_name)}&ie=utf-8",
+            }
+        )
+
+    max_pn = 1
+    for a in root.find_all(tag="a"):
+        href = a.attr("href")
+        if "/f/like/mylike" not in href:
+            continue
+        pm = re.search(r"[?&]pn=(\d+)", href)
+        if pm:
+            max_pn = max(max_pn, _to_int(pm.group(1)))
+
+    return {"forums": forums, "totalPages": max(1, max_pn)}
+
+
+def parse_storethread_page(html: str) -> dict[str, Any]:
+    """Parse `/i/i/storethread?pn=<page>` list of bookmarked Tieba threads."""
+    root = _parse_dom(unwrap_pagelets(html))
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for li in root.find_all(tag="li", cls="feed_item"):
+        t_link = li.find_first(tag="a", cls="itb_thread")
+        if t_link is None:
+            t_link = next((a for a in li.find_all(tag="a") if "/p/" in a.attr("href")), None)
+        if t_link is None:
+            continue
+        href = t_link.attr("href")
+        tm = re.search(r"/p/(\d+)", href)
+        tid = tm.group(1) if tm else ""
+        if not tid or tid in seen:
+            continue
+        seen.add(tid)
+
+        title = re.sub(r"\s+", " ", (t_link.attr("title") or t_link.get_text())).strip()
+        user_el = li.find_first(tag="a", cls="itb_user")
+        author = re.sub(r"\s+", " ", user_el.get_text()).strip() if user_el else ""
+        col3 = li.find_first(cls="favth_col3")
+        col3_txt = re.sub(r"\s+", " ", col3.get_text()).strip() if col3 else ""
+        has_new = li.find_first(cls="j_favth_item_new") is not None
+        kw_el = li.find_first(tag="a", cls="itb_kw")
+        forum_name = re.sub(r"\s+", " ", kw_el.get_text()).strip() if kw_el else ""
+        items.append(
+            {
+                "tid": tid,
+                "title": title or f"帖子 {tid}",
+                "author": author,
+                "forum": forum_name,
+                "status": col3_txt,
+                "hasNewReply": has_new,
+                "url": f"{TIEBA_BASE}/p/{tid}",
+            }
+        )
+
+    max_pn = 1
+    for a in root.find_all(tag="a"):
+        href = a.attr("href")
+        if "/i/i/storethread" not in href:
+            continue
+        pm = re.search(r"[?&]pn=(\d+)", href)
+        if pm:
+            max_pn = max(max_pn, _to_int(pm.group(1)))
+
+    return {"threads": items, "totalPages": max(1, max_pn)}
+
+
+def parse_replyme_page(html: str) -> dict[str, Any]:
+    """Parse `/i/i/replyme?pn=<page>` list of replies to current user."""
+    root = _parse_dom(unwrap_pagelets(html))
+    replies: list[dict[str, Any]] = []
+    for li in root.find_all(tag="li", cls="feed_item"):
+        u_wrap = li.find_first(cls="replyme_user")
+        c_wrap = li.find_first(cls="replyme_content")
+        if u_wrap is None and c_wrap is None:
+            continue
+        author_raw = re.sub(r"\s+", " ", u_wrap.get_text()).strip() if u_wrap else ""
+        author = re.sub(r"[:：]\s*$", "", author_raw).strip() or "匿名用户"
+        content = re.sub(r"\s+", " ", c_wrap.get_text()).strip() if c_wrap else ""
+
+        t_link = li.find_first(tag="a", cls="itb_thread")
+        u_link = u_wrap.find_first(tag="a") if u_wrap else None
+        c_link = c_wrap.find_first(tag="a") if c_wrap else None
+        href = (t_link.attr("href") if t_link else "") or (c_link.attr("href") if c_link else "") or (u_link.attr("href") if u_link else "")
+        tm = re.search(r"/p/(\d+)", href)
+        tid = tm.group(1) if tm else ""
+        pm_id = re.search(r"[?&]pid=(\d+)", href)
+        pid = pm_id.group(1) if pm_id else ""
+
+        thread_title = re.sub(r"\s+", " ", (t_link.attr("title") or t_link.get_text())).strip() if t_link else ""
+        kw_el = li.find_first(tag="a", cls="itb_kw")
+        forum_name = re.sub(r"\s+", " ", kw_el.get_text()).strip() if kw_el else ""
+        time_el = li.find_first(cls="replyme_time")
+        rtime = re.sub(r"\s+", " ", time_el.get_text()).strip() if time_el else ""
+        if not rtime:
+            li_txt = re.sub(r"\s+", " ", li.get_text())
+            dm = re.search(r"(?:\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?|\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}|\d{1,2}:\d{2})", li_txt)
+            if dm:
+                rtime = dm.group(0)
+        replies.append(
+            {
+                "author": author,
+                "content": content,
+                "tid": tid,
+                "postId": pid,
+                "threadTitle": thread_title,
+                "forum": forum_name,
+                "time": rtime,
+                "url": f"{TIEBA_BASE}/p/{tid}" if tid else "",
+            }
+        )
+
+    max_pn = 1
+    for a in root.find_all(tag="a"):
+        href = a.attr("href")
+        if "/i/i/replyme" not in href:
+            continue
+        pm = re.search(r"[?&]pn=(\d+)", href)
+        if pm:
+            max_pn = max(max_pn, _to_int(pm.group(1)))
+
+    return {"replies": replies, "totalPages": max(1, max_pn)}
+
+
+def parse_myposts_json(payload: Any) -> dict[str, Any]:
+    """Parse `/home/get/getthread` JSON response for user's authored posts/threads."""
+    if not isinstance(payload, dict):
+        raise TiebaError("贴吧个人发帖接口返回格式异常。", "PARSE_ERROR")
+    if payload.get("no") not in (None, 0, "0"):
+        raise TiebaError(f"读取个人发帖失败（no={payload.get('no')}，{payload.get('error') or ''}）。", "API_ERROR")
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    raw_list = data.get("thread_list") if isinstance(data.get("thread_list"), list) else []
+    posts: list[dict[str, Any]] = []
+    for it in raw_list:
+        if not isinstance(it, dict):
+            continue
+        tid = str(it.get("thread_id") or "").strip()
+        pid = str(it.get("post_id") or "").strip()
+        title = _clean_plain_text(decode_entities_safe(str(it.get("title") or "")))
+        raw_c = str(it.get("content") or it.get("abstract") or "")
+        content_txt, _ = convert_html_to_text(raw_c) if "<" in raw_c else (_clean_plain_text(decode_entities_safe(raw_c)), [])
+        ctime = it.get("create_time")
+        ctime_str = format_unix_time(ctime) if str(ctime or "").isdigit() else str(ctime or "").strip()
+        posts.append(
+            {
+                "tid": tid,
+                "postId": pid,
+                "forum": str(it.get("forum_name") or "").strip(),
+                "title": title,
+                "content": content_txt,
+                "isThread": bool(it.get("is_thread") in (1, True, "1")),
+                "time": ctime_str,
+                "url": f"{TIEBA_BASE}/p/{tid}" if tid else "",
+            }
+        )
+    return {"posts": posts, "hasMore": bool(data.get("has_more"))}
+
+
+def run_me(client: TiebaClient, *, as_json: bool = False) -> str:
+    """Inspect current Baidu Tieba login identity and followed-forum count."""
+    u = get_userinfo(client, require_login=True)
+    mylike_count = 0
+    try:
+        ml_html = client.get_html(f"{TIEBA_BASE}/f/like/mylike?pn=1", referer=TIEBA_HOME)
+        ml = parse_mylike_page(ml_html)
+        mylike_count = len(ml["forums"])
+        mylike_pages = ml["totalPages"]
+    except Exception:
+        mylike_pages = 1
+    data = {
+        **u,
+        "mylikePage1Count": mylike_count,
+        "mylikeTotalPages": mylike_pages,
+    }
+    if as_json:
+        return json.dumps(data, ensure_ascii=False, indent=2)
+    page_hint = f"（共 {mylike_pages} 页）" if mylike_pages > 1 else ""
+    return "\n".join(
+        [
+            "【贴吧当前登录态】✅ 已登录",
+            f"- 昵称：{u['displayName'] or u['userName'] or '（未知）'}",
+            f"- 账号名：{u['userName'] or '（未返回）'}",
+            f"- 关注贴吧：第 1 页 {mylike_count} 个{page_hint}（用 `/tieba mylike` 查看完整列表）",
+            "- 可用个人只读命令：`/tieba store`（收藏贴）· `/tieba mylike`（关注的吧）· `/tieba myposts`（我的发帖）· `/tieba replyme`（回复我的）",
+        ]
+    )
+
+
+def run_mylike(
+    client: TiebaClient,
+    *,
+    page: int = 1,
+    pages: int = 1,
+    as_json: bool = False,
+    max_pages_per_call: int = 5,
+    max_output_chars: int = 40000,
+) -> tuple[str, list[str]]:
+    """Fetch user's followed forums; returns `(formatted_output, list_of_forum_names)`."""
+    get_userinfo(client, require_login=True)
+    start_page = max(1, int(page))
+    allowed = min(max(1, int(pages)), max_pages_per_call)
+    warnings: list[str] = []
+    if int(pages) > max_pages_per_call:
+        warnings.append(f"单次最多读取 {max_pages_per_call} 页，已限制为 {max_pages_per_call} 页。")
+
+    all_forums: list[dict[str, Any]] = []
+    fetched: list[int] = []
+    total_pages = 1
+    for idx in range(allowed):
+        pno = start_page + idx
+        if idx > 0 and pno > total_pages:
+            break
+        html = client.get_html(f"{TIEBA_BASE}/f/like/mylike?pn={pno}", referer=TIEBA_HOME)
+        parsed = parse_mylike_page(html)
+        if idx == 0:
+            total_pages = parsed["totalPages"]
+        fetched.append(pno)
+        all_forums.extend(parsed["forums"])
+        if not parsed["forums"] or pno >= total_pages:
+            break
+
+    names = [f["forum"] for f in all_forums]
+    data: dict[str, Any] = {
+        "requestedPage": start_page,
+        "fetchedPages": fetched,
+        "totalPages": total_pages,
+        "forums": all_forums,
+        "warnings": warnings,
+    }
+    hint = "可分页读取（如 page=2）。"
+    if as_json:
+        return _dump_valid_json_within_limit(data, "forums", max_output_chars, hint), names
+
+    lines = [
+        f"【我关注的贴吧】第 {'、'.join(str(x) for x in fetched)} 页 / 共 {total_pages} 页 | 本次返回 {len(all_forums)} 个",
+    ]
+    if warnings:
+        lines.append("⚠️ " + "；".join(warnings))
+    if not all_forums:
+        lines.append("（当前页暂无关注的贴吧）")
+    else:
+        for i, f in enumerate(all_forums, 1):
+            badge = f" · {f['badgeTitle']}" if f.get("badgeTitle") else ""
+            lines.append(f"{i}. {f['forumDisplayName']} | Lv.{f['level']}{badge} | 经验 {f['exp']}")
+    return _truncate_text("\n".join(lines), max_output_chars, hint), names
+
+
+def run_store(
+    client: TiebaClient,
+    *,
+    page: int = 1,
+    pages: int = 1,
+    as_json: bool = False,
+    max_pages_per_call: int = 5,
+    max_output_chars: int = 40000,
+) -> str:
+    """Fetch user's bookmarked/stored Tieba threads (`/i/i/storethread`)."""
+    get_userinfo(client, require_login=True)
+    start_page = max(1, int(page))
+    allowed = min(max(1, int(pages)), max_pages_per_call)
+    warnings: list[str] = []
+    if int(pages) > max_pages_per_call:
+        warnings.append(f"单次最多读取 {max_pages_per_call} 页，已限制为 {max_pages_per_call} 页。")
+
+    all_items: list[dict[str, Any]] = []
+    fetched: list[int] = []
+    total_pages = 1
+    for idx in range(allowed):
+        pno = start_page + idx
+        if idx > 0 and pno > total_pages:
+            break
+        html = client.get_html(f"{TIEBA_BASE}/i/i/storethread?pn={pno}", referer=TIEBA_HOME)
+        parsed = parse_storethread_page(html)
+        if idx == 0:
+            total_pages = parsed["totalPages"]
+        fetched.append(pno)
+        all_items.extend(parsed["threads"])
+        if not parsed["threads"] or pno >= total_pages:
+            break
+
+    data: dict[str, Any] = {
+        "requestedPage": start_page,
+        "fetchedPages": fetched,
+        "totalPages": total_pages,
+        "threads": all_items,
+        "warnings": warnings,
+    }
+    hint = "可分页读取（如 page=2）。"
+    if as_json:
+        return _dump_valid_json_within_limit(data, "threads", max_output_chars, hint)
+
+    lines = [
+        f"【我的贴吧收藏】第 {'、'.join(str(x) for x in fetched)} 页 / 共 {total_pages} 页 | 本次返回 {len(all_items)} 贴",
+    ]
+    if warnings:
+        lines.append("⚠️ " + "；".join(warnings))
+    if not all_items:
+        lines.append("（当前页暂无收藏贴）")
+    else:
+        for i, it in enumerate(all_items, 1):
+            new_tag = "[有新回复] " if it.get("hasNewReply") else ""
+            auth_part = f" | 作者：{it['author']}" if it.get("author") else ""
+            st_part = f" | {it['status']}" if it.get("status") else ""
+            lines.append(f"{i}. {new_tag}{it['title']} | tid：{it['tid']}{auth_part}{st_part}")
+    return _truncate_text("\n".join(lines), max_output_chars, hint)
+
+
+def run_myposts(
+    client: TiebaClient,
+    *,
+    page: int = 1,
+    pages: int = 1,
+    as_json: bool = False,
+    max_pages_per_call: int = 5,
+    max_output_chars: int = 40000,
+) -> str:
+    """Fetch user's authored Tieba threads/posts (`/home/get/getthread`)."""
+    u = get_userinfo(client, require_login=True)
+    uname = u["userName"]
+    if not uname:
+        raise TiebaError("未能获取当前登录用户名，无法查询个人发帖。", "API_ERROR")
+    start_page = max(1, int(page))
+    allowed = min(max(1, int(pages)), max_pages_per_call)
+    warnings: list[str] = []
+    if int(pages) > max_pages_per_call:
+        warnings.append(f"单次最多读取 {max_pages_per_call} 页，已限制为 {max_pages_per_call} 页。")
+
+    all_posts: list[dict[str, Any]] = []
+    fetched: list[int] = []
+    has_more = False
+    for idx in range(allowed):
+        pno = start_page + idx
+        url = f"{TIEBA_BASE}/home/get/getthread?un={quote(uname)}&pn={pno}&ie=utf-8"
+        payload = client.get_json(url, referer=TIEBA_HOME)
+        parsed = parse_myposts_json(payload)
+        fetched.append(pno)
+        all_posts.extend(parsed["posts"])
+        has_more = parsed["hasMore"]
+        if not parsed["posts"] or not has_more:
+            break
+
+    data: dict[str, Any] = {
+        "requestedPage": start_page,
+        "fetchedPages": fetched,
+        "hasMore": has_more,
+        "posts": all_posts,
+        "warnings": warnings,
+    }
+    hint = "可分页读取（如 page=2）。"
+    if as_json:
+        return _dump_valid_json_within_limit(data, "posts", max_output_chars, hint)
+
+    more_txt = "（还有更多）" if has_more else "（已到底）"
+    lines = [
+        f"【我的贴吧发帖】第 {'、'.join(str(x) for x in fetched)} 页 | 本次返回 {len(all_posts)} 条{more_txt}",
+    ]
+    if warnings:
+        lines.append("⚠️ " + "；".join(warnings))
+    if not all_posts:
+        lines.append("（暂无发帖记录）")
+    else:
+        for i, p in enumerate(all_posts, 1):
+            kind = "[主题]" if p.get("isThread") else "[回复]"
+            fname = f"[{p['forum']}吧] " if p.get("forum") else ""
+            when = f" | {p['time']}" if p.get("time") else ""
+            snippet = (p.get("content") or "")[:90]
+            body = f" — {snippet}" if snippet and snippet != p.get("title") else ""
+            lines.append(f"{i}. {kind} {fname}{p['title'] or '（无标题）'} | tid：{p['tid']}{when}{body}")
+    return _truncate_text("\n".join(lines), max_output_chars, hint)
+
+
+def run_replyme(
+    client: TiebaClient,
+    *,
+    page: int = 1,
+    pages: int = 1,
+    as_json: bool = False,
+    max_pages_per_call: int = 5,
+    max_output_chars: int = 40000,
+) -> str:
+    """Fetch replies to the current logged-in user (`/i/i/replyme`)."""
+    get_userinfo(client, require_login=True)
+    start_page = max(1, int(page))
+    allowed = min(max(1, int(pages)), max_pages_per_call)
+    warnings: list[str] = []
+    if int(pages) > max_pages_per_call:
+        warnings.append(f"单次最多读取 {max_pages_per_call} 页，已限制为 {max_pages_per_call} 页。")
+
+    all_replies: list[dict[str, Any]] = []
+    fetched: list[int] = []
+    total_pages = 1
+    for idx in range(allowed):
+        pno = start_page + idx
+        if idx > 0 and pno > total_pages:
+            break
+        html = client.get_html(f"{TIEBA_BASE}/i/i/replyme?pn={pno}", referer=TIEBA_HOME)
+        parsed = parse_replyme_page(html)
+        if idx == 0:
+            total_pages = parsed["totalPages"]
+        fetched.append(pno)
+        all_replies.extend(parsed["replies"])
+        if not parsed["replies"] or pno >= total_pages:
+            break
+
+    data: dict[str, Any] = {
+        "requestedPage": start_page,
+        "fetchedPages": fetched,
+        "totalPages": total_pages,
+        "replies": all_replies,
+        "warnings": warnings,
+    }
+    hint = "可分页读取（如 page=2）。"
+    if as_json:
+        return _dump_valid_json_within_limit(data, "replies", max_output_chars, hint)
+
+    lines = [
+        f"【贴吧回复我的】第 {'、'.join(str(x) for x in fetched)} 页 / 共 {total_pages} 页 | 本次返回 {len(all_replies)} 条",
+    ]
+    if warnings:
+        lines.append("⚠️ " + "；".join(warnings))
+    if not all_replies:
+        lines.append("（暂无回复通知）")
+    else:
+        for i, r in enumerate(all_replies, 1):
+            fname = f"[{r['forum']}吧] " if r.get("forum") else ""
+            when = f" {r['time']}" if r.get("time") else ""
+            th_part = f"（帖：{r['threadTitle']} · tid：{r['tid']}）" if r.get("tid") else ""
+            lines.append(f"{i}. {fname}{r['author']}{when}：{r.get('content') or '（空）'} {th_part}".strip())
+    return _truncate_text("\n".join(lines), max_output_chars, hint)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="GravBox Read-Only Baidu Tieba Reader CLI")
     parser.add_argument("--delay-ms", type=int, default=800, help="Min request interval in ms (default 800)")
@@ -1483,6 +1976,20 @@ def main(argv: list[str] | None = None) -> int:
     p_c.add_argument("--pages", type=int, default=1)
     p_c.add_argument("--json", action="store_true", dest="as_json")
 
+    p_me = sub.add_parser("me", help="Check current logged-in Tieba account (requires Cookie)")
+    p_me.add_argument("--json", action="store_true", dest="as_json")
+
+    for cname, chelp in (
+        ("store", "Read my bookmarked/stored Tieba threads (requires Cookie)"),
+        ("mylike", "Read my followed Tieba forums (requires Cookie)"),
+        ("myposts", "Read my authored Tieba posts/threads (requires Cookie)"),
+        ("replyme", "Read replies to me on Tieba (requires Cookie)"),
+    ):
+        pc = sub.add_parser(cname, help=chelp)
+        pc.add_argument("--page", type=int, default=1)
+        pc.add_argument("--pages", type=int, default=1)
+        pc.add_argument("--json", action="store_true", dest="as_json")
+
     args = parser.parse_args(argv)
     client = TiebaClient(
         cookie=_load_cookie_from_config(),
@@ -1510,11 +2017,45 @@ def main(argv: list[str] | None = None) -> int:
                 as_json=args.as_json,
                 max_output_chars=args.max_chars,
             )
-        else:
+        elif args.cmd == "comments":
             out = run_comments(
                 client,
                 tid_or_url=args.tid,
                 post_id=args.post_id,
+                page=args.page,
+                pages=args.pages,
+                as_json=args.as_json,
+                max_output_chars=args.max_chars,
+            )
+        elif args.cmd == "me":
+            out = run_me(client, as_json=args.as_json)
+        elif args.cmd == "store":
+            out = run_store(
+                client,
+                page=args.page,
+                pages=args.pages,
+                as_json=args.as_json,
+                max_output_chars=args.max_chars,
+            )
+        elif args.cmd == "mylike":
+            out, _ = run_mylike(
+                client,
+                page=args.page,
+                pages=args.pages,
+                as_json=args.as_json,
+                max_output_chars=args.max_chars,
+            )
+        elif args.cmd == "myposts":
+            out = run_myposts(
+                client,
+                page=args.page,
+                pages=args.pages,
+                as_json=args.as_json,
+                max_output_chars=args.max_chars,
+            )
+        else:
+            out = run_replyme(
+                client,
                 page=args.page,
                 pages=args.pages,
                 as_json=args.as_json,

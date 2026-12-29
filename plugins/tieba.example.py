@@ -50,7 +50,8 @@ _TIEBA_AGENT_INSTRUCTIONS = (
     "管理员私聊可直接执行 `python3 tools/tieba_ctl.py forum <吧名或链接> [--page N] [--pages M] [--json]`、"
     "`python3 tools/tieba_ctl.py thread <tid或链接> [--page N] [--pages M] [--see-lz] [--no-comments] [--json]`、"
     "`python3 tools/tieba_ctl.py comments <tid> <postId> [--page N] [--pages M] [--json]`，"
-    "或由用户发 `/tieba <吧名|帖子链接|tid|comments tid postId>` 读取贴吧列表、帖子楼层与楼中楼。"
+    "以及已配登录态后的个人只读命令 `me`（登录态）、`store`（我的收藏贴）、`mylike`（我关注的吧）、`myposts`（我的发帖）、`replyme`（回复我的），"
+    "或由用户发 `/tieba <吧名|帖子链接|tid|comments|me|store|mylike|myposts|replyme|fav>` 读取。"
     "合规红线：仅只读抓取，严禁发帖/回帖/私信陌生人；遇到百度安全验证立即停止并提示用户，绝不绕过验证。"
 )
 
@@ -64,7 +65,13 @@ _TIEBA_USAGE = (
     "- `/tieba <帖子tid或链接>` 或 `/tieba thread <tid或链接> [page=1] [pages=1] [lz] [nocomment]`：读取帖子楼层与楼中楼\n"
     "- `/tieba comments <tid> <postId> [page=1] [pages=1]`：翻页查看指定楼层的楼中楼\n"
     "- `/tieba fav [list|add <吧名...>|rm <吧名>|clear]`：管理空闲自动刷贴吧时的常逛吧列表\n"
-    "- 仅只读浏览（不发帖/不回帖/不绕过百度安全验证）；如遇风控可在 `plugins.config.tieba.cookie` 配置有效 Cookie。"
+    "- **个人只读命令（严格仅管理员私聊可用，需已配置 Cookie）**：\n"
+    "  - `/tieba me`：查看当前登录账号状态\n"
+    "  - `/tieba store [page=1] [pages=1]`：查看我的贴吧收藏贴\n"
+    "  - `/tieba mylike [page=1] [pages=1] [sync]`：查看我关注的吧（加 `sync` 一键同步到常逛列表）\n"
+    "  - `/tieba myposts [page=1] [pages=1]`：查看我的发帖记录\n"
+    "  - `/tieba replyme [page=1] [pages=1]`：查看回复我的消息\n"
+    "- 仅只读浏览（不发帖/不回帖/不绕过百度安全验证）。"
 )
 
 
@@ -287,6 +294,103 @@ class TiebaReaderPlugin(GravBoxPlugin):
                     _save_tieba_state(api.base_dir, st)
                     return True, "✅ 已清空动态常逛贴吧列表（`config.json` 中静态配置不受影响）。", "常逛贴吧已清空"
                 return True, "用法：`/tieba fav [list|add <吧名...>|rm <吧名>|clear]`", "参数提示"
+
+        if sub_low in ("me", "whoami", "info", "我的"):
+            if not ctx.is_owner_p2p:
+                return True, "🔒 查看贴吧个人登录态、收藏、关注与消息记录仅限管理员私聊使用。", "权限提示"
+            ctl = _import_tieba_ctl(api)
+            client = self._get_client(api, cfg, use_cookie=True)
+            flags = _parse_kv_flags(parts[2:])
+            try:
+                return True, ctl.run_me(client, as_json=flags["as_json"]), "百度贴吧 · 登录状态"
+            except ctl.TiebaError as exc:
+                return True, f"⚠️ [{exc.code}] {exc}", "百度贴吧读取提示"
+
+        if sub_low in ("store", "stores", "bookmark", "bookmarks", "收藏", "我的收藏"):
+            if not ctx.is_owner_p2p:
+                return True, "🔒 查看贴吧个人登录态、收藏、关注与消息记录仅限管理员私聊使用。", "权限提示"
+            ctl = _import_tieba_ctl(api)
+            client = self._get_client(api, cfg, use_cookie=True)
+            flags = _parse_kv_flags(parts[2:])
+            try:
+                out = ctl.run_store(
+                    client,
+                    page=flags["page"] or 1,
+                    pages=flags["pages"],
+                    as_json=flags["as_json"],
+                    max_pages_per_call=cfg["max_pages_per_call"],
+                    max_output_chars=cfg["max_output_chars"],
+                )
+                return True, out, "百度贴吧 · 我的收藏"
+            except ctl.TiebaError as exc:
+                return True, f"⚠️ [{exc.code}] {exc}", "百度贴吧读取提示"
+
+        if sub_low in ("mylike", "likes", "following", "关注", "关注的吧", "我喜欢的吧"):
+            if not ctx.is_owner_p2p:
+                return True, "🔒 查看贴吧个人登录态、收藏、关注与消息记录仅限管理员私聊使用。", "权限提示"
+            ctl = _import_tieba_ctl(api)
+            client = self._get_client(api, cfg, use_cookie=True)
+            extra_tokens = [t.strip().lower() for t in parts[2:]]
+            do_sync = any(t in ("sync", "--sync", "同步") for t in extra_tokens)
+            flags = _parse_kv_flags(parts[2:])
+            try:
+                out, forum_names = ctl.run_mylike(
+                    client,
+                    page=flags["page"] or 1,
+                    pages=flags["pages"],
+                    as_json=flags["as_json"],
+                    max_pages_per_call=cfg["max_pages_per_call"],
+                    max_output_chars=cfg["max_output_chars"],
+                )
+                if do_sync and forum_names and not flags["as_json"]:
+                    with self._lock:
+                        st = _load_tieba_state(api.base_dir)
+                        normed = [_normalize_forum_name(x) for x in forum_names if _normalize_forum_name(x)]
+                        st["favorite_forums"] = list(dict.fromkeys([*st["favorite_forums"], *normed]))[:30]
+                        st["last_browse_ts"] = float(st.get("last_browse_ts") or time.time())
+                        _save_tieba_state(api.base_dir, st)
+                    out += f"\n\n✅ 已同步 {len(forum_names)} 个关注贴吧到空闲常逛列表（`/tieba fav` 查看）。"
+                return True, out, "百度贴吧 · 我关注的吧"
+            except ctl.TiebaError as exc:
+                return True, f"⚠️ [{exc.code}] {exc}", "百度贴吧读取提示"
+
+        if sub_low in ("myposts", "posts", "mytie", "发帖", "我的发帖"):
+            if not ctx.is_owner_p2p:
+                return True, "🔒 查看贴吧个人登录态、收藏、关注与消息记录仅限管理员私聊使用。", "权限提示"
+            ctl = _import_tieba_ctl(api)
+            client = self._get_client(api, cfg, use_cookie=True)
+            flags = _parse_kv_flags(parts[2:])
+            try:
+                out = ctl.run_myposts(
+                    client,
+                    page=flags["page"] or 1,
+                    pages=flags["pages"],
+                    as_json=flags["as_json"],
+                    max_pages_per_call=cfg["max_pages_per_call"],
+                    max_output_chars=cfg["max_output_chars"],
+                )
+                return True, out, "百度贴吧 · 我的发帖"
+            except ctl.TiebaError as exc:
+                return True, f"⚠️ [{exc.code}] {exc}", "百度贴吧读取提示"
+
+        if sub_low in ("replyme", "replies", "mentions", "回复我的", "消息"):
+            if not ctx.is_owner_p2p:
+                return True, "🔒 查看贴吧个人登录态、收藏、关注与消息记录仅限管理员私聊使用。", "权限提示"
+            ctl = _import_tieba_ctl(api)
+            client = self._get_client(api, cfg, use_cookie=True)
+            flags = _parse_kv_flags(parts[2:])
+            try:
+                out = ctl.run_replyme(
+                    client,
+                    page=flags["page"] or 1,
+                    pages=flags["pages"],
+                    as_json=flags["as_json"],
+                    max_pages_per_call=cfg["max_pages_per_call"],
+                    max_output_chars=cfg["max_output_chars"],
+                )
+                return True, out, "百度贴吧 · 回复我的"
+            except ctl.TiebaError as exc:
+                return True, f"⚠️ [{exc.code}] {exc}", "百度贴吧读取提示"
 
         ctl = _import_tieba_ctl(api)
         use_cookie = ctx.is_owner_p2p or cfg["allow_cookie_in_groups"]

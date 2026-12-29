@@ -661,6 +661,135 @@ class TiebaPluginIntegrationTests(unittest.TestCase):
         self.assertTrue(res3["ok"])
         self.assertEqual(res3["activity"], "web_study")
 
+    def test_personal_commands_parsers_sync_auth_and_strict_owner_rbac(self) -> None:
+        mylike_html = """
+        <table>
+          <tr>
+            <td><a href="/f?kw=%E5%9B%BE%E6%8B%89%E4%B8%81" title="图拉丁">图拉丁</a></td>
+            <td><a class="cur_exp" href="/f/like/level?kw=x">1234</a></td>
+            <td><a class="like_badge"><div class="like_badge_title">装机大佬</div><div class="like_badge_lv">9</div></a></td>
+            <td></td>
+          </tr>
+          <tr>
+            <td><a href="/f?kw=python" title="python">python</a></td>
+            <td><a class="cur_exp" href="/f/like/level?kw=y">320</a></td>
+            <td><a class="like_badge"><div class="like_badge_title">码农</div><div class="like_badge_lv">6</div></a></td>
+            <td></td>
+          </tr>
+        </table>
+        <a href="/f/like/mylike?&pn=2">下一页</a>
+        """
+        store_html = """
+        <ul>
+          <li class="feed_item clearfix feed_favts">
+            <div class="favth_col1"><span class="favth_item_title"><a class="itb_thread" href="/p/90001122" title="神级装机攻略">神级装机攻略</a></span></div>
+            <div class="favth_col2"><span class="favth_item_author"><a class="itb_user" href="/home/main">作者甲</a></span></div>
+            <div class="favth_col3"><a class="j_favth_item_new" href="/p/90001122?pid=1">有新回复</a></div>
+          </li>
+        </ul>
+        <a href="/i/i/storethread?&pn=2">下一页</a>
+        """
+        replyme_html = """
+        <ul>
+          <li class="feed_item clearfix feed_replyme">
+            <div class="replyme_user"><a href="/p/90001122?pid=555">热心吧友：</a></div>
+            <div class="replyme_content"><a href="/p/90001122?pid=555">确实牛逼！</a></div>
+            <div class="feed_from"><a class="itb_thread" href="/p/90001122" title="神级装机攻略">神级装机攻略</a><a class="itb_kw" href="/f?kw=x">图拉丁</a> 12-29 14:20</div>
+          </li>
+        </ul>
+        <a href="/i/i/replyme?&pn=3">尾页</a>
+        """
+        myposts_json = {
+            "no": 0,
+            "error": "成功",
+            "data": {
+                "has_more": True,
+                "thread_list": [
+                    {
+                        "thread_id": 77889900,
+                        "post_id": 11223344,
+                        "is_thread": 1,
+                        "create_time": 1766900000,
+                        "forum_name": "图拉丁",
+                        "title": "晒一下新配的机器",
+                        "content": "运行很稳",
+                    }
+                ],
+            },
+        }
+        logged_in = {"flag": True}
+
+        def fake_fetch(url: str, headers: dict[str, str], cookies: dict[str, str]):
+            if "/f/user/json_userinfo" in url:
+                if logged_in["flag"]:
+                    body = json.dumps({"no": 0, "data": {"is_login": 1, "user_name_weak": "demo_user", "show_nickname": "示例昵称"}})
+                else:
+                    body = json.dumps({"no": 0, "data": {"is_login": 0}})
+                return 200, url, body, "application/json"
+            if "/f/like/mylike" in url:
+                return 200, url, mylike_html, "text/html; charset=utf-8"
+            if "/i/i/storethread" in url:
+                return 200, url, store_html, "text/html; charset=utf-8"
+            if "/i/i/replyme" in url:
+                return 200, url, replyme_html, "text/html; charset=utf-8"
+            if "/home/get/getthread" in url:
+                return 200, url, json.dumps(myposts_json, ensure_ascii=False), "application/json"
+            return 200, url, "<html><body>home</body></html>", "text/html; charset=utf-8"
+
+        self.plugin._client_override = tieba_ctl.TiebaClient(request_delay_ms=0, fetch_override=fake_fetch)
+
+        # 1. Strict Owner RBAC: ALL personal commands MUST be blocked in group even if allow_cookie_in_groups=True
+        state.cfg["plugins"]["config"]["tieba"]["allow_cookie_in_groups"] = True
+        for cmd_name in ("me", "store", "mylike", "myposts", "replyme"):
+            ok, out, _ = self.plugin.handle_command(
+                self._ctx(is_owner_p2p=False),
+                "/tieba",
+                ["/tieba", cmd_name],
+                f"/tieba {cmd_name}",
+                self.api,
+            )
+            self.assertTrue(ok)
+            self.assertIn("仅限管理员私聊", out, f"RBAC failed for {cmd_name}")
+
+        # 2. Owner p2p succeeds for all 5 personal commands
+        ok, out_me, _ = self.plugin.handle_command(self._ctx(is_owner_p2p=True), "/tieba", ["/tieba", "me"], "/tieba me", self.api)
+        self.assertTrue(ok)
+        self.assertIn("示例昵称", out_me)
+        self.assertIn("第 1 页 2 个", out_me)
+
+        ok, out_st, _ = self.plugin.handle_command(self._ctx(is_owner_p2p=True), "/tieba", ["/tieba", "store"], "/tieba store", self.api)
+        self.assertTrue(ok)
+        self.assertIn("神级装机攻略", out_st)
+        self.assertIn("[有新回复]", out_st)
+        self.assertIn("90001122", out_st)
+
+        ok, out_ml, _ = self.plugin.handle_command(
+            self._ctx(is_owner_p2p=True), "/tieba", ["/tieba", "mylike", "sync"], "/tieba mylike sync", self.api
+        )
+        self.assertTrue(ok)
+        self.assertIn("图拉丁吧", out_ml)
+        self.assertIn("Lv.9", out_ml)
+        self.assertIn("已同步 2 个关注贴吧", out_ml)
+        tb_st = json.loads((self.base_dir / "tieba" / "state.json").read_text(encoding="utf-8"))
+        self.assertIn("图拉丁", tb_st["favorite_forums"])
+        self.assertIn("python", tb_st["favorite_forums"])
+
+        ok, out_mp, _ = self.plugin.handle_command(self._ctx(is_owner_p2p=True), "/tieba", ["/tieba", "myposts"], "/tieba myposts", self.api)
+        self.assertTrue(ok)
+        self.assertIn("晒一下新配的机器", out_mp)
+        self.assertIn("77889900", out_mp)
+
+        ok, out_rm, _ = self.plugin.handle_command(self._ctx(is_owner_p2p=True), "/tieba", ["/tieba", "replyme"], "/tieba replyme", self.api)
+        self.assertTrue(ok)
+        self.assertIn("热心吧友", out_rm)
+        self.assertIn("确实牛逼！", out_rm)
+
+        # 3. Logged-out cookie fails cleanly with AUTH_REQUIRED
+        logged_in["flag"] = False
+        ok, out_unauth, _ = self.plugin.handle_command(self._ctx(is_owner_p2p=True), "/tieba", ["/tieba", "store"], "/tieba store", self.api)
+        self.assertTrue(ok)
+        self.assertIn("AUTH_REQUIRED", out_unauth)
+
 
 if __name__ == "__main__":
     unittest.main()
