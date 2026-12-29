@@ -1424,12 +1424,26 @@ def _load_cookie_from_config() -> str:
     env_c = (os.environ.get("TIEBA_COOKIE") or "").strip()
     if env_c:
         return env_c
-    base = Path(os.environ.get("GRAVBOX_BASE_DIR") or ".")
-    for cand in (
-        Path(os.environ.get("GRAVBOX_CONFIG") or ""),
-        base / "config.json",
-        base / "feishu_bot.json",
-    ):
+    candidates: list[Path] = []
+    cfg_env = (os.environ.get("GRAVBOX_CONFIG") or "").strip()
+    if cfg_env:
+        candidates.append(Path(cfg_env))
+    base_env = (os.environ.get("GRAVBOX_BASE_DIR") or "").strip()
+    script_root = Path(__file__).resolve().parent.parent
+    for root in (Path(base_env) if base_env else None, Path("."), script_root):
+        if root is None:
+            continue
+        candidates.append(root / "config.json")
+        candidates.append(root / "feishu_bot.json")
+    seen: set[str] = set()
+    for cand in candidates:
+        try:
+            key = str(cand.resolve())
+        except Exception:
+            key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
         try:
             if cand.is_file():
                 cfg = json.loads(cand.read_text(encoding="utf-8"))

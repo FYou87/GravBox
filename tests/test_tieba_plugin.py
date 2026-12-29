@@ -333,6 +333,34 @@ class TiebaCtlTests(unittest.TestCase):
         self.assertIn("thread", proc.stdout)
         self.assertIn("comments", proc.stdout)
 
+    def test_load_cookie_resolves_script_parent_from_unrelated_cwd(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gravbox_tb_cwd_") as tmp:
+            root = Path(tmp)
+            bot_dir = root / "bot_home"
+            tools_dir = bot_dir / "tools"
+            work_dir = root / "unrelated_workspace"
+            tools_dir.mkdir(parents=True)
+            work_dir.mkdir(parents=True)
+            (bot_dir / "feishu_bot.json").write_text(
+                json.dumps({"plugins": {"config": {"tieba": {"cookie": "BDUSS=from_script_root; STOKEN=abc"}}}}),
+                encoding="utf-8",
+            )
+            fake_script = tools_dir / "tieba_ctl.py"
+            old_cwd = os.getcwd()
+            old_file = tieba_ctl.__file__
+            old_env = {k: os.environ.pop(k, None) for k in ("TIEBA_COOKIE", "GRAVBOX_CONFIG", "GRAVBOX_BASE_DIR")}
+            try:
+                os.chdir(work_dir)
+                tieba_ctl.__file__ = str(fake_script)
+                loaded = tieba_ctl._load_cookie_from_config()
+                self.assertEqual(loaded, "BDUSS=from_script_root; STOKEN=abc")
+            finally:
+                os.chdir(old_cwd)
+                tieba_ctl.__file__ = old_file
+                for k, v in old_env.items():
+                    if v is not None:
+                        os.environ[k] = v
+
 
 class TiebaPluginIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:

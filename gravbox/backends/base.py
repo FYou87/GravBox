@@ -115,6 +115,8 @@ class AgentBackend(ABC):
         if not env.get("TMPDIR") and state.is_android_termux():
             env["TMPDIR"] = str(state.get_temp_dir())
         env["NO_PROXY"] = "*"
+        env.setdefault("GRAVBOX_BASE_DIR", str(state.BASE_DIR))
+        env.setdefault("GRAVBOX_CONFIG", str(state.CONFIG_PATH))
         # Propagate active bot identity & live peripheral trust state into Owner LLM subprocesses
         # so direct CLI invocations (`tools/android_ctl.py`, `tools/desktop_ctl.py`) enforce the
         # exact same fail-closed trust policy on Linux systemd & Android Termux alike.
